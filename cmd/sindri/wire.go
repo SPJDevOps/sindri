@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/spj/sindri/internal/resolve"
 	"github.com/spj/sindri/internal/scan"
 	"github.com/spj/sindri/internal/server"
+	"github.com/spj/sindri/internal/sigverify"
 	"github.com/spj/sindri/internal/storage"
 	"github.com/spj/sindri/internal/ui"
 	"github.com/spj/sindri/internal/version"
@@ -209,6 +211,17 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 
 	lifecycleSvc := lifecycle.New(database)
 	lifecycleSvc.SetNotifier(notifier)
+	if path := cfg.Signatures.TrustedRoot; path != "" {
+		// Not fatal: key-signed bundles verify without a root. A keyless
+		// promotion will refuse with this cause.
+		if _, err := os.Stat(path); err != nil {
+			logger.Warn("signatures.trustedRoot is not readable; keyless signature gates will refuse until it is", "path", path, "error", err)
+		}
+	}
+	lifecycleSvc.SetSignatureVerifier(sigverify.New(database.Queries(), casStore, sigverify.NewRoots(sigverify.RootConfig{
+		Path:     cfg.Signatures.TrustedRoot,
+		CacheDir: cfg.Signatures.ResolvedTUFCacheDir,
+	})))
 	evidenceSvc := evidence.New(database, casStore, string(cfg.Storage.Backend))
 	signIn := cfg.Auth.OIDC != nil && cfg.Auth.OIDC.RedirectURL != ""
 	uiHandler, err := ui.Handler(ui.Options{
