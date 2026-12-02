@@ -134,6 +134,33 @@ writes at most once a minute per repository, so an outage does not add load to t
 A 404 is an answer, not a failure, and is not recorded. The record is best effort: a failed
 write is logged and the request that triggered it is unaffected.
 
+## Yanking a PyPI release
+
+twine has no yank command, so a publisher yanks a release of a hosted PyPI repository
+([PEP 592](https://peps.python.org/pep-0592/)) through the management API. It needs the
+write role on the repository, the one that publishes:
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"leaks a token"}' \
+  "localhost:8080/api/v1/repositories/internal/pypi/demo-package/2.0/yank"   # yank
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "localhost:8080/api/v1/repositories/internal/pypi/demo-package/2.0/yank"   # un-yank
+```
+
+Both answer 204. The version is yanked as a whole, every file of it, and the project name
+is normalized as PEP 503 does. The JSON body and its `reason` are optional, and a reason
+over 1,024 bytes is a 400. A project or version that does not exist, and a repository that
+is not a hosted PyPI repository (npm, OCI, a proxy, a virtual repository), is a 404: a
+proxy's yanked state is its upstream's. Yanking again replaces the reason and who yanked,
+and keeps the time of the first yank; un-yanking a version that is not yanked is a no-op.
+
+Yanking never deletes bytes, never touches lifecycle state, and is not a lifecycle event:
+the version keeps whatever stage it was approved for. The state lives in the nullable
+`files.yanked_at`, `yank_reason`, and `yanked_by` columns (migration 00021, additive, so
+a rollback to the previous version only stops marking files as yanked). See
+[the pip page](clients/pip.md#yanking-a-release) for what clients see.
+
 ## Metrics and alerts
 
 `GET /metrics` serves Prometheus metrics with no authentication, so keep it off the public

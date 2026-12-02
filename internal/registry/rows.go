@@ -160,8 +160,20 @@ func (r *Registry) versionedPackageRows(ctx context.Context, repo db.Repository,
 	}
 	protocol := model.Protocol(repo.Protocol)
 	byPackage := make(map[uuid.UUID][]string, len(ids))
+	// A yanked PyPI version is one resolvers skip (PEP 592), so it does not
+	// head the row; a package with nothing but yanked versions still shows the
+	// highest of them rather than none.
+	live := make(map[uuid.UUID][]string, len(ids))
 	for _, v := range versions {
 		byPackage[v.PackageID] = append(byPackage[v.PackageID], v.Version)
+		if !v.Yanked {
+			live[v.PackageID] = append(live[v.PackageID], v.Version)
+		}
+	}
+	if protocol == model.ProtocolPyPI {
+		for id, vs := range live {
+			byPackage[id] = vs
+		}
 	}
 	dist := map[uuid.UUID]string{}
 	if protocol == model.ProtocolNPM {

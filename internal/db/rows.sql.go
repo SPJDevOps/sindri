@@ -252,7 +252,9 @@ func (q *Queries) ListPackageRowsVersioned(ctx context.Context, arg ListPackageR
 }
 
 const listVersionsForPackages = `-- name: ListVersionsForPackages :many
-SELECT v.package_id, v.version
+SELECT v.package_id, v.version,
+       NOT EXISTS (SELECT 1 FROM files y
+                   WHERE y.version_id = v.id AND y.upstream_gone_at IS NULL AND y.yanked_at IS NULL) AS yanked
 FROM versions v
 WHERE v.package_id = ANY($1::uuid[])
   AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL)
@@ -261,10 +263,12 @@ WHERE v.package_id = ANY($1::uuid[])
 type ListVersionsForPackagesRow struct {
 	PackageID uuid.UUID `json:"package_id"`
 	Version   string    `json:"version"`
+	Yanked    bool      `json:"yanked"`
 }
 
 // Every version string of the named packages, for choosing which is current
-// (the ordering is a protocol's, so it happens in Go).
+// (the ordering is a protocol's, so it happens in Go). yanked is PEP 592's
+// reading of a version: every file of it is yanked.
 func (q *Queries) ListVersionsForPackages(ctx context.Context, packageIds []uuid.UUID) ([]ListVersionsForPackagesRow, error) {
 	rows, err := q.db.Query(ctx, listVersionsForPackages, packageIds)
 	if err != nil {
@@ -274,7 +278,7 @@ func (q *Queries) ListVersionsForPackages(ctx context.Context, packageIds []uuid
 	items := []ListVersionsForPackagesRow{}
 	for rows.Next() {
 		var i ListVersionsForPackagesRow
-		if err := rows.Scan(&i.PackageID, &i.Version); err != nil {
+		if err := rows.Scan(&i.PackageID, &i.Version, &i.Yanked); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

@@ -29,6 +29,11 @@ type PackageFile struct {
 	// PublishedAt is when the file's version was published; the zero time for
 	// a version that predates the column. Only ListPackageFiles sets it.
 	PublishedAt time.Time
+	// Yanked is PEP 592 state: the file stays installable when pinned exactly,
+	// and an index marks it so resolvers skip it otherwise. Only hosted PyPI
+	// files carry it here; a proxy's comes from its upstream index.
+	Yanked     bool
+	YankReason string
 }
 
 // requirePyPIRepo loads a hosted PyPI repository by name.
@@ -102,6 +107,8 @@ func (r *Registry) ListPackageFiles(ctx context.Context, repo, pkg string) ([]Pa
 			Metadata:  meta,
 
 			PublishedAt: row.PublishedAt.Time,
+			Yanked:      row.YankedAt.Valid,
+			YankReason:  row.YankReason.String,
 		})
 	}
 	return out, nil
@@ -159,13 +166,69 @@ func (r *Registry) openPlacedFile(ctx context.Context, repo string, row db.GetFi
 	}
 
 	return PackageFile{
-		ID:        row.ID.String(),
-		VersionID: row.VersionID.String(),
-		Version:   row.Version,
-		Digest:    digest,
-		Filename:  row.Filename,
-		MediaType: row.MediaType,
-		Size:      row.BlobSize,
-		Metadata:  meta,
+		ID:         row.ID.String(),
+		VersionID:  row.VersionID.String(),
+		Version:    row.Version,
+		Digest:     digest,
+		Filename:   row.Filename,
+		MediaType:  row.MediaType,
+		Size:       row.BlobSize,
+		Metadata:   meta,
+		Yanked:     row.YankedAt.Valid,
+		YankReason: row.YankReason.String,
 	}, rc, nil
+}
+
+// YankVersion marks every file of one version of a hosted PyPI package yanked
+// (PEP 592), as PyPI's own UI does, and records who and why. Yanking again
+// replaces the reason. It changes how the simple index describes the files and
+// nothing else: no bytes move, and lifecycle state is untouched, so a yanked
+// artifact approved for a stage stays approved.
+//
+// A repository that is not a hosted PyPI repository answers ErrNotFound, as does
+// an unknown package or version: a proxy's yanked state belongs to its upstream,
+// and a caller has no use for telling the cases apart.
+func (r *Registry) YankVersion(ctx context.Context, repo, pkg, version, reason, actor string) error {
+	return r.setYanked(ctx, repo, pkg, version, true, reason, actor)
+}
+
+// UnyankVersion clears the yanked state YankVersion set on every file of a
+// version. Un-yanking a version that is not yanked succeeds and changes nothing.
+func (r *Registry) UnyankVersion(ctx context.Context, repo, pkg, version string) error {
+	return r.setYanked(ctx, repo, pkg, version, false, "", "")
+}
+
+func (r *Registry) setYanked(ctx context.Context, repo, pkg, version string, yank bool, reason, actor string) error {
+	row, err := r.requirePyPIRepo(ctx, repo)
+	if err != nil {
+		if errors.Is(err, ErrWrongProtocol) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if model.RepoType(row.Type) != model.RepoTypeHosted {
+		return ErrNotFound
+	}
+	normalized := NormalizeName(model.ProtocolPyPI, pkg)
+	if normalized == "" || strings.TrimSpace(version) == "" {
+		return ErrNotFound
+	}
+
+	var n int64
+	if yank {
+		n, err = r.q.YankVersionFiles(ctx, db.YankVersionFilesParams{
+			Reason: reason, Actor: actor, RepoID: row.ID, NormalizedName: normalized, Version: version,
+		})
+	} else {
+		n, err = r.q.UnyankVersionFiles(ctx, db.UnyankVersionFilesParams{
+			RepoID: row.ID, NormalizedName: normalized, Version: version,
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("setting yanked state of %s/%s %s: %w", repo, pkg, version, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

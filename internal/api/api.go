@@ -140,6 +140,9 @@ func Handler(opts Options) http.Handler {
 		r.Get("/{repo}/packages/{name}/versions/{version}/files/{filename}", a.getFile)
 		r.Delete("/{repo}/packages/{name}/versions/{version}/files/{filename}", a.deleteFile)
 
+		r.Post("/{repo}/pypi/{name}/{version}/yank", a.yankVersion)
+		r.Delete("/{repo}/pypi/{name}/{version}/yank", a.unyankVersion)
+
 		r.Delete("/{repo}/claims/{name}", a.releaseClaim)
 
 		r.Get("/{repo}/blocked", a.listBlocked)

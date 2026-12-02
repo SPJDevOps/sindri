@@ -55,6 +55,9 @@ type File struct {
 	MediaType      string             `json:"media_type"`
 	Metadata       []byte             `json:"metadata"`
 	UpstreamGoneAt pgtype.Timestamptz `json:"upstream_gone_at"`
+	YankedAt       pgtype.Timestamptz `json:"yanked_at"`
+	YankReason     pgtype.Text        `json:"yank_reason"`
+	YankedBy       pgtype.Text        `json:"yanked_by"`
 }
 
 type Job struct {

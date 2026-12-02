@@ -385,7 +385,7 @@ func (q *Queries) GetBlob(ctx context.Context, digest string) (Blob, error) {
 }
 
 const getFile = `-- name: GetFile :one
-SELECT f.id, f.version_id, f.blob_digest, f.filename, f.media_type, f.metadata, f.upstream_gone_at FROM files f
+SELECT f.id, f.version_id, f.blob_digest, f.filename, f.media_type, f.metadata, f.upstream_gone_at, f.yanked_at, f.yank_reason, f.yanked_by FROM files f
 JOIN versions v ON v.id = f.version_id
 JOIN packages p ON p.id = v.package_id
 JOIN repositories r ON r.id = p.repo_id
@@ -418,12 +418,15 @@ func (q *Queries) GetFile(ctx context.Context, arg GetFileParams) (File, error) 
 		&i.MediaType,
 		&i.Metadata,
 		&i.UpstreamGoneAt,
+		&i.YankedAt,
+		&i.YankReason,
+		&i.YankedBy,
 	)
 	return i, err
 }
 
 const getFileByFilename = `-- name: GetFileByFilename :one
-SELECT f.id, f.version_id, f.blob_digest, f.filename, f.media_type, f.metadata, f.upstream_gone_at, v.version, b.size AS blob_size FROM files f
+SELECT f.id, f.version_id, f.blob_digest, f.filename, f.media_type, f.metadata, f.upstream_gone_at, f.yanked_at, f.yank_reason, f.yanked_by, v.version, b.size AS blob_size FROM files f
 JOIN versions v ON v.id = f.version_id
 JOIN packages p ON p.id = v.package_id
 JOIN repositories r ON r.id = p.repo_id
@@ -450,6 +453,9 @@ type GetFileByFilenameRow struct {
 	MediaType      string             `json:"media_type"`
 	Metadata       []byte             `json:"metadata"`
 	UpstreamGoneAt pgtype.Timestamptz `json:"upstream_gone_at"`
+	YankedAt       pgtype.Timestamptz `json:"yanked_at"`
+	YankReason     pgtype.Text        `json:"yank_reason"`
+	YankedBy       pgtype.Text        `json:"yanked_by"`
 	Version        string             `json:"version"`
 	BlobSize       int64              `json:"blob_size"`
 }
@@ -465,6 +471,9 @@ func (q *Queries) GetFileByFilename(ctx context.Context, arg GetFileByFilenamePa
 		&i.MediaType,
 		&i.Metadata,
 		&i.UpstreamGoneAt,
+		&i.YankedAt,
+		&i.YankReason,
+		&i.YankedBy,
 		&i.Version,
 		&i.BlobSize,
 	)
@@ -750,7 +759,7 @@ SET media_type = EXCLUDED.media_type,
     metadata = EXCLUDED.metadata,
     upstream_gone_at = NULL
 WHERE files.blob_digest = EXCLUDED.blob_digest
-RETURNING id, version_id, blob_digest, filename, media_type, metadata, upstream_gone_at
+RETURNING id, version_id, blob_digest, filename, media_type, metadata, upstream_gone_at, yanked_at, yank_reason, yanked_by
 `
 
 type InsertFileImmutableParams struct {
@@ -782,6 +791,9 @@ func (q *Queries) InsertFileImmutable(ctx context.Context, arg InsertFileImmutab
 		&i.MediaType,
 		&i.Metadata,
 		&i.UpstreamGoneAt,
+		&i.YankedAt,
+		&i.YankReason,
+		&i.YankedBy,
 	)
 	return i, err
 }
@@ -1036,6 +1048,7 @@ func (q *Queries) ListClaimReleases(ctx context.Context, repoID uuid.UUID) ([]Re
 
 const listFilesByPackage = `-- name: ListFilesByPackage :many
 SELECT f.id, f.version_id, f.blob_digest, f.filename, f.media_type, f.metadata,
+       f.yanked_at, f.yank_reason,
        v.version, v.published_at, b.size AS blob_size
 FROM files f
 JOIN versions v ON v.id = f.version_id
@@ -1060,6 +1073,8 @@ type ListFilesByPackageRow struct {
 	Filename    string             `json:"filename"`
 	MediaType   string             `json:"media_type"`
 	Metadata    []byte             `json:"metadata"`
+	YankedAt    pgtype.Timestamptz `json:"yanked_at"`
+	YankReason  pgtype.Text        `json:"yank_reason"`
 	Version     string             `json:"version"`
 	PublishedAt pgtype.Timestamptz `json:"published_at"`
 	BlobSize    int64              `json:"blob_size"`
@@ -1081,6 +1096,8 @@ func (q *Queries) ListFilesByPackage(ctx context.Context, arg ListFilesByPackage
 			&i.Filename,
 			&i.MediaType,
 			&i.Metadata,
+			&i.YankedAt,
+			&i.YankReason,
 			&i.Version,
 			&i.PublishedAt,
 			&i.BlobSize,
@@ -1549,6 +1566,32 @@ func (q *Queries) UnlinkRepositoryBlob(ctx context.Context, arg UnlinkRepository
 	return result.RowsAffected(), nil
 }
 
+const unyankVersionFiles = `-- name: UnyankVersionFiles :execrows
+UPDATE files f
+SET yanked_at = NULL, yank_reason = NULL, yanked_by = NULL
+FROM versions v, packages p
+WHERE f.version_id = v.id
+  AND v.package_id = p.id
+  AND p.repo_id = $1
+  AND p.normalized_name = $2
+  AND v.version = $3
+  AND f.upstream_gone_at IS NULL
+`
+
+type UnyankVersionFilesParams struct {
+	RepoID         uuid.UUID `json:"repo_id"`
+	NormalizedName string    `json:"normalized_name"`
+	Version        string    `json:"version"`
+}
+
+func (q *Queries) UnyankVersionFiles(ctx context.Context, arg UnyankVersionFilesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, unyankVersionFiles, arg.RepoID, arg.NormalizedName, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const upsertBlob = `-- name: UpsertBlob :one
 INSERT INTO blobs (digest, size, storage_backend)
 VALUES ($1, $2, $3)
@@ -1586,7 +1629,7 @@ ON CONFLICT (version_id, filename) DO UPDATE
 SET blob_digest = EXCLUDED.blob_digest,
     media_type = EXCLUDED.media_type,
     metadata = EXCLUDED.metadata
-RETURNING id, version_id, blob_digest, filename, media_type, metadata, upstream_gone_at
+RETURNING id, version_id, blob_digest, filename, media_type, metadata, upstream_gone_at, yanked_at, yank_reason, yanked_by
 `
 
 type UpsertFileParams struct {
@@ -1614,6 +1657,9 @@ func (q *Queries) UpsertFile(ctx context.Context, arg UpsertFileParams) (File, e
 		&i.MediaType,
 		&i.Metadata,
 		&i.UpstreamGoneAt,
+		&i.YankedAt,
+		&i.YankReason,
+		&i.YankedBy,
 	)
 	return i, err
 }
@@ -1664,4 +1710,43 @@ func (q *Queries) UpsertTag(ctx context.Context, arg UpsertTagParams) (Tag, erro
 		&i.TargetDigest,
 	)
 	return i, err
+}
+
+const yankVersionFiles = `-- name: YankVersionFiles :execrows
+UPDATE files f
+SET yanked_at = COALESCE(f.yanked_at, now()),
+    yank_reason = $1::text,
+    yanked_by = $2::text
+FROM versions v, packages p
+WHERE f.version_id = v.id
+  AND v.package_id = p.id
+  AND p.repo_id = $3
+  AND p.normalized_name = $4
+  AND v.version = $5
+  AND f.upstream_gone_at IS NULL
+`
+
+type YankVersionFilesParams struct {
+	Reason         string    `json:"reason"`
+	Actor          string    `json:"actor"`
+	RepoID         uuid.UUID `json:"repo_id"`
+	NormalizedName string    `json:"normalized_name"`
+	Version        string    `json:"version"`
+}
+
+// Marks every file of a hosted PyPI version yanked (PEP 592), as PyPI's own UI
+// does. Yanking again replaces the reason and who yanked, and keeps the
+// original yanked_at so the first yank stays the answer to "since when".
+func (q *Queries) YankVersionFiles(ctx context.Context, arg YankVersionFilesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, yankVersionFiles,
+		arg.Reason,
+		arg.Actor,
+		arg.RepoID,
+		arg.NormalizedName,
+		arg.Version,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
