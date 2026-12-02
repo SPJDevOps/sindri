@@ -79,7 +79,7 @@ second decision.
    either an exact `subject` or a `subjectRegExp`, which is anchored (`\A(?:...)\z`) so a
    partial match cannot pass. The expression must compile on its own, and the anchored
    form is built from its parsed syntax tree rather than by string concatenation, so no
-   expression can close the anchor's group and escape it; keys are PEM public keys. Any one identity or key
+   expression can close the anchor's group and escape it; keys are PEM public keys of a kind verification can load (RSA of 2048 bits or more, ECDSA on P-256, P-384 or P-521, Ed25519), checked when the gate is loaded or written, so a key that could never verify is refused up front; a key that still fails to load at promotion is a gate violation, not a server error. Any one identity or key
    matching passes. It is stored as `{"signature": {...}}`, a third union member beside
    `evidence` and `scan`. A bare `signature` stays presence-only, and the loader logs a
    deprecation warning for it.

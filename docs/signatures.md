@@ -95,6 +95,9 @@ lifecycle:
               -----END PUBLIC KEY-----
 ```
 
+A key must be one signatures can be verified with: RSA of 2048 bits or more, ECDSA on P-256,
+P-384 or P-521, or Ed25519. Sindri refuses any other key when it loads the gate.
+
 Then promote:
 
 <!-- signatures:promote -->

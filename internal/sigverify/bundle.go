@@ -203,11 +203,15 @@ func verifyKeyed(ctx context.Context, entity verify.SignedEntity, artifact verif
 	for i, pemKey := range p.Keys {
 		pub, err := cryptoutils.UnmarshalPEMToPublicKey([]byte(pemKey))
 		if err != nil {
-			return match{}, fmt.Errorf("gate key %d: %w", i, err)
+			reasons = append(reasons, fmt.Sprintf("gate key %d is not a usable public key: %v", i, err))
+			continue
 		}
 		sv, err := signature.LoadVerifier(pub, crypto.SHA256)
 		if err != nil {
-			return match{}, fmt.Errorf("gate key %d: loading a verifier: %w", i, err)
+			// A key the loader refuses is the gate's fault, and the client can
+			// act on it, so it is a refusal and not a server error.
+			reasons = append(reasons, fmt.Sprintf("gate key %d cannot verify signatures: %v", i, err))
+			continue
 		}
 		var tm root.TrustedMaterial = keyMaterial{key: root.NewExpiringKey(sv, time.Time{}, time.Time{})}
 		if logged != nil {

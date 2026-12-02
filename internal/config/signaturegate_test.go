@@ -2,6 +2,10 @@ package config_test
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"log/slog"
 	"strings"
 	"testing"
@@ -12,6 +16,21 @@ import (
 )
 
 const signatureGateKey = "-----BEGIN PUBLIC KEY-----\\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkRuTKHDnH0V8pZ0fuYI0zGNZeOQx\\nRZsibAOg7+meNN2FzUkKIAytob2DTSlOpxiXlcVXIAXeADyjQY2+3ykgCw==\\n-----END PUBLIC KEY-----\\n"
+
+// x25519Key is an X25519 public key, which parses as PKIX but cannot verify
+// signatures, written for a YAML double-quoted scalar.
+func x25519Key(t *testing.T) string {
+	t.Helper()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(key.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.ReplaceAll(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), "\n", `\n`)
+}
 
 func TestSignatureGate_ShortAndLongFormsAgree(t *testing.T) {
 	short := "lifecycle:\n  stages: [dev, prod]\n  gates:\n    prod:\n      - signature: {identities: [{issuer: https://i.example, subject: ci@example.com}, {issuer: https://i.example, subjectRegExp: 'https://github.com/acme/.*'}], keys: [\"" + signatureGateKey + "\"]}\n"
@@ -45,6 +64,7 @@ func TestSignatureGate_Rejects(t *testing.T) {
 		{"IdentityWithNeitherSubject", `{signature: {identities: [{issuer: i}]}}`, []string{"identities[0]", "exactly one of subject and subjectRegExp"}},
 		{"RegExpThatEscapesTheAnchorIsRefused", `{signature: {identities: [{issuer: i, subjectRegExp: "x)|(?:.*"}]}}`, []string{"identities[0].subjectRegExp", "does not compile"}},
 		{"RegExpDoesNotCompile", `{signature: {identities: [{issuer: i, subjectRegExp: "("}]}}`, []string{"identities[0].subjectRegExp", "does not compile"}},
+		{"KeyIsX25519AndCannotSign", "{signature: {keys: [\"" + x25519Key(t) + "\"]}}", []string{"keys[0]", "use RSA"}},
 		{"KeyIsNotPEM", `{signature: {keys: [nope]}}`, []string{"keys[0]", "is not PEM"}},
 		{"UnknownField", `{signature: {keys: [x], threshold: 2}}`, []string{`unknown field "threshold"`}},
 		{"TwoSignatureRules", "{signature: {keys: [\"" + signatureGateKey + "\"]}}, {signature: {keys: [\"" + signatureGateKey + "\"]}}", []string{"[1].signature", "one signature rule"}},

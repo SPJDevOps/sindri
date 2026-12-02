@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -25,8 +26,22 @@ func testPEM(t *testing.T) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }
 
+func x25519PEM(t *testing.T) string {
+	t.Helper()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(key.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
 func TestParseGateRule_SignatureRule(t *testing.T) {
 	pemKey, _ := json.Marshal(testPEM(t))
+	x25519Key, _ := json.Marshal(x25519PEM(t))
 	cases := []struct {
 		name    string
 		raw     string
@@ -42,6 +57,8 @@ func TestParseGateRule_SignatureRule(t *testing.T) {
 		{"IdentityWithoutSubject", `{"signature":{"identities":[{"issuer":"i"}]}}`, "exactly one of subject"},
 		{"IdentityWithBothSubjects", `{"signature":{"identities":[{"issuer":"i","subject":"s","subject_regexp":"s.*"}]}}`, "exactly one of subject"},
 		{"RegExpDoesNotCompile", `{"signature":{"identities":[{"issuer":"i","subject_regexp":"("}]}}`, "subject_regexp"},
+		{"KeyIsX25519AndCannotSign", `{"signature":{"keys":[` + string(x25519Key) + `]}}`, "keys[0]"},
+		{"RegExpThatEscapesTheAnchor", `{"signature":{"identities":[{"issuer":"i","subject_regexp":"x)|(?:.*"}]}}`, "subject_regexp"},
 		{"KeyIsNotPEM", `{"signature":{"keys":["not a key"]}}`, "keys[0]"},
 		{"KeyIsAPrivateKeyBlock", `{"signature":{"keys":["-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"]}}`, "keys[0]"},
 		{"BothEvidenceAndSignature", `{"evidence":"sbom","signature":{"keys":[` + string(pemKey) + `]}}`, "exactly one"},

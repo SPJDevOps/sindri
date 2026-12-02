@@ -3,6 +3,7 @@ package sigverify
 import (
 	"context"
 	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -420,6 +421,45 @@ func TestVerifyEntity_KeyBundleWithAVerifiableLogEntry(t *testing.T) {
 			}
 			if !strings.HasPrefix(m.KeyID, "sha256:") {
 				t.Errorf("match = %+v, want a key fingerprint", m)
+			}
+		})
+	}
+}
+
+// A gate key the verifier cannot load is a refusal the client can read, not a
+// failure of the server: the promotion is a gate violation, never a 500.
+func TestVerifyEntity_AKeyTheVerifierCannotLoadIsAViolation(t *testing.T) {
+	signer := newKey(t)
+	x, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(x.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	x25519 := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	entity := keyBundle(t, signer, manifest, false)
+	subject := manifestDigest(manifest)
+
+	for _, tc := range []struct {
+		name string
+		keys []string
+	}{
+		{"OnlyKeyIsX25519", []string{x25519}},
+		{"OnlyKeyIsNotPEM", []string{"not a key"}},
+		{"AnotherKeyStillMatches", []string{x25519, signer.pem}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := verifyEntity(context.Background(), entity, subject, Policy{Keys: tc.keys}, noRoot())
+			if tc.name == "AnotherKeyStillMatches" {
+				if err != nil {
+					t.Fatalf("verifyEntity: %v, want the usable key to match", err)
+				}
+				return
+			}
+			if got := reasonOf(t, err); !strings.Contains(got, "key") {
+				t.Errorf("reason = %q (match %+v), want it to name the unusable key", got, m)
 			}
 		})
 	}

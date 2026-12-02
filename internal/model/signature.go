@@ -2,6 +2,10 @@ package model
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -53,8 +57,32 @@ func ValidatePublicKeyPEM(s string) error {
 	if block.Type != "PUBLIC KEY" {
 		return fmt.Errorf("is a %q block, not a PUBLIC KEY", block.Type)
 	}
-	if _, err := x509.ParsePKIXPublicKey(block.Bytes); err != nil {
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
 		return fmt.Errorf("is not a public key: %w", err)
+	}
+	return checkSigningKey(pub)
+}
+
+// checkSigningKey admits what signature verification can load and what is
+// strong enough to trust: RSA of at least 2048 bits, ECDSA on P-256, P-384, or
+// P-521, and Ed25519. A key of another kind, such as X25519 (an encryption
+// key), would otherwise pass here and fail every promotion later.
+func checkSigningKey(pub any) error {
+	switch k := pub.(type) {
+	case *rsa.PublicKey:
+		if k.N.BitLen() < 2048 {
+			return fmt.Errorf("is an RSA key of %d bits; use at least 2048", k.N.BitLen())
+		}
+	case *ecdsa.PublicKey:
+		switch k.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		default:
+			return fmt.Errorf("is an ECDSA key on curve %s; use P-256, P-384, or P-521", k.Curve.Params().Name)
+		}
+	case ed25519.PublicKey:
+	default:
+		return fmt.Errorf("is a %T key; use RSA (2048 bits or more), ECDSA (P-256, P-384, P-521), or Ed25519", pub)
 	}
 	return nil
 }
