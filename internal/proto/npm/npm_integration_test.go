@@ -31,6 +31,7 @@ import (
 	"github.com/spj/sindri/internal/remote"
 	"github.com/spj/sindri/internal/resolve"
 	"github.com/spj/sindri/internal/server"
+	"github.com/spj/sindri/internal/storage"
 	"github.com/spj/sindri/internal/storage/memstore"
 	"github.com/spj/sindri/internal/testsupport"
 )
@@ -88,11 +89,18 @@ func newFixture(t *testing.T, publicURL string) *npmFixture {
 // newFixtureLogging is newFixture with the server's logger chosen by the test.
 func newFixtureLogging(t *testing.T, publicURL string, logger *slog.Logger) *npmFixture {
 	t.Helper()
+	return newFixtureRemote(t, publicURL, logger, remote.Options{}, memstore.New())
+}
+
+// newFixtureRemote is newFixtureLogging with the proxy client's options and the
+// blob store chosen by the test. The client's Registry is always the fixture's.
+func newFixtureRemote(t *testing.T, publicURL string, logger *slog.Logger, remoteOpts remote.Options, blobs storage.BlobStore) *npmFixture {
+	t.Helper()
 	database := testsupport.MigratedDB(t)
-	blobs := memstore.New()
 	store := cas.New(blobs, cas.WithReserver(db.NewBlobReserver(database, "memory")))
 	reg := registry.New(database, store, "memory")
-	resolver := resolve.New(reg, remote.New(remote.Options{Registry: reg}))
+	remoteOpts.Registry = reg
+	resolver := resolve.New(reg, remote.New(remoteOpts))
 
 	principals := tokenPrincipals{
 		adminToken:    {Subject: "bootstrap", Kind: auth.KindBootstrap, Admin: true},
