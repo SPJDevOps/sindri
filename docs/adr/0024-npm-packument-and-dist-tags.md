@@ -220,20 +220,26 @@ packuments) behind a proxy, one read held about 10 times its document size at pe
 the peak grew linearly with concurrent readers: 8 readers peaked at 1.5 to 1.9 GiB, 32 at
 8.6 to 9.5 GiB, and 64 at 14 GiB, where the reads took 30 seconds or longer and every
 upstream timeout and half the answers were lost. Reads now take a share of a 512 MiB
-budget (`golang.org/x/sync/semaphore`, in `internal/remote`) sized by the document: its
-declared length on a fetch, its recorded blob size on a cached read, times 8 for the
-parsed and rewritten copies, capped at the whole budget so a document larger than that
-runs alone. A read waits for its share and gives up with its context, and the 30 second
-upstream timeout does not run while it waits. A wait that ends is a 503 with `Retry-After`
-in npm's error shape. The handler gives back most of the share once the response is
-encoded and keeps what the buffer costs until it is written, so a slow client holds the
-buffer and not the parse. With the budget the same 64 readers peaked at 0.8 GiB, in 12 to 15
-seconds, with no failures. The budget is a bound on that estimate, not on the Go heap,
-which sat at about 1.5 times it; the factor was set from the measured 8 to 11. It is not
+budget (`golang.org/x/sync/semaphore`, in `internal/remote`) sized by the document: the
+bytes actually read on a fetch, never the declared length, since a registry's gzipped
+answer has none and any upstream could state a false one; its recorded blob size on a
+cached read. The weight is that size times 8 for the parsed and rewritten copies, capped
+at the whole budget so a document larger than that runs alone. A read waits for its
+share, for at most the upstream timeout and never past its context, and the upstream
+timeout does not run while it waits. A wait that ends is a 503 with `Retry-After` in
+npm's error shape. The handler gives the whole share back once the response is encoded,
+before it writes, so a slow client cannot hold budget that other readers wait for; the
+encoded buffer, one per response in flight, is outside the budget. With the budget the
+same 64 readers, served gzipped without a length like a real registry, peaked at 0.7
+GiB on cached reads in 10 seconds, with no failures. Cold fetches peaked at 1.8 GiB with
+32 readers and 3.1 GiB with 64, because the body is read before its share can be
+sized, so concurrent fetches each hold one copy outside the budget. The budget is a
+bound on its estimate, not on the Go heap, which sat at about 1.5 times it; the factor
+was set from the measured 8 to 11. It is not
 a setting: it is an option of the remote client, because a value that is right depends on
 the host's memory and no deployment has needed to say. A small packument weighs little, so
 installs that read hundreds of them do not queue behind a large one. Still open: reads of
-one package are not coalesced, and a hosted packument is not budgeted since it is derived
+one package are not coalesced, the bodies of concurrent cold fetches are not counted, and a hosted packument is not budgeted since it is derived
 from rows and not from an upstream document. The harness is `TestLoad_PackumentReadsThroughAProxy`
 (see CONTRIBUTING.md).
 

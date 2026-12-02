@@ -85,15 +85,6 @@ type NPMPackument struct {
 // exist at once. It is safe to call twice, and on a document with no share.
 func (p NPMPackument) Release() { p.held.release() }
 
-// ReleaseExceptEncoded is Release for a caller that has turned the document into
-// size bytes of response and is about to write them, which can take as long as a
-// slow client likes. It gives back what parsing and rewriting cost and keeps what
-// the encoded bytes cost, and returns the function that gives back the rest once
-// they are written. A document has to be released through one or the other.
-func (p NPMPackument) ReleaseExceptEncoded(size int) (release func()) {
-	return p.held.shrink(int64(size))
-}
-
 // versionWithFilename finds the version whose dist.tarball has this basename. A
 // filename is looked up rather than parsed, since name and version do not always
 // split cleanly. Two versions claiming one file are refused, because choosing
@@ -270,7 +261,7 @@ func (c *Client) loadNPMPackument(ctx context.Context, name string, entry regist
 	if err != nil {
 		return NPMPackument{}, err
 	}
-	held, err := c.packumentMemory.acquire(ctx, size)
+	held, err := c.acquirePackumentMemory(ctx, size)
 	if err != nil {
 		return NPMPackument{}, err
 	}
@@ -336,14 +327,23 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 		}
 		return NPMPackument{}, err
 	}
-	// The share is sized by what upstream declared, so a read of a small packument,
-	// which is nearly all of them, takes little and does not queue behind a large one.
-	declared := resp.ContentLength
-	if declared < 0 || declared > c.maxPackument {
-		declared = c.maxPackument
+	// Read first, bounded by maxPackument, and charged after: Content-Length is
+	// absent when the transport decompressed a gzipped answer, which is what a real
+	// registry sends, and upstream could state any length anyway. Only the bytes
+	// read are evidence of the size. Until the share is held, a read costs about
+	// one copy of the document.
+	body, err := readMetadata(resp.Body, c.maxPackument)
+	if err != nil {
+		reason := "unreadable"
+		if errors.Is(err, errMetadataTooLarge) {
+			reason = "oversize"
+		}
+		c.logPackumentFailure(ctx, repoName, name, reason, slog.Int64("limit", c.maxPackument))
+		return NPMPackument{}, err
 	}
+	_ = resp.Body.Close()
 	timer.Stop()
-	held, err := c.packumentMemory.acquire(caller, declared)
+	held, err := c.acquirePackumentMemory(caller, int64(len(body)))
 	if err != nil {
 		return NPMPackument{}, err
 	}
@@ -355,15 +355,6 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 			held.release()
 		}
 	}()
-	body, err := readMetadata(resp.Body, c.maxPackument)
-	if err != nil {
-		reason := "unreadable"
-		if errors.Is(err, errMetadataTooLarge) {
-			reason = "oversize"
-		}
-		c.logPackumentFailure(ctx, repoName, name, reason, slog.Int64("limit", c.maxPackument))
-		return NPMPackument{}, err
-	}
 	// Parsed before it is stored, so a bad document never replaces a good one.
 	doc, err := parseNPMPackument(name, body)
 	if err != nil {

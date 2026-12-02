@@ -15,17 +15,12 @@ const defaultNPMPackumentBudget = 512 << 20
 
 // packumentMemoryFactor is how many bytes of heap one byte of packument costs
 // while it is read, parsed and rewritten: the body, the parsed raw fields and
-// per-version maps, the rewritten copy, and the encoded response. SIN-74
-// measured about 10 for the whole read and about 8 once the encoded response
-// is not counted, since that buffer outlives the budget (it is held only until
-// the client has read it). The budget is a bound on this estimate, not on the
-// Go heap, which also carries garbage the collector has not reached.
+// per-version maps, and the rewritten copy. SIN-74 measured about 10 for the
+// whole read and about 8 without the encoded response, which is not charged: its
+// buffer is held until the client has read it, and a slow client must not hold
+// budget meanwhile. The budget is a bound on this estimate, not on the Go heap,
+// which also carries garbage the collector has not reached.
 const packumentMemoryFactor = 8
-
-// encodedMemoryFactor is what a byte of encoded response costs while it waits to
-// be written: the buffer is sized by doubling, so it can be up to twice its
-// length.
-const encodedMemoryFactor = 2
 
 // memoryBudget is a weighted semaphore counted in estimated heap bytes.
 type memoryBudget struct {
@@ -53,6 +48,15 @@ func (b *memoryBudget) acquire(ctx context.Context, size int64) (*heldBudget, er
 	return &heldBudget{sem: b.sem, weight: w}, nil
 }
 
+// acquirePackumentMemory waits for a share, for at most the client's timeout and
+// never past ctx. Holders are only ever parsing or encoding, so a wait that long
+// means the server is overloaded, and the reader is told to retry.
+func (c *Client) acquirePackumentMemory(ctx context.Context, size int64) (*heldBudget, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return c.packumentMemory.acquire(ctx, size)
+}
+
 // heldBudget is a share of the budget. Release is safe to call more than once,
 // and on a nil share.
 type heldBudget struct {
@@ -69,19 +73,4 @@ func (h *heldBudget) release() {
 	defer h.mu.Unlock()
 	h.sem.Release(h.weight)
 	h.weight = 0
-}
-
-// shrink gives back all of the share but the cost of keeping size bytes of
-// encoded output, and returns the function that gives back the rest. A share
-// that is already smaller than that is left alone.
-func (h *heldBudget) shrink(size int64) (release func()) {
-	if h == nil {
-		return func() {}
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	keep := min(max(size, 1)*encodedMemoryFactor, h.weight)
-	h.sem.Release(h.weight - keep)
-	h.weight = keep
-	return h.release
 }

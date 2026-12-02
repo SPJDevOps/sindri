@@ -25,6 +25,8 @@ package npm
 // the heap still held after the phase.
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"log/slog"
@@ -132,14 +134,27 @@ func TestLoad_PackumentReadsThroughAProxy(t *testing.T) {
 	for i, s := range shapes {
 		t.Logf("shape %d: %.1f MiB", i, float64(len(s))/(1<<20))
 	}
+	// Like a real registry, upstream gzips its answer and states no length, so the
+	// proxy's transport decompresses it and sees an unknown Content-Length. A gzip
+	// stream may be several members, so each shape is compressed once and the small
+	// head that carries the name is compressed per request.
+	compressed := make([][]byte, len(shapes))
+	for i, rest := range shapes {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		_, _ = zw.Write(rest)
+		_ = zw.Close()
+		compressed[i] = buf.Bytes()
+	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/")
-		rest := shapes[len(name)%len(shapes)] // the name's length picks the shape
 		head := `{"_id":"` + name + `","name":"` + name + `",`
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", strconv.Itoa(len(head)+len(rest)))
-		_, _ = io.WriteString(w, head)
-		_, _ = w.Write(rest)
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzip.NewWriter(w)
+		_, _ = io.WriteString(zw, head)
+		_ = zw.Close()
+		_, _ = w.Write(compressed[len(name)%len(compressed)]) // the name's length picks the shape
 	}))
 	t.Cleanup(upstream.Close)
 

@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/spj/sindri/internal/registry"
 )
 
 func TestMemoryBudget_ConcurrentHoldersNeverExceedTheBudget(t *testing.T) {
@@ -116,6 +118,28 @@ func TestMemoryBudget_CanceledWaitReturnsPromptlyWithTheContextError(t *testing.
 	}
 }
 
+func TestClient_PackumentWaitEndsAtTheClientTimeoutEvenWithNoDeadlineOnTheCaller(t *testing.T) {
+	c := New(Options{
+		Registry:                &registry.Registry{},
+		Timeout:                 30 * time.Millisecond,
+		NPMPackumentBudgetBytes: 10 * packumentMemoryFactor,
+	})
+	full, err := c.acquirePackumentMemory(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer full.release()
+
+	start := time.Now()
+	_, err = c.acquirePackumentMemory(t.Context(), 1) // t.Context() has no deadline
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("wait took %s, want about the 30ms timeout", elapsed)
+	}
+}
+
 func TestHeldBudget_ReleaseIsIdempotentAndNilSafe(t *testing.T) {
 	b := newMemoryBudget(2 * packumentMemoryFactor)
 	held, err := b.acquire(t.Context(), 1)
@@ -143,29 +167,5 @@ func TestHeldBudget_ReleaseIsIdempotentAndNilSafe(t *testing.T) {
 	defer cancel()
 	if _, err := b.acquire(ctx, 1); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("third acquire = %v, want a deadline: the double release freed extra room", err)
-	}
-}
-
-func TestHeldBudget_ShrinkKeepsOnlyWhatTheEncodedBytesCost(t *testing.T) {
-	b := newMemoryBudget(100 * packumentMemoryFactor)
-	held, err := b.acquire(t.Context(), 50) // 50 * factor
-	if err != nil {
-		t.Fatalf("acquire: %v", err)
-	}
-	release := held.shrink(10) // keeps 10 * encodedMemoryFactor
-
-	free := b.limit - 10*encodedMemoryFactor
-	if !b.sem.TryAcquire(free) {
-		t.Fatalf("after shrink, %d of the budget should be free", free)
-	}
-	b.sem.Release(free)
-	if b.sem.TryAcquire(free + 1) {
-		t.Fatal("after shrink, the encoded bytes' share was given back too")
-	}
-
-	release()
-	release()
-	if !b.sem.TryAcquire(b.limit) {
-		t.Fatal("after release, the whole budget should be free")
 	}
 }

@@ -63,35 +63,33 @@ func (h *handler) handlePackument(w http.ResponseWriter, r *http.Request, rt rou
 		return
 	}
 	// A proxied document is the large case (SIN-74). It is rewritten and encoded
-	// while it holds a share of the memory budget. Nothing of the parsed document
-	// is needed after that, so most of the share goes back before the write and a
-	// slow client holds only what its buffer costs.
-	body, release, err := h.encodeUpstream(rt.repo, resolved.Upstream)
+	// while it holds a share of the memory budget, and the whole share goes back
+	// before the write: a client that reads slowly must not hold budget that other
+	// readers wait for. The encoded buffer is then outside the budget, one per
+	// response in flight.
+	body, err := h.encodeUpstream(rt.repo, resolved.Upstream)
 	if err != nil {
 		mapRegistryError(w, err)
 		return
 	}
-	defer release()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
 
-// encodeUpstream is the rewritten document as the bytes writeJSON would send. The
-// function it returns gives back the budget the bytes still cost, and the caller
-// runs it once they are written. On an error the budget is already back.
-func (h *handler) encodeUpstream(repo string, up *remote.NPMPackument) ([]byte, func(), error) {
+// encodeUpstream is the rewritten document as the bytes writeJSON would send. It
+// releases the document's budget before it returns, on success and on error.
+func (h *handler) encodeUpstream(repo string, up *remote.NPMPackument) ([]byte, error) {
+	defer up.Release()
 	doc, err := h.rewriteUpstream(repo, *up)
 	if err != nil {
-		up.Release()
-		return nil, nil, err
+		return nil, err
 	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(doc); err != nil {
-		up.Release()
-		return nil, nil, fmt.Errorf("encoding packument of %s: %w", up.Name, err)
+		return nil, fmt.Errorf("encoding packument of %s: %w", up.Name, err)
 	}
-	return buf.Bytes(), up.ReleaseExceptEncoded(buf.Len()), nil
+	return buf.Bytes(), nil
 }
 
 // derivePackument builds a hosted package's document from its rows.
