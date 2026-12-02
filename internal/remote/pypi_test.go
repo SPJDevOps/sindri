@@ -48,3 +48,33 @@ func TestAbsolutizePyPIFileURLs_ResolvesAgainstThePage(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePyPIIndex_YankedCarriesTheReason(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		yanked     string
+		wantYanked bool
+		wantReason string
+	}{
+		{name: "absent", yanked: ``, wantYanked: false},
+		{name: "false", yanked: `,"yanked":false`, wantYanked: false},
+		{name: "true has no reason", yanked: `,"yanked":true`, wantYanked: true},
+		{name: "string is the reason", yanked: `,"yanked":"leaks a token"`, wantYanked: true, wantReason: "leaks a token"},
+		{name: "empty string is not yanked, as pip reads it", yanked: `,"yanked":""`, wantYanked: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := `{"name":"a","files":[{"filename":"a-1.0.tar.gz","url":"u","hashes":{}` + tc.yanked + `}]}`
+			idx, err := parsePyPIIndex([]byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := idx.Files[0]
+			if f.Yanked != tc.wantYanked || f.YankReason != tc.wantReason {
+				t.Fatalf("Yanked, YankReason = %v, %q; want %v, %q", f.Yanked, f.YankReason, tc.wantYanked, tc.wantReason)
+			}
+		})
+	}
+}

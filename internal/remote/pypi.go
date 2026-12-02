@@ -22,7 +22,10 @@ type PyPIIndexFile struct {
 	Hashes   map[string]string
 	Requires string
 	Size     int64
-	Yanked   bool
+	// Yanked is PEP 592 state as the upstream index gave it; YankReason is the
+	// reason string, empty when the upstream gave none.
+	Yanked     bool
+	YankReason string
 }
 
 // PyPIIndex is a parsed upstream project page.
@@ -257,12 +260,13 @@ func parsePyPIIndex(body []byte) (PyPIIndex, error) {
 		if f.Requires != nil {
 			req = *f.Requires
 		}
-		yanked := false
+		yanked, yankReason := false, ""
 		switch v := f.Yanked.(type) {
 		case bool:
 			yanked = v
 		case string:
-			yanked = v != ""
+			// pip reads an empty string as not yanked; so does this.
+			yanked, yankReason = v != "", v
 		}
 		// size is optional before api-version 1.1; -1 means unknown.
 		size := int64(-1)
@@ -270,12 +274,13 @@ func parsePyPIIndex(body []byte) (PyPIIndex, error) {
 			size = *f.Size
 		}
 		idx.Files = append(idx.Files, PyPIIndexFile{
-			Filename: f.Filename,
-			URL:      f.URL,
-			Hashes:   f.Hashes,
-			Requires: req,
-			Size:     size,
-			Yanked:   yanked,
+			Filename:   f.Filename,
+			URL:        f.URL,
+			Hashes:     f.Hashes,
+			Requires:   req,
+			Size:       size,
+			Yanked:     yanked,
+			YankReason: yankReason,
 		})
 	}
 	return idx, nil

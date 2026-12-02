@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/spj/sindri/internal/remote"
 	"github.com/spj/sindri/internal/resolve"
 )
 
@@ -141,6 +142,7 @@ func (h *handler) simpleProject(w http.ResponseWriter, r *http.Request, repo, pr
 			Hashes         map[string]string `json:"hashes"`
 			RequiresPython *string           `json:"requires-python"`
 			Size           int64             `json:"size"`
+			Yanked         any               `json:"yanked"`
 		}
 		files := make([]fileEntry, 0, len(entries))
 		versions := map[string]struct{}{}
@@ -167,6 +169,7 @@ func (h *handler) simpleProject(w http.ResponseWriter, r *http.Request, repo, pr
 				Hashes:         hashes,
 				RequiresPython: reqPtr,
 				Size:           size,
+				Yanked:         e.yankedJSON(),
 			})
 			versions[e.version] = struct{}{}
 		}
@@ -205,6 +208,7 @@ func (h *handler) simpleProject(w http.ResponseWriter, r *http.Request, repo, pr
 			b.WriteString(html.EscapeString(e.requires))
 			b.WriteString(`"`)
 		}
+		b.WriteString(e.yankedHTML())
 		b.WriteString(`>`)
 		b.WriteString(html.EscapeString(e.filename))
 		b.WriteString("</a><br/>\n")
@@ -221,6 +225,30 @@ type indexEntry struct {
 	requires string
 	size     int64 // negative when unknown
 	version  string
+	// yanked is PEP 592 state; yankReason is empty when none was given.
+	yanked     bool
+	yankReason string
+}
+
+// yankedJSON is PEP 691's "yanked": false, true, or the reason string.
+func (e indexEntry) yankedJSON() any {
+	switch {
+	case !e.yanked:
+		return false
+	case e.yankReason == "":
+		return true
+	default:
+		return e.yankReason
+	}
+}
+
+// yankedHTML is PEP 592's data-yanked attribute, with a leading space, or ""
+// for a file that is not yanked. The value is the reason, which may be empty.
+func (e indexEntry) yankedHTML() string {
+	if !e.yanked {
+		return ""
+	}
+	return ` data-yanked="` + html.EscapeString(e.yankReason) + `"`
 }
 
 // indexEntries lists every file a project page must link.
@@ -234,21 +262,35 @@ type indexEntry struct {
 func indexEntries(resolved resolve.PyPIProjectFiles) []indexEntry {
 	entries := make([]indexEntry, 0, len(resolved.Files))
 	placed := make(map[string]struct{}, len(resolved.Files))
+	// A proxy's yanked state is the upstream's, so a cached file is yanked as
+	// long as the index says so, with no copy of the flag to go stale.
+	upstream := map[string]remote.PyPIIndexFile{}
+	if resolved.Index != nil {
+		for _, f := range resolved.Index.Files {
+			upstream[f.Filename] = f
+		}
+	}
 	for _, f := range resolved.Files {
 		placed[f.Filename] = struct{}{}
-		entries = append(entries, indexEntry{
-			filename: f.Filename,
-			sha256:   f.Digest.Hex(),
-			requires: requiresPythonFromMetadata(f.Metadata),
-			size:     f.Size,
-			version:  f.Version,
-		})
+		e := indexEntry{
+			filename:   f.Filename,
+			sha256:     f.Digest.Hex(),
+			requires:   requiresPythonFromMetadata(f.Metadata),
+			size:       f.Size,
+			version:    f.Version,
+			yanked:     f.Yanked,
+			yankReason: f.YankReason,
+		}
+		if u, ok := upstream[f.Filename]; ok && u.Yanked {
+			e.yanked, e.yankReason = true, u.YankReason
+		}
+		entries = append(entries, e)
 	}
 	if resolved.Index == nil {
 		return entries
 	}
 	for _, f := range resolved.Index.Files {
-		if _, ok := placed[f.Filename]; ok || f.Yanked {
+		if _, ok := placed[f.Filename]; ok {
 			continue
 		}
 		entries = append(entries, indexEntry{
@@ -257,6 +299,9 @@ func indexEntries(resolved resolve.PyPIProjectFiles) []indexEntry {
 			requires: f.Requires,
 			size:     f.Size,
 			version:  versionFromPyPIFilename(f.Filename),
+
+			yanked:     f.Yanked,
+			yankReason: f.YankReason,
 		})
 	}
 	return entries
