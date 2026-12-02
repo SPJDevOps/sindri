@@ -220,6 +220,13 @@ func TestTemplates_Golden(t *testing.T) {
 			Facts:    repoFacts{IsProxy: true, Entries: 12, LastFetch: long},
 			Total:    1, From: 1, To: 1,
 			Rows: []pkgRow{{Name: "library/alpine", Href: "/ui/r/hub/-/package?name=library%2Falpine", Latest: "", Versions: 3}}}},
+		"repo-proxy-error": {"repo", repoPage{chrome: base, Sorts: packageSorts, ClearHref: "/ui/r/hub",
+			Repo:     repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true},
+			Upstream: "https://registry-1.docker.io",
+			Facts: repoFacts{IsProxy: true, Entries: 12, LastFetch: long,
+				Error: &upstreamErrorView{At: long, Text: "503 from registry-1.docker.io"}},
+			Total: 1, From: 1, To: 1,
+			Rows: []pkgRow{{Name: "library/alpine", Href: "/ui/r/hub/-/package?name=library%2Falpine", Latest: "", Versions: 3}}}},
 		"repo-proxy-empty": {"repo", repoPage{chrome: base, Sorts: packageSorts, ClearHref: "/ui/r/hub",
 			Repo:     repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true},
 			Upstream: "https://registry-1.docker.io", Facts: repoFacts{IsProxy: true}}},
@@ -245,6 +252,9 @@ func TestTemplates_Golden(t *testing.T) {
 		"package-pypi": {"package", packagePage{chrome: base,
 			Repo: repoView{Name: "internal-py", Type: "hosted", Protocol: "pypi"}, Package: "demo",
 			Versions: []versionRow{
+				// Yanked and approved at once: yanking is not a lifecycle event.
+				{Version: "2.0", Yanked: true, YankReason: "2.0 leaks a token", Published: long, Owners: []string{"repository:internal-py"}, Stage: stageView{Name: "prod"}, Size: 3000,
+					Severity: severityView{Scanned: true}, Files: []fileRow{{Filename: "demo-2.0.tar.gz", Size: 3000, Href: "/z"}}},
 				{Version: "1.0", Published: long, Owners: []string{"repository:internal-py"}, Stage: stageView{Name: "dev"}, Size: 2048 + 4096,
 					Severity: severityView{Scanned: false, Counts: []severityCount{{Severity: "high", Class: "sev-high", N: 2}}},
 					Files:    []fileRow{{Filename: "demo-1.0.tar.gz", Size: 2048, Href: "/x"}, {Filename: "demo-1.0-py3-none-any.whl", Size: 4096, Href: "/y"}}},

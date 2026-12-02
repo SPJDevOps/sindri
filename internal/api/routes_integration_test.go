@@ -68,6 +68,9 @@ func TestAPI_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 		"PUT /repositories/{repo}/packages/{name}/versions/{version}/files/{filename}":    {path: file + "new.txt", body: "new", as: "tok-a", status: http.StatusForbidden},
 		"DELETE /repositories/{repo}/packages/{name}/versions/{version}/files/{filename}": {path: file + "doomed.txt", as: "tok-a", status: http.StatusForbidden},
 
+		"POST /repositories/{repo}/pypi/{name}/{version}/yank":   {path: "/repositories/repo-a/pypi/demo/1.0/yank", body: `{}`, as: "tok-a", status: http.StatusForbidden},
+		"DELETE /repositories/{repo}/pypi/{name}/{version}/yank": {path: "/repositories/repo-a/pypi/demo/1.0/yank", as: "tok-a", status: http.StatusForbidden},
+
 		"DELETE /repositories/{repo}/claims/{name}": {path: "/repositories/repo-a/claims/%40acme%2Fui", as: "alice", status: http.StatusForbidden},
 
 		"GET /repositories/{repo}/blocked":             {path: "/repositories/repo-a/blocked", as: "alice", status: http.StatusForbidden},

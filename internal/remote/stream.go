@@ -42,6 +42,8 @@ type cachingBody struct {
 	cache       *registry.CacheWriter
 	place       func(context.Context, storage.BlobInfo) error
 	err         error // sticky: io.EOF after a clean finish
+	// fail reports an upstream failure to the repository's record (SIN-120).
+	fail func(error)
 }
 
 func (b *cachingBody) Read(p []byte) (int, error) {
@@ -67,10 +69,14 @@ func (b *cachingBody) Read(p []byte) (int, error) {
 		return n, nil
 	case errors.Is(err, io.EOF):
 		b.err = b.finish()
+		if !errors.Is(b.err, io.EOF) {
+			b.report(b.err)
+		}
 		return n, b.err
 	default:
-		b.err = fmt.Errorf("%w: reading upstream body: %w", ErrUpstreamUnavailable, err)
+		b.err = fmt.Errorf("%w: reading upstream body: %w", ErrUpstreamUnavailable, truncatedError{err})
 		b.abandon()
+		b.report(b.err)
 		return n, b.err
 	}
 }
@@ -81,16 +87,16 @@ func (b *cachingBody) finish() error {
 	actual := b.digester.Digest()
 	if b.size >= 0 && b.digester.Size() != b.size {
 		b.abandon()
-		return fmt.Errorf("%w: upstream sent %d bytes, promised %d", ErrUpstreamUnavailable, b.digester.Size(), b.size)
+		return fmt.Errorf("%w: %w", ErrUpstreamUnavailable, truncatedError{fmt.Errorf("upstream sent %d bytes, promised %d", b.digester.Size(), b.size)})
 	}
 	if b.expected.Valid() && actual != b.expected {
 		b.abandon()
-		return fmt.Errorf("%w: upstream bytes hash to %s, want %s", ErrUpstreamUnavailable, actual, b.expected)
+		return fmt.Errorf("%w: %w", ErrUpstreamUnavailable, invalidError{fmt.Errorf("upstream bytes hash to %s, want %s", actual, b.expected)})
 	}
 	if b.integrity != nil && !b.integrity.matches() {
 		b.abandon()
 		b.log.WarnContext(b.ctx, "upstream bytes failed their integrity check", slog.String("algorithm", b.integrity.algorithm))
-		return fmt.Errorf("%w: upstream bytes fail their %s integrity", ErrUpstreamUnavailable, b.integrity.algorithm)
+		return fmt.Errorf("%w: %w", ErrUpstreamUnavailable, invalidError{fmt.Errorf("upstream bytes fail their %s integrity", b.integrity.algorithm)})
 	}
 	if b.cache == nil {
 		return io.EOF
@@ -109,6 +115,13 @@ func (b *cachingBody) finish() error {
 		b.log.WarnContext(ctx, "proxy cache placement failed", slog.String("digest", actual.String()), slog.Any("error", err))
 	}
 	return io.EOF
+}
+
+// report tells the repository's record about a failed read, if a recorder is set.
+func (b *cachingBody) report(err error) {
+	if b.fail != nil {
+		b.fail(err)
+	}
 }
 
 func (b *cachingBody) abandon() {

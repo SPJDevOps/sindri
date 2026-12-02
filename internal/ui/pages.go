@@ -252,6 +252,17 @@ func (h *handler) facts(r *http.Request, repo model.Repository) (repoFacts, erro
 			return f, err
 		}
 		f.Entries, f.LastFetch = stats.Entries, stats.LastFetched
+		// The failure is shown only while it is the latest word from the
+		// upstream: a fetch that succeeded after it supersedes it, with no
+		// write on the success path.
+		last, err := h.opts.Registry.LastUpstreamError(ctx, repo.Name)
+		switch {
+		case errors.Is(err, registry.ErrNotFound):
+		case err != nil:
+			return f, err
+		case last.OccurredAt.After(stats.LastFetched):
+			f.Error = &upstreamErrorView{At: last.OccurredAt, Text: describeUpstreamError(last)}
+		}
 	case model.RepoTypeVirtual:
 	}
 	return f, nil
@@ -412,6 +423,11 @@ type versionRow struct {
 	Version    string
 	Tags       []string // the dist-tags that point here
 	Deprecated string   // an npm deprecation message; empty otherwise
+	// Yanked is PEP 592 state: every file of the version is yanked. YankReason
+	// is the reason given, empty when there was none. Lifecycle state is
+	// separate: a yanked version keeps its stage.
+	Yanked     bool
+	YankReason string
 	Published  time.Time
 	Owners     []string
 	Stage      stageView
@@ -562,6 +578,23 @@ type versionIn struct {
 	Files      []registry.PackageFile
 }
 
+// yankedVersion reads PEP 592 state off a version's files: it is yanked when
+// every file is, and carries the reason of the first yanked file.
+func yankedVersion(files []registry.PackageFile) (yanked bool, reason string) {
+	if len(files) == 0 {
+		return false, ""
+	}
+	for _, f := range files {
+		if !f.Yanked {
+			return false, ""
+		}
+		if reason == "" {
+			reason = f.YankReason
+		}
+	}
+	return true, reason
+}
+
 // versionRows builds the version table, highest version first, from one batch
 // of summaries for every file. distTags maps a version to the dist-tags that
 // point at it.
@@ -592,6 +625,7 @@ func (h *handler) versionRows(r *http.Request, repo model.Repository, pkg string
 	rows := make([]versionRow, 0, len(ins))
 	for _, v := range ins {
 		row := versionRow{Version: v.Version, Tags: distTags[v.Version], Deprecated: v.Deprecated, Published: v.Published}
+		row.Yanked, row.YankReason = yankedVersion(v.Files)
 		var fileDigests []model.Digest
 		for _, f := range v.Files {
 			row.Size += f.Size

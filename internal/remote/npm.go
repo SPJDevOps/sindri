@@ -286,9 +286,9 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 	// upstream and a read queued for memory has not been talking to it. A wait ends
 	// with the caller's context, not this one.
 	caller := ctx
-	ctx, cancel := context.WithCancel(caller)
-	defer cancel()
-	timer := time.AfterFunc(c.timeout, cancel)
+	ctx, cancelCause := context.WithCancelCause(caller)
+	defer cancelCause(context.Canceled)
+	timer := time.AfterFunc(c.timeout, func() { cancelCause(errUpstreamTimeout) })
 	defer timer.Stop()
 
 	resp, err := c.do(ctx, upstreamRequest{
@@ -409,7 +409,7 @@ func (c *Client) readPackumentBody(caller context.Context, timer *time.Timer, r 
 	small := min(int64(smallPackumentRead), c.maxPackument)
 	first, err := io.ReadAll(io.LimitReader(r, small+1))
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("%w: reading body: %w", ErrUpstreamUnavailable, err)
+		return nil, func() {}, fmt.Errorf("%w: reading body: %w", ErrUpstreamUnavailable, truncatedError{err})
 	}
 	if int64(len(first)) <= small {
 		return first, func() {}, nil
@@ -641,7 +641,7 @@ func (c *Client) FetchNPMTarball(ctx context.Context, repoName, name, filename s
 		return registry.PackageFile{}, nil, c.refusal(ctx, repoName, resp.StatusCode, classify(resp.StatusCode))
 	}
 
-	body := c.newCachingBody(streamCtx, resp, cancel, idle, model.Digest{}, func(ctx context.Context, info storage.BlobInfo) error {
+	body := c.newCachingBody(streamCtx, repoName, remote, resp, cancel, idle, model.Digest{}, func(ctx context.Context, info storage.BlobInfo) error {
 		_, err := c.reg.PlaceCachedFile(ctx, registry.PlaceCachedFileParams{
 			Repo:      repoName,
 			Package:   name,

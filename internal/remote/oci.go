@@ -173,7 +173,7 @@ var errMetadataTooLarge = errors.New("document exceeds the size bound")
 func readMetadata(r io.Reader, limit int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: reading body: %w", ErrUpstreamUnavailable, err)
+		return nil, fmt.Errorf("%w: reading body: %w", ErrUpstreamUnavailable, truncatedError{err})
 	}
 	if int64(len(body)) > limit {
 		return nil, fmt.Errorf("%w: %w (%d bytes)", ErrUpstreamUnavailable, errMetadataTooLarge, limit)
@@ -247,7 +247,7 @@ func (c *Client) FetchOCIBlob(ctx context.Context, repoName, image string, diges
 		cancel()
 		return nil, 0, c.classifyOCI(ctx, repoName, remote, resp)
 	}
-	body := c.newCachingBody(streamCtx, resp, cancel, idle, digest, func(ctx context.Context, info storage.BlobInfo) error {
+	body := c.newCachingBody(streamCtx, repoName, remote, resp, cancel, idle, digest, func(ctx context.Context, info storage.BlobInfo) error {
 		return c.reg.LinkCachedBlob(ctx, repoName, info)
 	})
 	return body, resp.ContentLength, nil
@@ -285,7 +285,7 @@ func (c *Client) fetchBearerToken(ctx context.Context, challenge string, ur upst
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realm, nil)
 	if err != nil {
-		return "", fmt.Errorf("%w: building token request: %w", ErrUpstreamUnavailable, err)
+		return "", fmt.Errorf("%w: building token request: %w", ErrUpstreamUnavailable, unrecordedError{err})
 	}
 	q := req.URL.Query()
 	if service != "" {

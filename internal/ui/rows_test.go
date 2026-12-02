@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/spj/sindri/internal/lifecycle"
+	"github.com/spj/sindri/internal/registry"
 )
 
 func scans(raw ...string) []json.RawMessage {
@@ -147,5 +148,27 @@ func TestPkgFilter_ParsesAndRendersTheURL(t *testing.T) {
 	}
 	if got := parsePkgFilter(url.Values{"q": {string(long)}}); len([]rune(got.Q)) != maxFilterLen {
 		t.Errorf("a %d-character query was not cut to %d", len(long), maxFilterLen)
+	}
+}
+
+func TestDescribeUpstreamError_NamesTheHostAndWhatHappened(t *testing.T) {
+	cases := []struct {
+		name string
+		in   registry.UpstreamError
+		want string
+	}{
+		{"Status", registry.UpstreamError{Kind: registry.UpstreamErrorStatus, Status: 503, Host: "registry-1.docker.io"}, "503 from registry-1.docker.io"},
+		{"Timeout", registry.UpstreamError{Kind: registry.UpstreamErrorTimeout, Host: "pypi.org"}, "no answer in time from pypi.org"},
+		{"TLS", registry.UpstreamError{Kind: registry.UpstreamErrorTLS, Host: "mirror.corp:8443"}, "TLS handshake with mirror.corp:8443 failed"},
+		{"Truncated", registry.UpstreamError{Kind: registry.UpstreamErrorTruncated, Host: "pypi.org"}, "response from pypi.org was cut short"},
+		{"Invalid", registry.UpstreamError{Kind: registry.UpstreamErrorInvalid, Host: "pypi.org"}, "response from pypi.org failed verification"},
+		{"Network", registry.UpstreamError{Kind: registry.UpstreamErrorNetwork, Host: "pypi.org"}, "could not reach pypi.org"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := describeUpstreamError(tc.in); got != tc.want {
+				t.Fatalf("describeUpstreamError = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

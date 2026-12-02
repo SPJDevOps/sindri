@@ -22,7 +22,10 @@ type PyPIIndexFile struct {
 	Hashes   map[string]string
 	Requires string
 	Size     int64
-	Yanked   bool
+	// Yanked is PEP 592 state as the upstream index gave it; YankReason is the
+	// reason string, empty when the upstream gave none.
+	Yanked     bool
+	YankReason string
 }
 
 // PyPIIndex is a parsed upstream project page.
@@ -235,6 +238,9 @@ func absolutizePyPIFileURLs(body []byte, page *url.URL) ([]byte, error) {
 	return out, nil
 }
 
+// maxYankReason caps an upstream yank reason, which each index page repeats.
+const maxYankReason = 1024
+
 func parsePyPIIndex(body []byte) (PyPIIndex, error) {
 	var raw struct {
 		Name     string   `json:"name"`
@@ -257,12 +263,17 @@ func parsePyPIIndex(body []byte) (PyPIIndex, error) {
 		if f.Requires != nil {
 			req = *f.Requires
 		}
-		yanked := false
+		yanked, yankReason := false, ""
 		switch v := f.Yanked.(type) {
 		case bool:
 			yanked = v
 		case string:
+			// pip reads an empty string as not yanked; so does this.
 			yanked = v != ""
+			// An upstream is untrusted and pip prints the reason on the
+			// installer's terminal. A reason that is all controls leaves the
+			// file yanked, with none.
+			yankReason = model.SanitizeText(v, maxYankReason)
 		}
 		// size is optional before api-version 1.1; -1 means unknown.
 		size := int64(-1)
@@ -270,12 +281,13 @@ func parsePyPIIndex(body []byte) (PyPIIndex, error) {
 			size = *f.Size
 		}
 		idx.Files = append(idx.Files, PyPIIndexFile{
-			Filename: f.Filename,
-			URL:      f.URL,
-			Hashes:   f.Hashes,
-			Requires: req,
-			Size:     size,
-			Yanked:   yanked,
+			Filename:   f.Filename,
+			URL:        f.URL,
+			Hashes:     f.Hashes,
+			Requires:   req,
+			Size:       size,
+			Yanked:     yanked,
+			YankReason: yankReason,
 		})
 	}
 	return idx, nil
@@ -324,7 +336,7 @@ func (c *Client) FetchPyPIFile(ctx context.Context, repoName, project, version, 
 		return registry.PackageFile{}, nil, c.refusal(ctx, repoName, resp.StatusCode, classify(resp.StatusCode))
 	}
 
-	body := c.newCachingBody(streamCtx, resp, cancel, idle, expectedDigest, func(ctx context.Context, info storage.BlobInfo) error {
+	body := c.newCachingBody(streamCtx, repoName, remote, resp, cancel, idle, expectedDigest, func(ctx context.Context, info storage.BlobInfo) error {
 		_, err := c.reg.PlaceCachedFile(ctx, registry.PlaceCachedFileParams{
 			Repo:      repoName,
 			Package:   project,

@@ -273,6 +273,16 @@ differently:
   and their delivery log. Other users do not see the link, and the page answers 404 for
   them.
 
+## Behaviour changes in 1.9
+
+- **Migration 00020 is additive.** It adds the `proxy_upstream_errors` table, which holds the
+  last upstream failure of each proxy repository (time, kind, status code, and host, never a
+  URL or body). A rollback to 1.8.x needs no database restore; the older binary ignores the
+  table.
+- **A proxy repository's page shows its last upstream error** while it is newer than the last
+  successful fetch. See [When a proxy cannot reach its
+  upstream](operations.md#when-a-proxy-cannot-reach-its-upstream).
+
 ## Rolling back
 
 Every migration stays backward compatible for one release, so the previous

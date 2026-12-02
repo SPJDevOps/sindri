@@ -58,8 +58,11 @@ LIMIT sqlc.arg('page_limit') OFFSET sqlc.arg('page_offset');
 
 -- name: ListVersionsForPackages :many
 -- Every version string of the named packages, for choosing which is current
--- (the ordering is a protocol's, so it happens in Go).
-SELECT v.package_id, v.version
+-- (the ordering is a protocol's, so it happens in Go). yanked is PEP 592's
+-- reading of a version: every file of it is yanked.
+SELECT v.package_id, v.version,
+       NOT EXISTS (SELECT 1 FROM files y
+                   WHERE y.version_id = v.id AND y.upstream_gone_at IS NULL AND y.yanked_at IS NULL) AS yanked
 FROM versions v
 WHERE v.package_id = ANY(sqlc.arg('package_ids')::uuid[])
   AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL);

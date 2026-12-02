@@ -24,8 +24,8 @@
     <tbody>
     {{range .Versions}}
       <tr>
-        <td><span class="mono">{{.Version}}</span>{{range .Tags}} <span class="pill">{{.}}</span>{{end}}{{if .Deprecated}} <span class="pill revoke">deprecated</span>{{end}}<button class="copy" type="button" data-copy="{{.Version}}" aria-label="Copy version">Copy</button>
-          {{if .Deprecated}}<span class="by">{{.Deprecated}}</span>{{end}}
+        <td><span class="mono">{{.Version}}</span>{{range .Tags}} <span class="pill">{{.}}</span>{{end}}{{if .Deprecated}} <span class="pill revoke">deprecated</span>{{end}}{{if .Yanked}} <span class="pill revoke">yanked</span>{{end}}<button class="copy" type="button" data-copy="{{.Version}}" aria-label="Copy version">Copy</button>
+          {{if .Deprecated}}<span class="by">{{.Deprecated}}</span>{{end}}{{if .Yanked}}<span class="by">{{if .YankReason}}{{.YankReason}}{{else}}yanked, no reason given{{end}}</span>{{end}}
           <span class="by">{{range $i, $f := .Files}}{{if $i}} {{end}}<a href="{{$f.Href}}">{{$f.Filename}}</a>{{end}}</span></td>
         <td>{{if .Published.IsZero}}-{{else}}{{ago .Published}}{{end}}</td>
         {{if not $.Repo.Upstream}}<td class="col-owners">{{range $i, $o := .Owners}}{{if $i}}, {{end}}<span class="mono">{{$o}}</span>{{else}}-{{end}}</td>

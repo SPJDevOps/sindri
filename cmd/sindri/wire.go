@@ -85,8 +85,8 @@ type buildOptions struct {
 	WebhookClient *http.Client
 }
 
-// build migrates the database and wires every component. close releases the
-// database pool.
+// build migrates the database and wires every component. close finishes the pending upstream failure records, then releases
+// the database pool.
 func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buildOptions) (*app, func(), error) {
 	dbOpts := db.Options{
 		URL:            cfg.Database.URL,
@@ -308,7 +308,12 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		notifier:       notifier,
 		deliverer:      deliverer,
 		webhookMetrics: webhookMx,
-	}, database.Close, nil
+	}, func() {
+		// After the server stopped (serve returned) and before the pool closes:
+		// the last upstream failure records are written through it.
+		remoteClient.Shutdown()
+		database.Close()
+	}, nil
 }
 
 // reconcileFile converges the database onto the desired state of a

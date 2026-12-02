@@ -150,6 +150,15 @@ type Client struct {
 	backoffMu    sync.Mutex
 	backoffUntil map[string]time.Time
 
+	// failedAt holds, per repository, when its last upstream failure was handed
+	// to the recorder (SIN-120): the in-process half of the once-a-minute limit.
+	failMu   sync.Mutex
+	failedAt map[string]time.Time
+	// failClosed is set by Shutdown. It is read and the WaitGroup is added to
+	// under failMu, so no Add can race the Wait that follows the flag.
+	failClosed bool
+	failures   sync.WaitGroup
+
 	// tokenCache holds bearer tokens obtained from WWW-Authenticate
 	// challenges, keyed by registry host and image, since a token's scope is
 	// one repository.
@@ -224,6 +233,7 @@ func New(opts Options) *Client {
 		readLane:        semaphore.NewWeighted(max(1, opts.NPMPackumentBudgetBytes/opts.MaxNPMPackumentBytes)),
 		now:             opts.Now,
 		backoffUntil:    make(map[string]time.Time),
+		failedAt:        make(map[string]time.Time),
 		tokenCache:      make(map[string]cachedToken),
 	}
 }
@@ -237,7 +247,7 @@ func redirectClients(base *http.Client) (followed, pinned *http.Client) {
 	if limit == nil {
 		limit = func(_ *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
-				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+				return fmt.Errorf("%w: stopped after %d redirects", errRedirectLimit, maxRedirects)
 			}
 			return nil
 		}
@@ -306,10 +316,17 @@ type upstreamRequest struct {
 // and completing one bearer challenge when the upstream issues it. The caller
 // closes the response body.
 func (c *Client) do(ctx context.Context, ur upstreamRequest) (*http.Response, error) {
+	resp, err := c.exchange(ctx, ur)
+	c.observe(ctx, ur, resp, err)
+	return resp, err
+}
+
+// exchange is do without the failure bookkeeping.
+func (c *Client) exchange(ctx context.Context, ur upstreamRequest) (*http.Response, error) {
 	send := func(bearer string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, ur.method, ur.url, nil)
 		if err != nil {
-			return nil, fmt.Errorf("%w: building request: %w", ErrUpstreamUnavailable, err)
+			return nil, fmt.Errorf("%w: building request: %w", ErrUpstreamUnavailable, unrecordedError{err})
 		}
 		if ur.accept != "" {
 			req.Header.Set("Accept", ur.accept)
@@ -421,8 +438,9 @@ func sameOrigin(a, b string) bool {
 // The timeout covers the wait for response headers and then each gap between
 // body reads, so a slow but steady large download is not cut off.
 func (c *Client) openStream(ctx context.Context, ur upstreamRequest) (*http.Response, context.Context, context.CancelFunc, *time.Timer, error) {
-	streamCtx, cancel := context.WithCancel(ctx)
-	idle := time.AfterFunc(c.timeout, cancel)
+	streamCtx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(context.Canceled) }
+	idle := time.AfterFunc(c.timeout, func() { cancelCause(errUpstreamTimeout) })
 	resp, err := c.do(streamCtx, ur)
 	if err != nil {
 		idle.Stop()
@@ -434,7 +452,7 @@ func (c *Client) openStream(ctx context.Context, ur upstreamRequest) (*http.Resp
 }
 
 // newCachingBody wraps an upstream response opened by openStream.
-func (c *Client) newCachingBody(ctx context.Context, resp *http.Response, cancel context.CancelFunc, idle *time.Timer,
+func (c *Client) newCachingBody(ctx context.Context, repoName string, remote registry.Remote, resp *http.Response, cancel context.CancelFunc, idle *time.Timer,
 	expected model.Digest, place func(context.Context, storage.BlobInfo) error,
 ) *cachingBody {
 	cache, err := c.reg.NewCacheWriter(ctx)
@@ -454,6 +472,11 @@ func (c *Client) newCachingBody(ctx context.Context, resp *http.Response, cancel
 		size:        resp.ContentLength,
 		cache:       cache,
 		place:       place,
+		fail: func(err error) {
+			if kind, ok := failureOf(withCause(ctx, err)); ok {
+				c.noteFailure(ctx, repoName, remote, kind, 0)
+			}
+		},
 	}
 }
 

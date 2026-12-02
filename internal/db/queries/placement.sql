@@ -195,6 +195,7 @@ SELECT EXISTS (
 
 -- name: ListFilesByPackage :many
 SELECT f.id, f.version_id, f.blob_digest, f.filename, f.media_type, f.metadata,
+       f.yanked_at, f.yank_reason,
        v.version, v.published_at, b.size AS blob_size
 FROM files f
 JOIN versions v ON v.id = f.version_id
@@ -469,3 +470,30 @@ RETURNING *;
 SELECT * FROM repository_claim_releases
 WHERE repo_id = $1
 ORDER BY released_at, id;
+
+-- name: YankVersionFiles :execrows
+-- Marks every file of a hosted PyPI version yanked (PEP 592), as PyPI's own UI
+-- does. Yanking again replaces the reason and who yanked, and keeps the
+-- original yanked_at so the first yank stays the answer to "since when".
+UPDATE files f
+SET yanked_at = COALESCE(f.yanked_at, now()),
+    yank_reason = sqlc.arg('reason')::text,
+    yanked_by = sqlc.arg('actor')::text
+FROM versions v, packages p
+WHERE f.version_id = v.id
+  AND v.package_id = p.id
+  AND p.repo_id = sqlc.arg('repo_id')
+  AND p.normalized_name = sqlc.arg('normalized_name')
+  AND v.version = sqlc.arg('version')
+  AND f.upstream_gone_at IS NULL;
+
+-- name: UnyankVersionFiles :execrows
+UPDATE files f
+SET yanked_at = NULL, yank_reason = NULL, yanked_by = NULL
+FROM versions v, packages p
+WHERE f.version_id = v.id
+  AND v.package_id = p.id
+  AND p.repo_id = sqlc.arg('repo_id')
+  AND p.normalized_name = sqlc.arg('normalized_name')
+  AND v.version = sqlc.arg('version')
+  AND f.upstream_gone_at IS NULL;

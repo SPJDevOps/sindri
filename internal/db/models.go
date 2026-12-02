@@ -55,6 +55,9 @@ type File struct {
 	MediaType      string             `json:"media_type"`
 	Metadata       []byte             `json:"metadata"`
 	UpstreamGoneAt pgtype.Timestamptz `json:"upstream_gone_at"`
+	YankedAt       pgtype.Timestamptz `json:"yanked_at"`
+	YankReason     pgtype.Text        `json:"yank_reason"`
+	YankedBy       pgtype.Text        `json:"yanked_by"`
 }
 
 type Job struct {
@@ -159,6 +162,14 @@ type Provenance struct {
 	SourceRef  pgtype.Text `json:"source_ref"`
 	BuildRef   pgtype.Text `json:"build_ref"`
 	RecordedAt time.Time   `json:"recorded_at"`
+}
+
+type ProxyUpstreamError struct {
+	RepositoryID uuid.UUID   `json:"repository_id"`
+	OccurredAt   time.Time   `json:"occurred_at"`
+	Kind         string      `json:"kind"`
+	StatusCode   pgtype.Int4 `json:"status_code"`
+	UpstreamHost string      `json:"upstream_host"`
 }
 
 type Remote struct {

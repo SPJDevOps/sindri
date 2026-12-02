@@ -7,7 +7,8 @@
     <dt>Managed by</dt><dd>{{.Repo.ManagedBy}}</dd>
     {{if .Facts.IsHosted}}<dt>Lifecycle stages</dt><dd>{{range .Facts.Stages}}<span class="pill">{{.}}</span> {{else}}<span class="hint">none defined on this server</span>{{end}}</dd>{{end}}
     {{if .Facts.IsProxy}}<dt>Cached entries</dt><dd>{{.Facts.Entries}}</dd>
-    <dt>Last successful fetch</dt><dd>{{if .Facts.LastFetch.IsZero}}<span class="hint">never</span>{{else}}{{ago .Facts.LastFetch}}{{end}}</dd>{{end}}
+    <dt>Last successful fetch</dt><dd>{{if .Facts.LastFetch.IsZero}}<span class="hint">never</span>{{else}}{{ago .Facts.LastFetch}}{{end}}</dd>{{with .Facts.Error}}
+    <dt>Last upstream error</dt><dd>{{ago .At}}: {{.Text}}</dd>{{end}}{{end}}
   </dl>
 </section>{{with .Use}}
 {{template "use" .}}{{end}}

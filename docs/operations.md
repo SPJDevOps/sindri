@@ -119,6 +119,52 @@ repository, which hold no claims. Each release is recorded in the
 freed. A name released and published again starts with no live versions but with its
 retired numbers still refused.
 
+## When a proxy cannot reach its upstream
+
+A proxy repository's page in the UI shows **Last upstream error** under the cached entry
+count and the last successful fetch, for example "12 minutes ago: 503 from
+registry-1.docker.io". It also reads "no answer in time from", "TLS handshake with ... failed",
+"response from ... was cut short" or "could not reach" when the failure was not a status.
+The line appears only while the failure is newer than the last successful fetch, so it
+disappears by itself once the upstream answers again.
+
+Sindri keeps one record per proxy: the time, the kind of failure, the status code if there
+was one, and the upstream host. It never keeps a URL, a header, or a response body, and it
+writes at most once a minute per repository, so an outage does not add load to the database.
+Because of that limit, a failure within a minute of the previous recorded one may not show
+until the window has passed. Only signs of an unhealthy upstream are recorded: a 5xx, a 429,
+a refused credential (401 or 403, when the repository has credentials), a timeout, a failed
+connection or TLS handshake, and a body cut short. A 404 is an answer, not a failure, and
+other 4xx statuses are what a malformed request earns; neither is recorded. The record is best effort: a failed
+write is logged and the request that triggered it is unaffected.
+
+## Yanking a PyPI release
+
+twine has no yank command, so a publisher yanks a release of a hosted PyPI repository
+([PEP 592](https://peps.python.org/pep-0592/)) through the management API. It needs the
+write role on the repository, the one that publishes:
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"leaks a token"}' \
+  "localhost:8080/api/v1/repositories/internal/pypi/demo-package/2.0/yank"   # yank
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "localhost:8080/api/v1/repositories/internal/pypi/demo-package/2.0/yank"   # un-yank
+```
+
+Both answer 204. The version is yanked as a whole, every file of it, and the project name
+is normalized as PEP 503 does. The JSON body and its `reason` are optional, and a reason
+over 1,024 bytes is a 400. A project or version that does not exist, and a repository that
+is not a hosted PyPI repository (npm, OCI, a proxy, a virtual repository), is a 404: a
+proxy's yanked state is its upstream's. Yanking again replaces the reason and who yanked,
+and keeps the time of the first yank; un-yanking a version that is not yanked is a no-op.
+
+Yanking never deletes bytes, never touches lifecycle state, and is not a lifecycle event:
+the version keeps whatever stage it was approved for. The state lives in the nullable
+`files.yanked_at`, `yank_reason`, and `yanked_by` columns (migration 00021, additive, so
+a rollback to the previous version only stops marking files as yanked). See
+[the pip page](clients/pip.md#yanking-a-release) for what clients see.
+
 ## Metrics and alerts
 
 `GET /metrics` serves Prometheus metrics with no authentication, so keep it off the public
