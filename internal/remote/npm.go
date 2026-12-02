@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
@@ -71,6 +72,26 @@ type NPMPackument struct {
 	// Dropped counts the version entries the document listed that were left out
 	// because they could not be served safely.
 	Dropped int
+
+	// held is this document's share of the packument memory budget, if it has
+	// one. Copies of the document share it.
+	held *heldBudget
+}
+
+// Release gives back the memory budget the document holds. A caller that got a
+// document from FetchNPMPackument calls it once it no longer needs the document
+// and anything derived from it in memory (the rewritten response, for a
+// handler), and never before: the budget is what bounds how many such documents
+// exist at once. It is safe to call twice, and on a document with no share.
+func (p NPMPackument) Release() { p.held.release() }
+
+// ReleaseExceptEncoded is Release for a caller that has turned the document into
+// size bytes of response and is about to write them, which can take as long as a
+// slow client likes. It gives back what parsing and rewriting cost and keeps what
+// the encoded bytes cost, and returns the function that gives back the rest once
+// they are written. A document has to be released through one or the other.
+func (p NPMPackument) ReleaseExceptEncoded(size int) (release func()) {
+	return p.held.shrink(int64(size))
 }
 
 // versionWithFilename finds the version whose dist.tarball has this basename. A
@@ -245,20 +266,37 @@ func (c *Client) loadNPMPackument(ctx context.Context, name string, entry regist
 	if err != nil {
 		return NPMPackument{}, fmt.Errorf("cached packument digest: %w", err)
 	}
+	size, err := c.reg.MetadataBlobSize(ctx, digest)
+	if err != nil {
+		return NPMPackument{}, err
+	}
+	held, err := c.packumentMemory.acquire(ctx, size)
+	if err != nil {
+		return NPMPackument{}, err
+	}
 	body, err := c.reg.ReadBlobBytes(ctx, digest)
 	if err != nil {
+		held.release()
 		return NPMPackument{}, err
 	}
 	doc, err := parseNPMPackument(name, body)
 	if err != nil {
+		held.release()
 		return NPMPackument{}, fmt.Errorf("cached packument of %s: %w", name, err)
 	}
+	doc.held = held
 	return doc, nil
 }
 
 func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name string, remote registry.Remote) (NPMPackument, error) {
-	ctx, cancel := c.withTimeout(ctx)
+	// The timeout is a timer the memory wait pauses, because it covers talking to
+	// upstream and a read queued for memory has not been talking to it. A wait ends
+	// with the caller's context, not this one.
+	caller := ctx
+	ctx, cancel := context.WithCancel(caller)
 	defer cancel()
+	timer := time.AfterFunc(c.timeout, cancel)
+	defer timer.Stop()
 
 	resp, err := c.do(ctx, upstreamRequest{
 		method:    http.MethodGet,
@@ -272,6 +310,10 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 		reason := "request failed"
 		if errors.Is(err, errRedirectRefused) {
 			reason = "redirect refused"
+		}
+		if caller.Err() == nil && ctx.Err() != nil {
+			// The timer fired: upstream did not answer in time.
+			err = down(fmt.Errorf("upstream did not answer within %s: %w", c.timeout, context.DeadlineExceeded))
 		}
 		c.logPackumentFailure(ctx, repoName, name, reason)
 		return NPMPackument{}, err
@@ -294,6 +336,25 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 		}
 		return NPMPackument{}, err
 	}
+	// The share is sized by what upstream declared, so a read of a small packument,
+	// which is nearly all of them, takes little and does not queue behind a large one.
+	declared := resp.ContentLength
+	if declared < 0 || declared > c.maxPackument {
+		declared = c.maxPackument
+	}
+	timer.Stop()
+	held, err := c.packumentMemory.acquire(caller, declared)
+	if err != nil {
+		return NPMPackument{}, err
+	}
+	timer.Reset(c.timeout)
+	// Released here on every failure below, and by the caller after a success.
+	success := false
+	defer func() {
+		if !success {
+			held.release()
+		}
+	}()
 	body, err := readMetadata(resp.Body, c.maxPackument)
 	if err != nil {
 		reason := "unreadable"
@@ -326,6 +387,8 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 	if err := c.reg.PutCacheEntry(ctx, repoName, key, registry.CacheHit, digest.String()); err != nil {
 		return NPMPackument{}, err
 	}
+	doc.held = held
+	success = true
 	return doc, nil
 }
 
@@ -474,6 +537,7 @@ func (c *Client) FetchNPMTarball(ctx context.Context, repoName, name, filename s
 		return file, rc, err
 	}
 	doc, docErr := c.FetchNPMPackument(ctx, repoName, name)
+	defer doc.Release()
 	if docErr == nil || errors.Is(docErr, ErrUpstreamUnavailable) {
 		if file, rc, err := c.reg.GetNPMTarball(ctx, repoName, name, filename); err == nil {
 			return file, rc, nil

@@ -34,6 +34,9 @@ func TestMapRegistryError(t *testing.T) {
 		{name: "digest mismatch", err: cas.ErrDigestMismatch, wantStatus: http.StatusBadRequest},
 		{name: "refused tarball", err: fmt.Errorf("%w: bad header", errTarballRefused), wantStatus: http.StatusBadRequest},
 		{name: "oversized unpack is the client's", err: errUnpackedTooLarge, wantStatus: http.StatusBadRequest},
+		{name: "wait for packument memory canceled is a retryable 503", err: fmt.Errorf("waiting for packument memory: %w", context.Canceled), wantStatus: http.StatusServiceUnavailable},
+		{name: "wait for packument memory timed out is a retryable 503", err: fmt.Errorf("waiting for packument memory: %w", context.DeadlineExceeded), wantStatus: http.StatusServiceUnavailable},
+		{name: "upstream timeout stays a 502", err: fmt.Errorf("%w: %w", resolve.ErrUpstreamUnavailable, context.DeadlineExceeded), wantStatus: http.StatusBadGateway},
 		{name: "wrapped sentinel", err: fmt.Errorf("publishing: %w", registry.ErrNotFound), wantStatus: http.StatusNotFound},
 		{name: "unknown error leaks nothing", err: errors.New("pq: password for db-host-7 failed"), wantStatus: http.StatusInternalServerError, wantLeak: "db-host-7"},
 	}

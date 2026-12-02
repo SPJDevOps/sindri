@@ -130,6 +130,8 @@ type Client struct {
 	log     *slog.Logger
 	// maxPackument bounds an npm packument read into memory.
 	maxPackument int64
+	// packumentMemory bounds the memory of all packuments in flight at once.
+	packumentMemory *memoryBudget
 	// now is the clock the cache TTL and the refresh backoff read.
 	now func() time.Time
 
@@ -164,6 +166,11 @@ type Options struct {
 	// MaxNPMPackumentBytes bounds an npm packument read into memory; zero means
 	// 128 MiB. Tests lower it to stay cheap.
 	MaxNPMPackumentBytes int64
+	// NPMPackumentBudgetBytes bounds the memory spent, across all requests at once,
+	// on reading, parsing and rewriting npm packuments, counted in document bytes
+	// times a per-byte cost (see packumentMemoryFactor); zero means 512 MiB. A read
+	// waits for its share and gives up with its context. Tests lower it.
+	NPMPackumentBudgetBytes int64
 	// Now is the clock for cache freshness and the refresh backoff; nil means
 	// time.Now. Tests inject one to cross a backoff window without waiting.
 	Now func() time.Time
@@ -189,21 +196,25 @@ func New(opts Options) *Client {
 	if opts.MaxNPMPackumentBytes <= 0 {
 		opts.MaxNPMPackumentBytes = maxNPMPackumentBytes
 	}
+	if opts.NPMPackumentBudgetBytes <= 0 {
+		opts.NPMPackumentBudgetBytes = defaultNPMPackumentBudget
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
 	followed, pinned := redirectClients(opts.HTTPClient)
 	return &Client{
-		reg:          opts.Registry,
-		http:         followed,
-		pinned:       pinned,
-		creds:        opts.Credentials,
-		timeout:      opts.Timeout,
-		log:          opts.Logger,
-		maxPackument: opts.MaxNPMPackumentBytes,
-		now:          opts.Now,
-		backoffUntil: make(map[string]time.Time),
-		tokenCache:   make(map[string]cachedToken),
+		reg:             opts.Registry,
+		http:            followed,
+		pinned:          pinned,
+		creds:           opts.Credentials,
+		timeout:         opts.Timeout,
+		log:             opts.Logger,
+		maxPackument:    opts.MaxNPMPackumentBytes,
+		packumentMemory: newMemoryBudget(opts.NPMPackumentBudgetBytes),
+		now:             opts.Now,
+		backoffUntil:    make(map[string]time.Time),
+		tokenCache:      make(map[string]cachedToken),
 	}
 }
 
