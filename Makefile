@@ -158,6 +158,11 @@ logs:
 clean:
 	rm -rf $(BIN_DIR) dist site coverage.out coverage.html
 
+## tidy-check: Fail if go.mod or go.sum is not tidy, as CI does.
+.PHONY: tidy-check
+tidy-check:
+	go mod tidy -diff
+
 ## ci: Everything CI runs, in order.
 .PHONY: ci
-ci: lint test build
+ci: tidy-check lint test build
