@@ -14,6 +14,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
@@ -21,6 +22,7 @@ import (
 	"github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
+	"github.com/sigstore/sigstore-go/pkg/tlog"
 	"github.com/sigstore/sigstore-go/pkg/verify"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/sigstore/sigstore/pkg/signature/options"
@@ -329,6 +331,95 @@ func TestVerifyEntity_DSSEStatements(t *testing.T) {
 			}
 			if got := reasonOf(t, err); !strings.Contains(got, tc.wantReason) {
 				t.Errorf("reason = %q, want %q", got, tc.wantReason)
+			}
+		})
+	}
+}
+
+// keyBundleLogged is a key-signed bundle whose hashedrekord entry the virtual
+// Rekor really signs. Rekor v1 entries carry a signed entry timestamp and an
+// integrated time (withPromise); Rekor v2 entries carry neither, only an
+// inclusion proof with a signed checkpoint.
+func keyBundleLogged(t *testing.T, vs *ca.VirtualSigstore, k keyPair, artifact []byte, withPromise bool) *bundle.Bundle {
+	t.Helper()
+	b := keyBundle(t, k, artifact, false)
+	sc, err := b.SignatureContent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := sc.MessageSignatureContent()
+	body := []byte(`{"apiVersion":"0.0.1","kind":"hashedrekord","spec":{` +
+		`"data":{"hash":{"algorithm":"sha256","value":"` + hex.EncodeToString(msg.Digest()) + `"}},` +
+		`"signature":{"content":"` + base64.StdEncoding.EncodeToString(msg.Signature()) + `","publicKey":{"content":"` + base64.StdEncoding.EncodeToString([]byte(k.pem)) + `"}}}}`)
+	logID, err := vs.RekorLogID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logIDRaw, err := hex.DecodeString(logID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := vs.GetInclusionProof(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootHash, err := hex.DecodeString(*proof.RootHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &protorekor.TransparencyLogEntry{
+		LogIndex:    *proof.LogIndex,
+		LogId:       &protocommon.LogId{KeyId: logIDRaw},
+		KindVersion: &protorekor.KindVersion{Kind: "hashedrekord", Version: "0.0.1"},
+		InclusionProof: &protorekor.InclusionProof{
+			LogIndex: *proof.LogIndex, RootHash: rootHash, TreeSize: *proof.TreeSize,
+			Checkpoint: &protorekor.Checkpoint{Envelope: *proof.Checkpoint},
+		},
+		CanonicalizedBody: body,
+	}
+	if withPromise {
+		integrated := time.Now().Add(time.Minute).Unix()
+		set, err := vs.RekorSignPayload(tlog.RekorPayload{
+			Body: base64.StdEncoding.EncodeToString(body), IntegratedTime: integrated, LogIndex: *proof.LogIndex, LogID: logID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry.IntegratedTime = integrated
+		entry.InclusionPromise = &protorekor.InclusionPromise{SignedEntryTimestamp: set}
+	}
+	pb := b.Bundle
+	pb.VerificationMaterial.TlogEntries = []*protorekor.TransparencyLogEntry{entry}
+	out, err := bundle.NewBundle(pb)
+	if err != nil {
+		t.Fatalf("building the logged key bundle: %v", err)
+	}
+	return out
+}
+
+// A key signature with a log entry verifies when the root lists the log, with
+// or without an integrated time: Rekor v2 entries have none, and the signing
+// time then comes from the log's checkpoint, as it does for keyless bundles.
+func TestVerifyEntity_KeyBundleWithAVerifiableLogEntry(t *testing.T) {
+	signer := newKey(t)
+	subject := manifestDigest(manifest)
+	vs := newVirtual(t)
+	cases := []struct {
+		name        string
+		withPromise bool
+	}{
+		{"RekorV1EntryWithIntegratedTime", true},
+		{"RekorV2EntryWithoutIntegratedTime", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entity := keyBundleLogged(t, vs, signer, manifest, tc.withPromise)
+			m, err := verifyEntity(context.Background(), entity, subject, Policy{Keys: []string{signer.pem}}, rootOf(withoutCT{vs}))
+			if err != nil {
+				t.Fatalf("verifyEntity: %v", err)
+			}
+			if !strings.HasPrefix(m.KeyID, "sha256:") {
+				t.Errorf("match = %+v, want a key fingerprint", m)
 			}
 		})
 	}

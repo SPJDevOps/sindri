@@ -183,7 +183,9 @@ signatures:
 A key-signed bundle that carries a **transparency log entry** (cosign adds one unless you
 pass `--tlog-upload=false`) has that entry verified, so it needs the root too. If no root
 is available, that bundle is refused with `no trusted root available to verify its
-transparency log entry`; Sindri does not ignore an entry it cannot check. A bundle without
+transparency log entry`; Sindri does not ignore an entry it cannot check. The entry may be a
+Rekor v1 entry or a Rekor v2 entry, which carries no integrated time: a key has no validity
+window, so the entry is checked against the root but no signing time is required. A bundle without
 an entry verifies offline against the keys, always.
 
 ## The bare `signature` gate

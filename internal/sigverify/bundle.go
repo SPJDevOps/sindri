@@ -189,7 +189,10 @@ func verifyKeyed(ctx context.Context, entity verify.SignedEntity, artifact verif
 			return match{}, reject("no trusted root available to verify its transparency log entry: %v", err)
 		}
 		logged = tm
-		opts = []verify.VerifierOption{verify.WithTransparencyLog(1), verify.WithIntegratedTimestamps(1)}
+		// The gate's key has no validity window, so no signing time is needed,
+		// and Rekor v2 entries carry none (no integrated time, no signed entry
+		// timestamp). The entry itself must still verify.
+		opts = []verify.VerifierOption{verify.WithTransparencyLog(1), verify.WithNoObserverTimestamps()}
 	}
 
 	var reasons []string
