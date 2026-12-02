@@ -117,7 +117,7 @@ func verifyKeyless(ctx context.Context, entity verify.SignedEntity, artifact ver
 		return match{}, reject("signature does not verify: the verifier reported no certificate")
 	}
 	cert := res.Signature.Certificate
-	return match{Issuer: cert.Extensions.Issuer, Subject: cert.SubjectAlternativeName}, nil
+	return match{Issuer: cert.Issuer, Subject: cert.SubjectAlternativeName}, nil
 }
 
 // certificateOptions requires from the trust root what the root can check: the
