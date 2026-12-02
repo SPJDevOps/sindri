@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/spj/sindri/internal/registry"
@@ -29,6 +30,10 @@ func TestFailureOf_ClassifiesHowARequestFailed(t *testing.T) {
 		{"CallerWentAway", down(context.Canceled), "", false},
 		{"BodyCutShort", fmt.Errorf("%w: reading body: %w", ErrUpstreamUnavailable, truncatedError{io.ErrUnexpectedEOF}), registry.UpstreamErrorTruncated, true},
 		{"BodyOversize", fmt.Errorf("%w: %w", ErrUpstreamUnavailable, errMetadataTooLarge), "", false},
+		{"RedirectRefused", scrubUserinfo(&url.Error{Op: "Get", URL: "http://a/b", Err: errRedirectRefused}), "", false},
+		{"RedirectRefusedAfterDown", fmt.Errorf("%w: %w", ErrUpstreamUnavailable, down(&url.Error{Op: "Get", URL: "http://a/b", Err: errRedirectRefused})), "", false},
+		{"RedirectLimit", fmt.Errorf("%w: %w", ErrUpstreamUnavailable, down(&url.Error{Op: "Get", URL: "http://a/b", Err: errRedirectLimit})), "", false},
+		{"RequestNeverBuilt", fmt.Errorf("%w: building request: %w", ErrUpstreamUnavailable, unrecordedError{&url.Error{Op: "parse", URL: "::", Err: errors.New("bad")}}), "", false},
 		{"Unrelated", errors.New("database is down"), "", false},
 	}
 	for _, tc := range cases {
@@ -53,6 +58,36 @@ func TestUpstreamHost_KeepsOnlyTheHost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := recordedHost(tc.in); got != tc.want {
 				t.Fatalf("recordedHost(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecordableStatus_OnlyUpstreamHealthIsRecorded(t *testing.T) {
+	cases := []struct {
+		name       string
+		code       int
+		credential bool
+		want       bool
+	}{
+		{"Success", 200, false, false},
+		{"NotFound", 404, true, false},
+		{"BadRequest", 400, true, false},
+		{"MethodNotAllowed", 405, true, false},
+		{"URITooLong", 414, true, false},
+		{"TooManyRequests", 429, false, true},
+		{"InternalError", 500, false, true},
+		{"BadGateway", 502, false, true},
+		{"Unavailable", 503, false, true},
+		{"AnonymousUnauthorized", 401, false, false},
+		{"AnonymousForbidden", 403, false, false},
+		{"CredentialedUnauthorized", 401, true, true},
+		{"CredentialedForbidden", 403, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := recordableStatus(tc.code, tc.credential); got != tc.want {
+				t.Fatalf("recordableStatus(%d, %v) = %v, want %v", tc.code, tc.credential, got, tc.want)
 			}
 		})
 	}

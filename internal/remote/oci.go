@@ -285,7 +285,7 @@ func (c *Client) fetchBearerToken(ctx context.Context, challenge string, ur upst
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realm, nil)
 	if err != nil {
-		return "", fmt.Errorf("%w: building token request: %w", ErrUpstreamUnavailable, err)
+		return "", fmt.Errorf("%w: building token request: %w", ErrUpstreamUnavailable, unrecordedError{err})
 	}
 	q := req.URL.Query()
 	if service != "" {

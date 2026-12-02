@@ -244,7 +244,7 @@ func redirectClients(base *http.Client) (followed, pinned *http.Client) {
 	if limit == nil {
 		limit = func(_ *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
-				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+				return fmt.Errorf("%w: stopped after %d redirects", errRedirectLimit, maxRedirects)
 			}
 			return nil
 		}
@@ -323,7 +323,7 @@ func (c *Client) exchange(ctx context.Context, ur upstreamRequest) (*http.Respon
 	send := func(bearer string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, ur.method, ur.url, nil)
 		if err != nil {
-			return nil, fmt.Errorf("%w: building request: %w", ErrUpstreamUnavailable, err)
+			return nil, fmt.Errorf("%w: building request: %w", ErrUpstreamUnavailable, unrecordedError{err})
 		}
 		if ur.accept != "" {
 			req.Header.Set("Accept", ur.accept)

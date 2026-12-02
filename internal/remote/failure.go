@@ -47,6 +47,30 @@ type truncatedError struct{ error }
 
 func (e truncatedError) Unwrap() error { return e.error }
 
+// unrecordedError marks an error that is Sindri's or the document's, not the
+// upstream's health: a request that could not be built from a bad URL.
+type unrecordedError struct{ error }
+
+func (e unrecordedError) Unwrap() error { return e.error }
+
+// errRedirectLimit is why a followed request stopped at too many redirects.
+var errRedirectLimit = errors.New("too many redirects")
+
+// recordableStatus says whether an upstream answer with this status is a
+// failure of the upstream: a 5xx or a 429, and a 401 or 403 only when Sindri
+// sent a credential (an anonymous refusal is the upstream hiding a name). The
+// other 4xx answer a request a reader can shape with a malformed name, so they
+// say nothing about the upstream's health.
+func recordableStatus(code int, credentialed bool) bool {
+	switch {
+	case code >= http.StatusInternalServerError, code == http.StatusTooManyRequests:
+		return true
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return credentialed
+	}
+	return false
+}
+
 // invalidError marks a complete body that failed verification.
 type invalidError struct{ error }
 
@@ -55,10 +79,13 @@ func (e invalidError) Unwrap() error { return e.error }
 // failureOf says how err, an error from talking to an upstream, would be named
 // on the repository page. ok is false for what is not an upstream failure: a
 // caller that went away, a 404 (an answer), a document that is too large, a
-// registry that is busy, or an error of Sindri's own.
+// registry that is busy, a redirect Sindri refused or gave up on (a property of
+// one file's link, which the log names, not of the upstream's health), a
+// request that could not be built, or an error of Sindri's own.
 func failureOf(err error) (kind registry.UpstreamErrorKind, ok bool) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errMetadataTooLarge) ||
-		errors.Is(err, ErrBusy) || errors.Is(err, ErrUpstreamNotFound) {
+		errors.Is(err, ErrBusy) || errors.Is(err, ErrUpstreamNotFound) ||
+		errors.Is(err, errRedirectRefused) || errors.Is(err, errRedirectLimit) {
 		return "", false
 	}
 	var (
@@ -69,9 +96,12 @@ func failureOf(err error) (kind registry.UpstreamErrorKind, ok bool) {
 		record           tls.RecordHeaderError
 		netErr           net.Error
 		invalid          invalidError
+		unrecorded       unrecordedError
 		truncated        truncatedError
 	)
 	switch {
+	case errors.As(err, &unrecorded):
+		return "", false
 	case errors.As(err, &invalid):
 		return registry.UpstreamErrorInvalid, true
 	case errors.As(err, &unknownAuthority), errors.As(err, &invalidCert), errors.As(err, &hostname),
@@ -108,12 +138,7 @@ func (c *Client) observe(ctx context.Context, ur upstreamRequest, resp *http.Res
 		}
 		return
 	}
-	switch code := resp.StatusCode; {
-	case code < http.StatusBadRequest || code == http.StatusNotFound:
-	case (code == http.StatusUnauthorized || code == http.StatusForbidden) && ur.tokenKey != "" && ur.remote.CredentialsRef == "":
-		// An anonymous OCI caller refused a name: the registry saying it is not
-		// there for us, which resolution treats as a miss (ErrUpstreamHidden).
-	default:
+	if code := resp.StatusCode; recordableStatus(code, ur.remote.CredentialsRef != "") {
 		c.noteFailure(ctx, ur.repo, ur.remote, registry.UpstreamErrorStatus, code)
 	}
 }

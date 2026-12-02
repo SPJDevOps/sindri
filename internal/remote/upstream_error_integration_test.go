@@ -303,6 +303,20 @@ func TestUpstreamError_ACallerHangUpIsNotATimeout(t *testing.T) {
 	}
 }
 
+func TestUpstreamError_AClientErrorIsNotAnUpstreamFailure(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusRequestURITooLong, http.StatusUnauthorized} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			e := newFailEnv(t)
+			e.status.Store(int32(status))
+			_, _ = e.client.FetchPyPIIndex(t.Context(), "pypi", "left-pad")
+			e.client.Drain()
+			if got, err := e.reg.LastUpstreamError(t.Context(), "pypi"); !errors.Is(err, registry.ErrNotFound) {
+				t.Errorf("recorded %+v (err %v) for a %d, want nothing", got, err, status)
+			}
+		})
+	}
+}
+
 type fakeClock struct {
 	now time.Time
 }
