@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/spj/sindri/internal/db"
@@ -247,7 +248,7 @@ func (s *Service) change(ctx context.Context, p ChangeParams, action Action) (Ev
 			return Event{}, fmt.Errorf("%w: %s may promote only into the stages its lifecycle lists, and %s is not one of them",
 				ErrNotPromotable, repo.Name, stage.Name)
 		}
-		evidenceIDs, err = evaluateGates(ctx, q, p.Digest, stage, signed)
+		evidenceIDs, err = evaluateGates(ctx, q, p.Digest, repo.ID, stage, signed)
 		if err != nil {
 			return Event{}, err
 		}
@@ -388,7 +389,7 @@ func resolveTarget(ctx context.Context, q *db.Queries, p ChangeParams) (db.Repos
 // presence rule that lacks its evidence and every severity rule that failed,
 // so one attempt shows everything to fix. Any other failure, including an
 // unreadable stored rule or scan metadata, fails closed.
-func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, stage db.LifecycleStage, signed map[string]signatureOutcome) ([]uuid.UUID, error) {
+func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, stage db.LifecycleStage, signed map[string]signatureOutcome) ([]uuid.UUID, error) {
 	gates, err := q.ListGatesForStage(ctx, stage.ID)
 	if err != nil {
 		return nil, fmt.Errorf("loading gates for %s: %w", stage.Name, err)
@@ -424,7 +425,7 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, stag
 			loaded = true
 		}
 		if rule.Scan == nil && newest == nil {
-			rows, err := q.ListNewestEvidenceByType(ctx, digest.String())
+			rows, err := q.ListNewestEvidenceByType(ctx, db.ListNewestEvidenceByTypeParams{SubjectDigest: digest.String(), RepoID: pgtype.UUID{Bytes: repoID, Valid: true}})
 			if err != nil {
 				return nil, fmt.Errorf("loading evidence of %s: %w", digest, err)
 			}
@@ -449,7 +450,7 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, stag
 	}
 	for _, rule := range rules {
 		if rule.Signature != nil {
-			id, vs, err := recordSignature(ctx, q, digest, rule, signed)
+			id, vs, err := recordSignature(ctx, q, digest, repoID, rule, signed)
 			if err != nil {
 				return nil, err
 			}

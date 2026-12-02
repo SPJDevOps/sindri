@@ -113,6 +113,18 @@ func (r *Registry) GetRepository(ctx context.Context, name string) (model.Reposi
 	return repositoryFromRow(row), nil
 }
 
+// GetRepositoryByID returns one repository by id.
+func (r *Registry) GetRepositoryByID(ctx context.Context, id uuid.UUID) (model.Repository, error) {
+	row, err := r.q.GetRepositoryByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Repository{}, ErrNotFound
+		}
+		return model.Repository{}, fmt.Errorf("getting repository %s: %w", id, err)
+	}
+	return repositoryFromRow(row), nil
+}
+
 // ListRepositoriesParams controls cursor pagination over repositories.
 type ListRepositoriesParams struct {
 	After string

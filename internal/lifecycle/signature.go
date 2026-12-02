@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/model"
@@ -111,7 +112,7 @@ func ruleKey(r GateRule) string {
 // evidence produced by Sindri, whose body is the bundle blob, and its id is
 // returned for the ledger. A missing outcome, which means the stage's gates
 // changed since the verification, refuses: a rule is never passed unverified.
-func recordSignature(ctx context.Context, q *db.Queries, digest model.Digest, rule GateRule, signed map[string]signatureOutcome) (uuid.UUID, []GateViolation, error) {
+func recordSignature(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, rule GateRule, signed map[string]signatureOutcome) (uuid.UUID, []GateViolation, error) {
 	out, ok := signed[ruleKey(rule)]
 	if !ok {
 		return uuid.Nil, []GateViolation{{Rule: rule.String(), Reason: "the stage's gates changed while the signature was being verified; promote again"}}, nil
@@ -143,6 +144,7 @@ func recordSignature(ctx context.Context, q *db.Queries, digest model.Digest, ru
 		BlobDigest:    out.result.Bundle.String(),
 		Metadata:      raw,
 		CreatedBy:     evidenceCreator,
+		RepoID:        pgtype.UUID{Bytes: repoID, Valid: true},
 	})
 	if err != nil {
 		return uuid.Nil, nil, fmt.Errorf("recording signature evidence for %s: %w", digest, err)

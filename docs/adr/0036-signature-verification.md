@@ -61,6 +61,19 @@ second decision.
    pushed to another repository for the same digest does not count. The bundle's bytes
    are read through `cas` only after that check.
 
+   The evidence a verification records is placed the same way. It names the signer
+   (the issuer and subject, which for a keyless signature can be an email address or a
+   CI workflow URI) and its body is the bundle, which are exactly what the referrers API
+   shows only to readers of the repository the bundle was pushed to. So the evidence row
+   records the repository it was verified in (`evidence.repo_id`, migration 00022,
+   additive and nullable; NULL means subject-wide, as for every earlier row and every
+   document a client attaches). The evidence list, the evidence download, and the UI
+   artifact page show a row with a `repo_id` only to a caller who can read that
+   repository, and answer 404 for its bytes otherwise. A bare `signature` presence rule
+   reads only subject-wide rows and rows of the repository being promoted into. Ledger
+   entries and notifications carry evidence ids only, never the metadata or the bytes.
+   Reading a subject through any repository that holds it is not enough.
+
 6. **The gate.** The verifying form is a mapping in the gates list:
    `signature: {identities: [...], keys: [...]}`. An identity is an OIDC issuer plus
    either an exact `subject` or a `subjectRegExp`, which is anchored (`^(?:...)$`) so a

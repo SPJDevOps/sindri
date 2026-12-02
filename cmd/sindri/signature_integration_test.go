@@ -287,3 +287,71 @@ func TestSignatureGate_ABareGateIsNotSatisfiedByAReferrer(t *testing.T) {
 		t.Fatalf("promote: %d %s, want 409 missing [signature]", got.status, got.body)
 	}
 }
+
+// Invariant I2: the evidence a verification records names the signer, and the
+// bundle bytes are the signer's identity too. Both are visible only to a
+// caller who can read the repository the signature was verified in, even when
+// another repository holds the same image.
+func TestSignatureGate_EvidenceIsVisibleOnlyToReadersOfTheVerifyingRepository(t *testing.T) {
+	k := newSigKey(t)
+	s := signatureStack(t, k)
+	img := s.push("docker", "1.0", "leak")
+	if again := s.push("other", "1.0", "leak"); again != img {
+		t.Fatalf("the same image has two digests: %s and %s", img, again)
+	}
+	s.pushSignature("docker", img, signatureBundle(t, k, img))
+	if got := s.tryPromote(img, "docker", "prod"); got.status != http.StatusCreated {
+		t.Fatalf("promote: %d %s, want 201", got.status, got.body)
+	}
+	_, items := s.evidence(img)
+	var evID string
+	for _, it := range items {
+		if it.Type == "signature" {
+			evID = it.ID
+		}
+	}
+	if evID == "" {
+		t.Fatalf("no signature evidence recorded: %+v", items)
+	}
+
+	otherReader := s.issueToken(`{"name":"other-read","repository":"other","role":"read"}`)
+	if r := s.request(http.MethodGet, "/v2/docker/referrers/"+img, nil, bearer(otherReader.Token)); r.status != http.StatusNotFound {
+		t.Fatalf("referrers in docker for a reader of other: %d, want 404", r.status)
+	}
+	list := s.request(http.MethodGet, "/api/v1/subjects/"+img+"/evidence", nil, bearer(otherReader.Token))
+	if list.status != http.StatusOK || strings.Contains(string(list.body), evID) || strings.Contains(string(list.body), "key_id") {
+		t.Errorf("evidence list for a reader of other: %d %s, want no signature evidence", list.status, list.body)
+	}
+	if r := s.request(http.MethodGet, "/api/v1/subjects/"+img+"/evidence/"+evID, nil, bearer(otherReader.Token)); r.status != http.StatusNotFound {
+		t.Errorf("evidence bytes for a reader of other: %d, want 404", r.status)
+	}
+
+	dockerReader := s.issueToken(`{"name":"docker-read","repository":"docker","role":"read"}`)
+	list = s.request(http.MethodGet, "/api/v1/subjects/"+img+"/evidence", nil, bearer(dockerReader.Token))
+	if list.status != http.StatusOK || !strings.Contains(string(list.body), evID) {
+		t.Errorf("evidence list for a reader of docker: %d %s, want the signature evidence", list.status, list.body)
+	}
+	if r := s.request(http.MethodGet, "/api/v1/subjects/"+img+"/evidence/"+evID, nil, bearer(dockerReader.Token)); r.status != http.StatusOK {
+		t.Errorf("evidence bytes for a reader of docker: %d, want 200", r.status)
+	}
+}
+
+// A verification made in one repository is that repository's: a bare gate in
+// another repository holding the same image is not satisfied by it.
+func TestSignatureGate_ABareGateDoesNotReadAnotherRepositorysVerification(t *testing.T) {
+	k := newSigKey(t)
+	s := signatureStack(t, k)
+	img := s.push("docker", "1.0", "scoped")
+	s.push("other", "1.0", "scoped")
+	s.pushSignature("docker", img, signatureBundle(t, k, img))
+	if got := s.tryPromote(img, "docker", "prod"); got.status != http.StatusCreated {
+		t.Fatalf("promote in docker: %d %s, want 201", got.status, got.body)
+	}
+	if got := s.tryPromote(img, "docker", "legacy"); got.status != http.StatusCreated {
+		t.Fatalf("bare gate in docker: %d %s, want 201 from the verification made there", got.status, got.body)
+	}
+	got := s.tryPromote(img, "other", "legacy")
+	if got.status != http.StatusConflict || len(got.Error.Missing) != 1 || got.Error.Missing[0] != "signature" {
+		t.Fatalf("bare gate in other: %d %s, want 409 missing [signature]", got.status, got.body)
+	}
+}

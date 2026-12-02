@@ -19,8 +19,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/spj/sindri/internal/auth"
 	"github.com/spj/sindri/internal/cas"
 	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/model"
@@ -73,6 +75,48 @@ type Evidence struct {
 	// always attaches client evidence with an empty object, so a client can
 	// never claim to be a trusted producer.
 	Metadata json.RawMessage
+	// RepoID is the repository a Sindri verification was made in, and uuid.Nil
+	// for evidence that belongs to the subject as a whole. Evidence with a
+	// RepoID is read only by callers who can read that repository (ADR 36).
+	RepoID uuid.UUID
+}
+
+// Reader decides whether the caller may read a repository. List and Open
+// call it for evidence tied to a repository and hide that evidence when it
+// reports false or fails. A nil Reader hides all of it, so a caller that
+// forgets to pass one sees less, not more.
+type Reader func(ctx context.Context, repoID uuid.UUID) (bool, error)
+
+// ReadableBy returns the Reader for a principal: a repository is readable when
+// auth.Authorize allows a read on it. lookup finds a repository by id and may
+// return an error that satisfies isGone for a repository that no longer
+// exists; that evidence is then hidden.
+func ReadableBy(p auth.Principal, lookup func(context.Context, uuid.UUID) (model.Repository, error), isGone func(error) bool) Reader {
+	return func(ctx context.Context, id uuid.UUID) (bool, error) {
+		repo, err := lookup(ctx, id)
+		if err != nil {
+			if isGone(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		return auth.Authorize(p, repo, auth.RoleRead) == nil, nil
+	}
+}
+
+// visible reports whether row may be shown to the caller behind can.
+func visible(ctx context.Context, can Reader, repo pgtype.UUID) (bool, error) {
+	if !repo.Valid {
+		return true, nil
+	}
+	if can == nil {
+		return false, nil
+	}
+	ok, err := can(ctx, uuid.UUID(repo.Bytes))
+	if err != nil {
+		return false, fmt.Errorf("checking read access to evidence repository %s: %w", uuid.UUID(repo.Bytes), err)
+	}
+	return ok, nil
 }
 
 // AttachParams describes a document to attach.
@@ -183,8 +227,9 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (Evidence, error) 
 	return ev, nil
 }
 
-// List returns a subject's evidence, oldest first.
-func (s *Service) List(ctx context.Context, subject model.Digest) ([]Evidence, error) {
+// List returns the evidence of a subject that the caller behind can may see,
+// oldest first.
+func (s *Service) List(ctx context.Context, subject model.Digest, can Reader) ([]Evidence, error) {
 	if err := s.requireSubject(ctx, subject); err != nil {
 		return nil, err
 	}
@@ -194,6 +239,13 @@ func (s *Service) List(ctx context.Context, subject model.Digest) ([]Evidence, e
 	}
 	out := make([]Evidence, 0, len(rows))
 	for _, row := range rows {
+		ok, err := visible(ctx, can, row.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
 		ev, err := s.fromRow(ctx, subject, row)
 		if err != nil {
 			return nil, err
@@ -219,8 +271,9 @@ func (s *Service) NewestSindriScans(ctx context.Context, subject model.Digest) (
 }
 
 // Open returns one evidence document and its bytes. The lookup is scoped by
-// subject, so an evidence id never reaches bytes on its own.
-func (s *Service) Open(ctx context.Context, subject model.Digest, id string) (Evidence, io.ReadCloser, error) {
+// subject, so an evidence id never reaches bytes on its own, and evidence tied
+// to a repository the caller cannot read is not found.
+func (s *Service) Open(ctx context.Context, subject model.Digest, id string, can Reader) (Evidence, io.ReadCloser, error) {
 	if !subject.Valid() {
 		return Evidence{}, nil, fmt.Errorf("%w: subject digest is required", ErrInvalidInput)
 	}
@@ -234,6 +287,13 @@ func (s *Service) Open(ctx context.Context, subject model.Digest, id string) (Ev
 			return Evidence{}, nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 		}
 		return Evidence{}, nil, fmt.Errorf("looking up evidence %s: %w", id, err)
+	}
+	ok, err := visible(ctx, can, row.RepoID)
+	if err != nil {
+		return Evidence{}, nil, err
+	}
+	if !ok {
+		return Evidence{}, nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	ev, err := s.fromRow(ctx, subject, row)
 	if err != nil {
@@ -265,6 +325,7 @@ func (s *Service) fromRow(ctx context.Context, subject model.Digest, row db.Evid
 		CreatedAt: row.CreatedAt,
 		CreatedBy: row.CreatedBy,
 		Metadata:  json.RawMessage(row.Metadata),
+		RepoID:    uuid.UUID(row.RepoID.Bytes),
 	}, nil
 }
 

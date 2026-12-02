@@ -195,7 +195,11 @@ is not evidence for it. The loader logs a warning for each one, and a later rele
 remove it. Replace it with the `signature` mapping above.
 
 A stage can have both a bare `signature` and one mapping. The evidence a verifying gate
-records is ordinary `signature` evidence, so it also satisfies a bare gate on another stage.
+records is ordinary `signature` evidence, so it also satisfies a bare gate on another stage of the
+same repository. The evidence is tied to the repository it was verified in: it names the signer
+and carries the bundle, so only callers who can read that repository see it in the evidence
+list, the evidence download, and the artifact page, and another repository holding the same
+image neither shows nor counts it.
 
 ## Limits
 
