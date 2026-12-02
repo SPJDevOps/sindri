@@ -119,6 +119,21 @@ repository, which hold no claims. Each release is recorded in the
 freed. A name released and published again starts with no live versions but with its
 retired numbers still refused.
 
+## When a proxy cannot reach its upstream
+
+A proxy repository's page in the UI shows **Last upstream error** under the cached entry
+count and the last successful fetch, for example "12 minutes ago: 503 from
+registry-1.docker.io". It also reads "no answer in time from", "TLS handshake with ... failed",
+"response from ... was cut short" or "could not reach" when the failure was not a status.
+The line appears only while the failure is newer than the last successful fetch, so it
+disappears by itself once the upstream answers again.
+
+Sindri keeps one record per proxy: the time, the kind of failure, the status code if there
+was one, and the upstream host. It never keeps a URL, a header, or a response body, and it
+writes at most once a minute per repository, so an outage does not add load to the database.
+A 404 is an answer, not a failure, and is not recorded. The record is best effort: a failed
+write is logged and the request that triggered it is unaffected.
+
 ## Metrics and alerts
 
 `GET /metrics` serves Prometheus metrics with no authentication, so keep it off the public

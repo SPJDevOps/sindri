@@ -2,6 +2,7 @@ package ui
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
@@ -320,4 +321,33 @@ type repoFacts struct {
 	IsProxy   bool
 	Entries   int64
 	LastFetch time.Time
+	// Error is the last upstream failure, set only while it is newer than the
+	// last successful fetch.
+	Error *upstreamErrorView
+}
+
+// upstreamErrorView is a proxy's last upstream failure as the page words it.
+type upstreamErrorView struct {
+	At   time.Time
+	Text string
+}
+
+// describeUpstreamError words a recorded failure for the repository page. It
+// names the host and what happened, and nothing the record does not hold.
+func describeUpstreamError(e registry.UpstreamError) string {
+	switch e.Kind {
+	case registry.UpstreamErrorStatus:
+		return fmt.Sprintf("%d from %s", e.Status, e.Host)
+	case registry.UpstreamErrorTimeout:
+		return "no answer in time from " + e.Host
+	case registry.UpstreamErrorTLS:
+		return "TLS handshake with " + e.Host + " failed"
+	case registry.UpstreamErrorTruncated:
+		return "response from " + e.Host + " was cut short"
+	case registry.UpstreamErrorInvalid:
+		return "response from " + e.Host + " failed verification"
+	case registry.UpstreamErrorNetwork:
+		return "could not reach " + e.Host
+	}
+	return "failed to answer from " + e.Host
 }

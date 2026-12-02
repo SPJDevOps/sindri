@@ -252,6 +252,17 @@ func (h *handler) facts(r *http.Request, repo model.Repository) (repoFacts, erro
 			return f, err
 		}
 		f.Entries, f.LastFetch = stats.Entries, stats.LastFetched
+		// The failure is shown only while it is the latest word from the
+		// upstream: a fetch that succeeded after it supersedes it, with no
+		// write on the success path.
+		last, err := h.opts.Registry.LastUpstreamError(ctx, repo.Name)
+		switch {
+		case errors.Is(err, registry.ErrNotFound):
+		case err != nil:
+			return f, err
+		case last.OccurredAt.After(stats.LastFetched):
+			f.Error = &upstreamErrorView{At: last.OccurredAt, Text: describeUpstreamError(last)}
+		}
 	case model.RepoTypeVirtual:
 	}
 	return f, nil
