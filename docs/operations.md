@@ -131,7 +131,11 @@ disappears by itself once the upstream answers again.
 Sindri keeps one record per proxy: the time, the kind of failure, the status code if there
 was one, and the upstream host. It never keeps a URL, a header, or a response body, and it
 writes at most once a minute per repository, so an outage does not add load to the database.
-A 404 is an answer, not a failure, and is not recorded. The record is best effort: a failed
+Because of that limit, a failure within a minute of the previous recorded one may not show
+until the window has passed. Only signs of an unhealthy upstream are recorded: a 5xx, a 429,
+a refused credential (401 or 403, when the repository has credentials), a timeout, a failed
+connection or TLS handshake, and a body cut short. A 404 is an answer, not a failure, and
+other 4xx statuses are what a malformed request earns; neither is recorded. The record is best effort: a failed
 write is logged and the request that triggered it is unaffected.
 
 ## Yanking a PyPI release

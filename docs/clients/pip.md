@@ -84,7 +84,8 @@ curl -fsS -X DELETE -H "Authorization: Bearer $SINDRI_TOKEN" \
 The name is normalized as PEP 503 does, so `Demo.Package` and `demo-package` are one
 project. The answer is 204, and 404 for an unknown project or version or a repository
 that is not a hosted PyPI repository. Yanking again replaces the reason; un-yanking a
-version that is not yanked is not an error. Sindri records who yanked and when.
+version that is not yanked is not an error. The version in the URL is matched as it was
+published, character for character: `2.0` does not match a file uploaded as `2.0.0`. Sindri records who yanked and when.
 
 The index then carries the yank in both serializations: `data-yanked="reason"` on the
 file's link in HTML (an empty value when no reason was given), and `"yanked": "reason"` or
@@ -100,3 +101,9 @@ A **proxy** repository does not yank anything itself. It carries each file's yan
 from the upstream's index through to its own, so a cached index matches what upstream says,
 and a yanked file is still downloadable when pinned. A virtual repository shows whatever
 its resolved member shows.
+
+A proxy's yanked state comes from the live upstream index, read when the index is fetched
+or refreshed. The web interface's yanked pill and the repository's version rows reflect only
+yanks made on hosted repositories, so a version yanked upstream is marked in the index pip
+reads and not in the UI. When the upstream index is unavailable, Sindri lists the files it
+has cached without yanked marks, because the state it would show is not known.
