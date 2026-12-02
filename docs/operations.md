@@ -115,7 +115,9 @@ any of the names still has a version: delete the files first, and nothing is rel
 is 404 when the repository holds no such claim, and 400 for a proxy, virtual, or OCI
 repository, which hold no claims. Each release is recorded in the
 `repository_claim_releases` table. The version numbers you deleted stay retired
-(ADR 24), so they cannot be published again; only the name is freed.
+(ADR 24), including across a release, so they cannot be published again; only the name is
+freed. A name released and published again starts with no live versions but with its
+retired numbers still refused.
 
 ## Metrics and alerts
 

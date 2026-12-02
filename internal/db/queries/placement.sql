@@ -327,15 +327,17 @@ SELECT EXISTS (
 
 -- name: InsertRetiredFile :exec
 -- Remembers that a hosted repository published and then deleted this file
--- (SIN-52). Idempotent: a name retires once.
-INSERT INTO retired_files (package_id, version, filename)
-VALUES ($1, $2, $3)
-ON CONFLICT (package_id, version, filename) DO NOTHING;
+-- (SIN-52). Idempotent: a name retires once. Keyed by repository and
+-- normalized name so a claim release (SIN-56) does not forget it; package_id
+-- is kept populated for a binary one version back.
+INSERT INTO retired_files (package_id, repo_id, name, version, filename)
+VALUES (sqlc.arg('package_id')::uuid, sqlc.arg('repo_id')::uuid, sqlc.arg('name')::text, sqlc.arg('version'), sqlc.arg('filename'))
+ON CONFLICT (repo_id, name, version, filename) DO NOTHING;
 
 -- name: IsVersionRetired :one
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = sqlc.arg('package_id') AND version = sqlc.arg('version')
+    WHERE repo_id = sqlc.arg('repo_id')::uuid AND name = sqlc.arg('name')::text AND version = sqlc.arg('version')
 );
 
 -- name: IsFilenameRetired :one
@@ -343,7 +345,7 @@ SELECT EXISTS (
 -- version-less PyPI download path resolves by filename alone.
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = sqlc.arg('package_id') AND filename = sqlc.arg('filename')
+    WHERE repo_id = sqlc.arg('repo_id')::uuid AND name = sqlc.arg('name')::text AND filename = sqlc.arg('filename')
 );
 
 -- name: InsertManifestSubject :exec

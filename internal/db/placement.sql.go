@@ -817,21 +817,31 @@ func (q *Queries) InsertManifestSubject(ctx context.Context, arg InsertManifestS
 }
 
 const insertRetiredFile = `-- name: InsertRetiredFile :exec
-INSERT INTO retired_files (package_id, version, filename)
-VALUES ($1, $2, $3)
-ON CONFLICT (package_id, version, filename) DO NOTHING
+INSERT INTO retired_files (package_id, repo_id, name, version, filename)
+VALUES ($1::uuid, $2::uuid, $3::text, $4, $5)
+ON CONFLICT (repo_id, name, version, filename) DO NOTHING
 `
 
 type InsertRetiredFileParams struct {
 	PackageID uuid.UUID `json:"package_id"`
+	RepoID    uuid.UUID `json:"repo_id"`
+	Name      string    `json:"name"`
 	Version   string    `json:"version"`
 	Filename  string    `json:"filename"`
 }
 
 // Remembers that a hosted repository published and then deleted this file
-// (SIN-52). Idempotent: a name retires once.
+// (SIN-52). Idempotent: a name retires once. Keyed by repository and
+// normalized name so a claim release (SIN-56) does not forget it; package_id
+// is kept populated for a binary one version back.
 func (q *Queries) InsertRetiredFile(ctx context.Context, arg InsertRetiredFileParams) error {
-	_, err := q.db.Exec(ctx, insertRetiredFile, arg.PackageID, arg.Version, arg.Filename)
+	_, err := q.db.Exec(ctx, insertRetiredFile,
+		arg.PackageID,
+		arg.RepoID,
+		arg.Name,
+		arg.Version,
+		arg.Filename,
+	)
 	return err
 }
 
@@ -903,19 +913,20 @@ func (q *Queries) IsDigestBlocked(ctx context.Context, arg IsDigestBlockedParams
 const isFilenameRetired = `-- name: IsFilenameRetired :one
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = $1 AND filename = $2
+    WHERE repo_id = $1::uuid AND name = $2::text AND filename = $3
 )
 `
 
 type IsFilenameRetiredParams struct {
-	PackageID uuid.UUID `json:"package_id"`
-	Filename  string    `json:"filename"`
+	RepoID   uuid.UUID `json:"repo_id"`
+	Name     string    `json:"name"`
+	Filename string    `json:"filename"`
 }
 
 // By filename within the package, whichever version it was under: the
 // version-less PyPI download path resolves by filename alone.
 func (q *Queries) IsFilenameRetired(ctx context.Context, arg IsFilenameRetiredParams) (bool, error) {
-	row := q.db.QueryRow(ctx, isFilenameRetired, arg.PackageID, arg.Filename)
+	row := q.db.QueryRow(ctx, isFilenameRetired, arg.RepoID, arg.Name, arg.Filename)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -924,17 +935,18 @@ func (q *Queries) IsFilenameRetired(ctx context.Context, arg IsFilenameRetiredPa
 const isVersionRetired = `-- name: IsVersionRetired :one
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = $1 AND version = $2
+    WHERE repo_id = $1::uuid AND name = $2::text AND version = $3
 )
 `
 
 type IsVersionRetiredParams struct {
-	PackageID uuid.UUID `json:"package_id"`
-	Version   string    `json:"version"`
+	RepoID  uuid.UUID `json:"repo_id"`
+	Name    string    `json:"name"`
+	Version string    `json:"version"`
 }
 
 func (q *Queries) IsVersionRetired(ctx context.Context, arg IsVersionRetiredParams) (bool, error) {
-	row := q.db.QueryRow(ctx, isVersionRetired, arg.PackageID, arg.Version)
+	row := q.db.QueryRow(ctx, isVersionRetired, arg.RepoID, arg.Name, arg.Version)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err

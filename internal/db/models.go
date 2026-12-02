@@ -219,10 +219,12 @@ type RepositoryMember struct {
 }
 
 type RetiredFile struct {
-	PackageID uuid.UUID `json:"package_id"`
-	Version   string    `json:"version"`
-	Filename  string    `json:"filename"`
-	DeletedAt time.Time `json:"deleted_at"`
+	PackageID pgtype.UUID `json:"package_id"`
+	Version   string      `json:"version"`
+	Filename  string      `json:"filename"`
+	DeletedAt time.Time   `json:"deleted_at"`
+	RepoID    pgtype.UUID `json:"repo_id"`
+	Name      pgtype.Text `json:"name"`
 }
 
 type SchemaOrigin struct {

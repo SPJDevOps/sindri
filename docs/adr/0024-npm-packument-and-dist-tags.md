@@ -248,8 +248,12 @@ readers served gzipped without a length, like a real registry, peaked at 0.7 GiB
 budget is a bound on its estimate, not on the Go heap, which sat at about 1.5 times it;
 the factor was set from the measured 8 to 11. It is not a setting: it is an option of the
 remote client, because a value that is right depends on the host's memory and no
-deployment has needed to say. A small packument weighs little, so installs that read
-hundreds of them do not queue behind a large one. Still open: reads of one package are
+deployment has needed to say. The semaphore is FIFO, so a
+small packument is not exempt from the queue: while one large document waits for budget,
+reads behind it wait too, up to the upstream timeout. Bodies under 1 MiB read before they
+are sized and so wait for budget without a lane place, and encoded response buffers sit
+outside the budget; both are bounded only by request concurrency and the write deadline.
+Still open: reads of one package are
 not coalesced, and a hosted packument is not budgeted since it is derived from rows and
 not from an upstream document. The harness is `TestLoad_PackumentReadsThroughAProxy`
 (see CONTRIBUTING.md).
@@ -344,7 +348,10 @@ proxy. Publishing to it reuses the row. Deleting the repository releases the cla
 `DeleteRepository` refuses a repository that has promotion events, so for such a
 repository an admin-only `DELETE /api/v1/repositories/{repo}/claims/{name}` (SIN-56)
 deletes the emptied package rows of a name, or of a whole npm `@scope`, and records
-who did it. It refuses with 409 while any of the names holds a version. An accidental
+who did it. It refuses with 409 while any of the names holds a version. The release frees the name
+only: `retired_files` is keyed by repository and normalized name (migration 00019), not by
+package row, so the version numbers and filenames deleted earlier stay retired and cannot be
+published again. An accidental
 publish of `@types/foo` there blocked `@types/*` through that virtual until this
 release. It fails closed. This
 covers PyPI as well as npm. Rows lost to deletes made before this fix cannot be recovered,
@@ -518,7 +525,8 @@ filesystem: this run was on macOS, whose default filesystem folds case.
   publish checks that table after its exclusive insert, so the insert's wait for an
   in-flight delete makes the tombstone visible. The refusal is `ErrVersionExists`, the
   same 409 as a live version, and it applies to identical bytes as well: this is a
-  behaviour change, because republishing a deleted version used to succeed. Versions
+  behaviour change, because republishing a deleted version used to succeed. Retirements are keyed by repository and name, so releasing a claim (SIN-56, migration
+  00019) does not free them. Versions
   deleted before migration 00009 are not remembered and can still be published again.
   Only hosted npm and PyPI repositories retire anything: a proxy
   and a hosted OCI-protocol repository do not.

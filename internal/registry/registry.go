@@ -329,7 +329,7 @@ func (r *Registry) Publish(ctx context.Context, p PublishParams) (model.File, er
 		// any delete in flight on this version, so its tombstone is visible
 		// here. Returning rolls the new version row back; the bytes stay in
 		// the CAS unplaced for GC.
-		retired, err := q.IsVersionRetired(ctx, db.IsVersionRetiredParams{PackageID: pkg.ID, Version: p.Version})
+		retired, err := q.IsVersionRetired(ctx, db.IsVersionRetiredParams{RepoID: repo.ID, Name: normalized, Version: p.Version})
 		if err != nil {
 			return model.File{}, fmt.Errorf("checking retired versions of %s: %w", p.Package, err)
 		}
@@ -396,7 +396,7 @@ func (r *Registry) Publish(ctx context.Context, p PublishParams) (model.File, er
 	// v1.0 behaviour. This runs after the placement so the insert has waited
 	// for a delete in flight on the same file.
 	if model.Protocol(repo.Protocol) == model.ProtocolPyPI {
-		retired, err := q.IsFilenameRetired(ctx, db.IsFilenameRetiredParams{PackageID: pkg.ID, Filename: p.Filename})
+		retired, err := q.IsFilenameRetired(ctx, db.IsFilenameRetiredParams{RepoID: repo.ID, Name: normalized, Filename: p.Filename})
 		if err != nil {
 			return model.File{}, fmt.Errorf("checking retired files of %s: %w", p.Package, err)
 		}
@@ -657,6 +657,8 @@ func (r *Registry) DeleteFile(ctx context.Context, repo, pkg, version, filename,
 		for _, pl := range removedFrom {
 			if err := q.InsertRetiredFile(ctx, db.InsertRetiredFileParams{
 				PackageID: pkgRow.ID,
+				RepoID:    repoRow.ID,
+				Name:      normalized,
 				Version:   pl.version,
 				Filename:  filename,
 			}); err != nil {

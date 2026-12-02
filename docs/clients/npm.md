@@ -111,5 +111,6 @@ Worth knowing before you point real work at it:
   `@types/foo` to a hosted repository by mistake, deleting the files does not free the
   scope: a virtual repository still answers 404 for all of `@types/*`. An administrator
   releases the claim with `DELETE /api/v1/repositories/{repo}/claims/@types%2Ffoo`, or
-  `.../claims/@types` for the whole scope, once no version is left. See
+  `.../claims/@types` for the whole scope, once no version is left. The release frees the name, not the version numbers you deleted: those stay
+  retired and cannot be published again. See
   [Operating Sindri](../operations.md).
