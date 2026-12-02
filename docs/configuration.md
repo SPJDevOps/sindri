@@ -282,6 +282,22 @@ and goes through the job queue. See [ADR 34](adr/0034-webhook-notifications.md).
 | `maxAttempts` | integer | How many times one delivery is attempted before it is recorded as failed, with the queue's exponential backoff between attempts. Between 1 and 50. | `8` |
 <!-- END GENERATED: notifications -->
 
+### `signatures`
+
+Where signature verification gets its Sigstore trust root. It is a server-level setting
+with no manifest form, because which trust root a server believes is an operator concern.
+The identities and keys a gate accepts are in the `lifecycle` section, and
+[Signatures](signatures.md) explains both. Restart the server to change it.
+
+<!-- BEGIN GENERATED: signatures -->
+<!-- Generated from internal/config by `make reference`. Edit the struct comments, not this table. -->
+
+| Key | Type | Meaning | Default |
+|---|---|---|---|
+| `trustedRoot` | string | Path to a `trusted_root.json`, as written by `cosign trusted-root create` or copied from a Sigstore deployment. Setting it turns network access for verification off: nothing is fetched, which is the setting for an air-gapped install and for a private Sigstore deployment. Empty uses the Sigstore public-good instance through its TUF repository, fetched on the first promotion that needs it, never at startup. | unset |
+| `tufCacheDir` | string | Where the TUF client keeps its metadata between promotions. Empty uses `sindri/sigstore-tuf` under the user's cache directory (`$XDG_CACHE_HOME`, or `~/.cache` on Linux). Cannot be combined with `trustedRoot`, which reads no cache. | unset |
+<!-- END GENERATED: signatures -->
+
 ### `ui`
 
 The read-only web interface under `/ui`. It is a server-level setting with no manifest

@@ -36,6 +36,11 @@ notifications:
       repositories: [docker]
       timeout: 15s
 
+# Signature verification (ADR 36). A local trusted root turns network access
+# off; this path is never read by the tests that load the file.
+signatures:
+  trustedRoot: /etc/sindri/sigstore/trusted_root.json
+
 # The web interface's "Docs" link. The default is the public documentation;
 # an air-gapped install points it at its own copy.
 ui:
