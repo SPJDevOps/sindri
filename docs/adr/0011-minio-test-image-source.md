@@ -63,6 +63,14 @@ upstream.
   for about five seconds, stops it, and then starts the real one (SIN-67). A repin
   must recheck that wait: it depends on the pinned entrypoint, and
   `TestStartMinIO_ReturnsOnlyOnceTheRealServerIsRunning` fails if the line goes away.
+- `deploy/compose/docker-compose.yml` has the same exposure and is guarded
+  differently (SIN-76): the `minio` healthcheck requires PID 1 to be the real
+  `minio server` before it runs `mc ready`, because the entrypoint execs the real
+  server as PID 1 only after the throwaway stops. `minio-init` waits on that
+  health and then verifies the bucket with `mc stat`. A repin must recheck this
+  for the Compose files too: run `make down; make up` a few times and confirm
+  `minio-init` logs only after "Starting MinIO". The quickstart Compose file
+  (`deploy/quickstart/compose.yaml`) uses filesystem storage and no MinIO.
 
 ## Rejected
 

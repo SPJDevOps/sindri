@@ -57,8 +57,15 @@ services:
       - "127.0.0.1:${SINDRI_S3_CONSOLE_PORT:-59001}:9001"   # web console
     volumes:
       - minio-data:/bitnami/minio/data
+    # This image's entrypoint runs a throwaway MinIO for about five seconds
+    # while it configures the server, stops it, then execs the real one as
+    # PID 1 (SIN-67, SIN-76). `mc ready` passes against the throwaway, so the
+    # check first requires that PID 1 is the real server: during setup PID 1
+    # is entrypoint.sh. A repin must recheck this (ADR 11).
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test:
+        - CMD-SHELL
+        - "tr '\\0' ' ' </proc/1/cmdline | grep -q '/minio server' && mc ready local"
       interval: 5s
       timeout: 3s
       retries: 10
@@ -74,6 +81,7 @@ services:
       /bin/sh -c "
       mc alias set local http://minio:9000 sindri sindri-dev-secret &&
       mc mb --ignore-existing local/sindri-blobs &&
+      mc stat local/sindri-blobs >/dev/null &&
       echo 'bucket sindri-blobs ready'
       "
     restart: "no"
