@@ -87,6 +87,8 @@ that is not a hosted PyPI repository. Yanking again replaces the reason; un-yank
 version that is not yanked is not an error. The version in the URL is matched as it was
 published, character for character: `2.0` does not match a file uploaded as `2.0.0`. Sindri records who yanked and when.
 
+The reason is printed to the terminal of whoever installs, so Sindri refuses one with control characters (tab, newline and escape included) or invalid UTF-8 with a 400. A proxy strips them from an upstream's reason and cuts it at 1,024 bytes; a file stays yanked even when nothing of its reason is left.
+
 The index then carries the yank in both serializations: `data-yanked="reason"` on the
 file's link in HTML (an empty value when no reason was given), and `"yanked": "reason"` or
 `true` in the JSON of PEP 691, with `false` for every other file. The repository's page in

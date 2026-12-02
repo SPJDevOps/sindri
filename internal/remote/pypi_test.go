@@ -3,6 +3,7 @@ package remote
 import (
 	"encoding/json"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -62,6 +63,9 @@ func TestParsePyPIIndex_YankedCarriesTheReason(t *testing.T) {
 		{name: "true has no reason", yanked: `,"yanked":true`, wantYanked: true},
 		{name: "string is the reason", yanked: `,"yanked":"leaks a token"`, wantYanked: true, wantReason: "leaks a token"},
 		{name: "empty string is not yanked, as pip reads it", yanked: `,"yanked":""`, wantYanked: false},
+		{name: "escape sequence is stripped", yanked: `,"yanked":"bad\u001b[2J\u009b!"`, wantYanked: true, wantReason: "bad[2J!"},
+		{name: "reason of only controls stays yanked", yanked: `,"yanked":"\u001b\u0007\n"`, wantYanked: true, wantReason: ""},
+		{name: "reason is capped on a rune boundary", yanked: `,"yanked":"` + strings.Repeat("a", 1023) + `é"`, wantYanked: true, wantReason: strings.Repeat("a", 1023)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
