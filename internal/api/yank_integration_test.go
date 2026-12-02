@@ -108,7 +108,7 @@ func TestAPI_YankAuthorizesAsPublish(t *testing.T) {
 		{name: "admin may yank", token: "admin", method: http.MethodPost, wantStatus: http.StatusNoContent},
 		{name: "reader is refused a yank", token: "bob", method: http.MethodPost, wantStatus: http.StatusForbidden},
 		{name: "reader is refused an unyank", token: "bob", method: http.MethodDelete, wantStatus: http.StatusForbidden},
-		{name: "a read-only token is refused", token: "tok-a", method: http.MethodPost, wantStatus: http.StatusNotFound},
+		{name: "a caller who cannot read the repository gets not found", token: "tok-a", method: http.MethodPost, wantStatus: http.StatusNotFound},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,5 +154,32 @@ func TestAPI_YankRefusesAnOverlongReason(t *testing.T) {
 		`{"reason":"`+strings.Repeat("x", 2000)+`"}`)
 	if status != http.StatusBadRequest {
 		t.Fatalf("overlong reason = %d, want 400", status)
+	}
+}
+
+func TestAPI_YankRefusesReasonsATerminalWouldObey(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "escape sequence", body: `{"reason":"x\u001b[2Jy"}`},
+		{name: "newline", body: `{"reason":"a\nb"}`},
+		{name: "tab", body: `{"reason":"a\tb"}`},
+		{name: "NUL", body: `{"reason":"a\u0000b"}`},
+		{name: "DEL", body: `{"reason":"a\u007fb"}`},
+		{name: "C1 control", body: `{"reason":"a\u009bb"}`},
+		{name: "invalid UTF-8", body: "{\"reason\":\"a\xffb\"}"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := yankEnv(t)
+			status, body := e.doBody(t, "alice", http.MethodPost, "/api/v1/repositories/py-hosted/pypi/demo-pkg/2.0/yank", tc.body)
+			if status != http.StatusBadRequest || !strings.Contains(body, "INVALID_ARGUMENT") {
+				t.Fatalf("yank = %d %s, want 400 INVALID_ARGUMENT", status, body)
+			}
+			if got := yankedFiles(t, e); len(got) != 0 {
+				t.Fatalf("a refused reason changed state: %v", got)
+			}
+		})
 	}
 }

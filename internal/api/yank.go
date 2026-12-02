@@ -1,14 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/spj/sindri/internal/auth"
+	"github.com/spj/sindri/internal/model"
 )
 
 // maxYankReason bounds the free-text reason, which every simple-index page of
@@ -25,15 +27,28 @@ func (a *api) yankVersion(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "request body must be JSON with an optional reason")
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	// encoding/json turns invalid UTF-8 into U+FFFD, so it is checked on the raw bytes.
+	if err != nil || !utf8.Valid(raw) {
+		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "request body must be valid UTF-8 JSON with an optional reason")
 		return
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "request body must be JSON with an optional reason")
+			return
+		}
 	}
 	if len(body.Reason) > maxYankReason {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "reason is too long")
 		return
 	}
-	err := a.reg.YankVersion(r.Context(), chi.URLParam(r, "repo"), packageName(r), chi.URLParam(r, "version"), body.Reason, actor(r))
+	if model.HasControl(body.Reason) {
+		// pip prints the reason to the installing user's terminal.
+		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "reason must not contain control characters")
+		return
+	}
+	err = a.reg.YankVersion(r.Context(), chi.URLParam(r, "repo"), packageName(r), chi.URLParam(r, "version"), body.Reason, actor(r))
 	if err != nil {
 		a.writeRegistryError(w, r, err)
 		return
