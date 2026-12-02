@@ -113,6 +113,12 @@ second decision.
 
 ## Consequences
 
+- A bare message signature, which cosign v2 writes with `--new-bundle-format`, is
+  accepted, because those users have no other way to produce a bundle. It proves only
+  that the identity (or key) signed bytes whose digest is the subject's: the signature
+  carries no statement of what the signer meant by it. A DSSE envelope with cosign's
+  sign predicate, cosign 3's default, states that claim in the signed payload, so DSSE
+  is the format to recommend and to move to.
 - Keyless verification checks the issuer and subject the gate names, nothing else in
   the certificate. A gate that needs more, such as a workflow ref, can use a
   `subjectRegExp`.

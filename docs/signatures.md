@@ -35,6 +35,11 @@ Sindri reads **Sigstore bundles pushed as OCI referrers**: a manifest that names
 as its `subject`, has the artifact type `application/vnd.dev.sigstore.bundle.v0.3+json`, and
 holds one layer of the same media type with the bundle JSON. cosign 3 pushes this by default; it needs `--use-signing-config=false --tlog-upload=false` to sign with a key without the public log.
 
+Prefer cosign 3's default, a DSSE envelope whose statement says "this is a signature over
+this digest". Sindri also accepts the bare message signature that cosign v2 writes with
+`--new-bundle-format`, but that proves only that the identity or key signed bytes with the
+image's digest; it carries no statement of what the signer meant by it.
+
 The older cosign format, a tag named `sha256-<hex>.sig` holding a simple signing payload,
 is **not supported**, and neither is an attestation (`cosign attest`) as a signature. To
 check what your cosign pushed, list the referrers:
