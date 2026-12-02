@@ -6,6 +6,7 @@ package npm
 // and ?write=true changes nothing (ADR 24).
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -52,17 +53,61 @@ func (h *handler) handlePackument(w http.ResponseWriter, r *http.Request, rt rou
 		mapRegistryError(w, err)
 		return
 	}
-	var doc any
-	if resolved.Upstream != nil {
-		doc, err = h.rewriteUpstream(rt.repo, *resolved.Upstream)
-	} else {
-		doc, err = h.derivePackument(rt.repo, *resolved.Hosted)
+	if resolved.Upstream == nil {
+		doc, err := h.derivePackument(rt.repo, *resolved.Hosted)
+		if err != nil {
+			mapRegistryError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, doc)
+		return
 	}
+	// A proxied document is the large case (SIN-74). It is rewritten and encoded
+	// while it holds a share of the memory budget, and the whole share goes back
+	// before the write: a client that reads slowly must not hold budget that other
+	// readers wait for. The encoded buffer is then outside the budget, one per
+	// response in flight.
+	body, err := h.encodeUpstream(rt.repo, resolved.Upstream)
 	if err != nil {
 		mapRegistryError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, doc)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	// The server sets no write timeout of its own, since layers stream for as long
+	// as they need, so a large response sets one for itself: a floor, plus time for
+	// its bytes at a slow but real rate. A client past it is cut off and the buffer
+	// is freed. The deadline is cleared after, since the connection outlives the
+	// request.
+	rc := http.NewResponseController(w)
+	allowed := packumentWriteFloor + time.Duration(float64(len(body))/float64(packumentWriteRate)*float64(time.Second))
+	if err := rc.SetWriteDeadline(time.Now().Add(allowed)); err == nil {
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
+	_, _ = w.Write(body)
+}
+
+// A client reading a packument gets packumentWriteFloor plus its size at
+// packumentWriteRate bytes a second to take it (variables so a test can shorten
+// them). The rate is 1 MiB/s: a 30 MiB document gets a minute and a half.
+var (
+	packumentWriteFloor       = 60 * time.Second
+	packumentWriteRate  int64 = 1 << 20
+)
+
+// encodeUpstream is the rewritten document as the bytes writeJSON would send. It
+// releases the document's budget before it returns, on success and on error.
+func (h *handler) encodeUpstream(repo string, up *remote.NPMPackument) ([]byte, error) {
+	defer up.Release()
+	doc, err := h.rewriteUpstream(repo, *up)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(doc); err != nil {
+		return nil, fmt.Errorf("encoding packument of %s: %w", up.Name, err)
+	}
+	return buf.Bytes(), nil
 }
 
 // derivePackument builds a hosted package's document from its rows.

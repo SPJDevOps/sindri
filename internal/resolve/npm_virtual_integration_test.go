@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
@@ -640,5 +641,29 @@ func TestVirtualNPM_DistTagsComeFromTheMemberThatAnswers(t *testing.T) {
 		if tags["latest"] != want {
 			t.Fatalf("%s: dist-tags = %v, want latest %s", path, tags, want)
 		}
+	}
+}
+
+// A cold tarball through a virtual repository loads the member's packument only
+// to learn the package exists. The share it takes must come back, or every
+// proxy read answers 503 once the budget is spent (SIN-74).
+func TestVirtualNPM_ColdTarballsDoNotLeakThePackumentBudget(t *testing.T) {
+	// Room for two small packuments at a time; seven leaks would exhaust it.
+	e := newEnv(t, http.NotFound, withPackumentBudget(8<<10, 300*time.Millisecond))
+	up := e.createProxyNPM(t, "npmjs", 3600)
+	e.createVirtualNPM(t, "all", "npmjs")
+
+	for i := range 7 {
+		name := fmt.Sprintf("pkg%d", i)
+		tgz := up.offer(t, name, "public", "1.0.0")
+		if got := e.wantNPM(t, "/npm/all/"+name+"/-/"+name+"-1.0.0.tgz", http.StatusOK); !bytes.Equal(got, tgz) {
+			t.Fatalf("download of %s = %q", name, got)
+		}
+	}
+	up.offer(t, "after", "public", "1.0.0")
+	e.wantNPM(t, "/npm/all/after", http.StatusOK)
+	e.wantNPM(t, "/npm/npmjs/after", http.StatusOK)
+	if n := e.remote.PackumentBudgetInUse(); n != 0 {
+		t.Fatalf("packument budget in use after every request finished = %d, want 0", n)
 	}
 }

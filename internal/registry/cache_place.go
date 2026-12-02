@@ -168,6 +168,23 @@ func (r *Registry) StoreMetadataBlob(ctx context.Context, payload []byte) (model
 	return info.Digest, nil
 }
 
+// MetadataBlobSize is the recorded size of a stored metadata document, so a
+// caller can budget memory before ReadBlobBytes loads it. The same rules as
+// ReadBlobBytes apply: it is for cached metadata, not for tenant artifacts.
+func (r *Registry) MetadataBlobSize(ctx context.Context, digest model.Digest) (int64, error) {
+	if !digest.Valid() {
+		return 0, fmt.Errorf("%w: digest is required", ErrInvalidInput)
+	}
+	blob, err := r.q.GetBlob(ctx, digest.String())
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		return 0, fmt.Errorf("looking up blob %s: %w", digest, err)
+	}
+	return blob.Size, nil
+}
+
 // ReadBlobBytes returns the full contents of a digest after verifying it has
 // a blobs row. Used for cached metadata documents referenced by remote_cache;
 // callers must not use this as a substitute for placement-gated reads of

@@ -67,6 +67,18 @@ make ci                 # what CI runs
 - **Never delete or relax an invariant guard test** (named for I2, I3, or I5)
   without an ADR.
 
+A measurement that CI should not pay for is skipped unless asked for. The npm
+packument memory harness serves synthetic 16 and 30 MiB packuments through the proxy to
+1, 8, 32 and 64 concurrent readers and prints peak heap and wall time:
+
+```bash
+SINDRI_LOAD=1 go test -tags integration -run TestLoad_PackumentReadsThroughAProxy -v -count=1 ./internal/proto/npm/
+```
+
+`SINDRI_LOAD_CLIENTS=1,8` picks the client counts, and `SINDRI_LOAD_BUDGET_MIB` sets
+the memory budget (`off` shows the unbounded behaviour). The 64-reader run without the
+budget needs about 14 GiB.
+
 Each milestone ends with gate commands: `scripts/m8-gc-gate.sh` against the
 Compose stack, and `scripts/m8-quickstart-gate.sh` in a clean Docker daemon.
 Run the ones your change touches.

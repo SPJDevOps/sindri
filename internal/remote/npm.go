@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
@@ -71,7 +74,18 @@ type NPMPackument struct {
 	// Dropped counts the version entries the document listed that were left out
 	// because they could not be served safely.
 	Dropped int
+
+	// held is this document's share of the packument memory budget, if it has
+	// one. Copies of the document share it.
+	held *heldBudget
 }
+
+// Release gives back the memory budget the document holds. A caller that got a
+// document from FetchNPMPackument calls it once it no longer needs the document
+// and anything derived from it in memory (the rewritten response, for a
+// handler), and never before: the budget is what bounds how many such documents
+// exist at once. It is safe to call twice, and on a document with no share.
+func (p NPMPackument) Release() { p.held.release() }
 
 // versionWithFilename finds the version whose dist.tarball has this basename. A
 // filename is looked up rather than parsed, since name and version do not always
@@ -245,20 +259,37 @@ func (c *Client) loadNPMPackument(ctx context.Context, name string, entry regist
 	if err != nil {
 		return NPMPackument{}, fmt.Errorf("cached packument digest: %w", err)
 	}
+	size, err := c.reg.MetadataBlobSize(ctx, digest)
+	if err != nil {
+		return NPMPackument{}, fmt.Errorf("sizing cached packument of %s: %w", name, err)
+	}
+	held, err := c.acquirePackumentMemory(ctx, size)
+	if err != nil {
+		return NPMPackument{}, fmt.Errorf("loading cached packument of %s: %w", name, err)
+	}
 	body, err := c.reg.ReadBlobBytes(ctx, digest)
 	if err != nil {
+		held.release()
 		return NPMPackument{}, err
 	}
 	doc, err := parseNPMPackument(name, body)
 	if err != nil {
+		held.release()
 		return NPMPackument{}, fmt.Errorf("cached packument of %s: %w", name, err)
 	}
+	doc.held = held
 	return doc, nil
 }
 
 func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name string, remote registry.Remote) (NPMPackument, error) {
-	ctx, cancel := c.withTimeout(ctx)
+	// The timeout is a timer the memory wait pauses, because it covers talking to
+	// upstream and a read queued for memory has not been talking to it. A wait ends
+	// with the caller's context, not this one.
+	caller := ctx
+	ctx, cancel := context.WithCancel(caller)
 	defer cancel()
+	timer := time.AfterFunc(c.timeout, cancel)
+	defer timer.Stop()
 
 	resp, err := c.do(ctx, upstreamRequest{
 		method:    http.MethodGet,
@@ -272,6 +303,10 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 		reason := "request failed"
 		if errors.Is(err, errRedirectRefused) {
 			reason = "redirect refused"
+		}
+		if caller.Err() == nil && ctx.Err() != nil {
+			// The timer fired: upstream did not answer in time.
+			err = down(fmt.Errorf("upstream did not answer within %s: %w", c.timeout, context.DeadlineExceeded))
 		}
 		c.logPackumentFailure(ctx, repoName, name, reason)
 		return NPMPackument{}, err
@@ -294,15 +329,41 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 		}
 		return NPMPackument{}, err
 	}
-	body, err := readMetadata(resp.Body, c.maxPackument)
+	// Read first, bounded by maxPackument, and charged after: Content-Length is
+	// absent when the transport decompressed a gzipped answer, which is what a real
+	// registry sends, and upstream could state any length anyway. Only the bytes
+	// read are evidence of the size. A body that outgrows smallPackumentRead goes
+	// through the read lane, which holds until the share is taken, so the bodies
+	// over that size waiting for budget are bounded. Smaller ones are not: they
+	// wait for budget unbounded by the lane, limited by request concurrency.
+	body, releaseLane, err := c.readPackumentBody(caller, timer, resp.Body)
+	defer releaseLane()
 	if err != nil {
 		reason := "unreadable"
-		if errors.Is(err, errMetadataTooLarge) {
+		switch {
+		case errors.Is(err, errMetadataTooLarge):
 			reason = "oversize"
+		case errors.Is(err, ErrBusy):
+			reason = "busy"
 		}
 		c.logPackumentFailure(ctx, repoName, name, reason, slog.Int64("limit", c.maxPackument))
 		return NPMPackument{}, err
 	}
+	_ = resp.Body.Close()
+	timer.Stop()
+	held, err := c.acquirePackumentMemory(caller, int64(len(body)))
+	if err != nil {
+		return NPMPackument{}, err
+	}
+	timer.Reset(c.timeout)
+	releaseLane() // the body is counted now
+	// Released here on every failure below, and by the caller after a success.
+	success := false
+	defer func() {
+		if !success {
+			held.release()
+		}
+	}()
 	// Parsed before it is stored, so a bad document never replaces a good one.
 	doc, err := parseNPMPackument(name, body)
 	if err != nil {
@@ -326,7 +387,52 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 	if err := c.reg.PutCacheEntry(ctx, repoName, key, registry.CacheHit, digest.String()); err != nil {
 		return NPMPackument{}, err
 	}
+	doc.held = held
+	success = true
 	return doc, nil
+}
+
+// smallPackumentRead is how much of a body is read without a place in the read
+// lane. Nearly every packument is smaller, and a slow upstream must not queue
+// them behind a large one.
+const smallPackumentRead = 1 << 20
+
+// readPackumentBody reads an upstream packument body, bounded by maxPackument. Past
+// smallPackumentRead it waits for a place in the read lane, which has room for as
+// many maximum-size bodies as the memory budget has, and the returned function
+// gives the place back; it is never nil and is safe to call twice. A reader that
+// holds a place waits only for the memory budget, and nothing that holds budget
+// waits for a place, so the two cannot deadlock. The wait for a place pauses the
+// timeout like the memory wait does, and ends at the client timeout or the
+// caller's context.
+func (c *Client) readPackumentBody(caller context.Context, timer *time.Timer, r io.Reader) ([]byte, func(), error) {
+	small := min(int64(smallPackumentRead), c.maxPackument)
+	first, err := io.ReadAll(io.LimitReader(r, small+1))
+	if err != nil {
+		return nil, func() {}, fmt.Errorf("%w: reading body: %w", ErrUpstreamUnavailable, err)
+	}
+	if int64(len(first)) <= small {
+		return first, func() {}, nil
+	}
+	if small == c.maxPackument {
+		return nil, func() {}, fmt.Errorf("%w: %w (%d bytes)", ErrUpstreamUnavailable, errMetadataTooLarge, c.maxPackument)
+	}
+	timer.Stop()
+	waitCtx, cancel := context.WithTimeout(caller, c.timeout)
+	err = c.readLane.Acquire(waitCtx, 1)
+	cancel()
+	if err != nil {
+		return nil, func() {}, fmt.Errorf("%w: waiting to read a packument: %w", ErrBusy, err)
+	}
+	timer.Reset(c.timeout)
+	var once sync.Once
+	release := func() { once.Do(func() { c.readLane.Release(1) }) }
+	body, err := readMetadata(io.MultiReader(bytes.NewReader(first), r), c.maxPackument)
+	if err != nil {
+		release()
+		return nil, func() {}, err
+	}
+	return body, release, nil
 }
 
 // logPackumentFailure records why a fetch failed: a fixed reason and the names
@@ -474,6 +580,16 @@ func (c *Client) FetchNPMTarball(ctx context.Context, repoName, name, filename s
 		return file, rc, err
 	}
 	doc, docErr := c.FetchNPMPackument(ctx, repoName, name)
+	// Only the version is used from here on, and openStream below waits for
+	// upstream's headers, so the budget share goes back before anything slow.
+	var (
+		version    NPMVersion
+		versionErr error
+	)
+	if docErr == nil {
+		version, versionErr = doc.versionWithFilename(filename)
+	}
+	doc.Release()
 	if docErr == nil || errors.Is(docErr, ErrUpstreamUnavailable) {
 		if file, rc, err := c.reg.GetNPMTarball(ctx, repoName, name, filename); err == nil {
 			return file, rc, nil
@@ -484,9 +600,8 @@ func (c *Client) FetchNPMTarball(ctx context.Context, repoName, name, filename s
 	if docErr != nil {
 		return registry.PackageFile{}, nil, docErr
 	}
-	version, err := doc.versionWithFilename(filename)
-	if err != nil {
-		return registry.PackageFile{}, nil, err
+	if versionErr != nil {
+		return registry.PackageFile{}, nil, versionErr
 	}
 	remote, err := c.reg.GetRemote(ctx, repoName)
 	if err != nil {

@@ -6,6 +6,8 @@ ON CONFLICT (package_id, version) DO NOTHING
 RETURNING *;
 
 -- name: ListNPMVersions :many
+-- A file upstream no longer lists is hidden, as it is from every listing
+-- (SIN-65, ADR 24): fetching it already answers 404.
 SELECT v.id AS version_id, v.version, v.deprecated, v.published_at,
        f.id, f.blob_digest, f.filename, f.media_type, f.metadata,
        b.size AS blob_size
@@ -13,6 +15,7 @@ FROM versions v
 JOIN files f ON f.version_id = v.id
 JOIN blobs b ON b.digest = f.blob_digest
 WHERE v.package_id = $1
+  AND f.upstream_gone_at IS NULL
 ORDER BY v.version, f.filename;
 
 -- name: ListDistTags :many
@@ -20,6 +23,7 @@ SELECT dt.tag, v.version
 FROM dist_tags dt
 JOIN versions v ON v.id = dt.version_id
 WHERE dt.package_id = $1
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL)
 ORDER BY dt.tag;
 
 -- name: UpsertDistTag :exec

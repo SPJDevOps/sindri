@@ -14,6 +14,7 @@ WITH matched AS (
     FROM packages p
     JOIN versions v ON v.package_id = p.id
     WHERE p.repo_id = sqlc.arg('repo_id')
+      AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL)
       AND (sqlc.arg('name_filter')::text = '' OR strpos(lower(p.normalized_name), lower(sqlc.arg('name_filter')::text)) > 0)
     GROUP BY p.id
 )
@@ -60,7 +61,8 @@ LIMIT sqlc.arg('page_limit') OFFSET sqlc.arg('page_offset');
 -- (the ordering is a protocol's, so it happens in Go).
 SELECT v.package_id, v.version
 FROM versions v
-WHERE v.package_id = ANY(sqlc.arg('package_ids')::uuid[]);
+WHERE v.package_id = ANY(sqlc.arg('package_ids')::uuid[])
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL);
 
 -- name: ListLatestDistTags :many
 -- The version each named package's "latest" dist-tag points at.
@@ -68,7 +70,8 @@ SELECT d.package_id, v.version
 FROM dist_tags d
 JOIN versions v ON v.id = d.version_id
 WHERE d.package_id = ANY(sqlc.arg('package_ids')::uuid[])
-  AND d.tag = 'latest';
+  AND d.tag = 'latest'
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL);
 
 -- name: ListLatestTagsForPackages :many
 -- Per named image, the tag whose target was first published most recently.

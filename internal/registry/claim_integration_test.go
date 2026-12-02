@@ -869,3 +869,73 @@ func TestDeleteFile_PyPIRemovesFilenameFromEveryVersion(t *testing.T) {
 		})
 	}
 }
+
+// A claim release frees the name, not the version numbers already published
+// under it: retirements outlive the packages row (SIN-56, SIN-52).
+func TestReleaseClaim_RetiredVersionsSurvive(t *testing.T) {
+	cases := []struct {
+		name    string
+		release string
+		pkgs    []string
+	}{
+		{name: "unscoped name", release: "left-pad", pkgs: []string{"left-pad"}},
+		{name: "scoped name", release: "@acme/ui", pkgs: []string{"@acme/ui"}},
+		{name: "whole scope", release: "@acme", pkgs: []string{"@acme/ui", "@acme/core"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNPMFixture(t)
+			for _, pkg := range tc.pkgs {
+				f.mustPublish(pkg, "1.0.0", "latest", "a")
+				if err := f.reg.DeleteFile(t.Context(), f.repo, pkg, "1.0.0", pkg+"-1.0.0.tgz", "carol"); err != nil {
+					t.Fatalf("DeleteFile %s: %v", pkg, err)
+				}
+			}
+			if _, err := f.reg.ReleaseClaim(t.Context(), f.repo, tc.release, "root", "test"); err != nil {
+				t.Fatalf("ReleaseClaim: %v", err)
+			}
+			for _, pkg := range tc.pkgs {
+				err := f.publish(pkg, "1.0.0", "latest", "different")
+				if !errors.Is(err, registry.ErrVersionExists) {
+					t.Fatalf("republish of %s 1.0.0 after release = %v, want ErrVersionExists", pkg, err)
+				}
+				if err := f.publish(pkg, "1.0.1", "latest", "new"); err != nil {
+					t.Fatalf("publish of a new version of %s after release: %v", pkg, err)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseClaim_RetiredPyPIFilenamesSurvive(t *testing.T) {
+	f := newEvictFixture(t)
+	f.hostedRepo("hosted", model.ProtocolPyPI)
+	filename := f.publishPyPI("hosted", "our-lib", "1.0.0")
+	if err := f.reg.DeleteFile(t.Context(), "hosted", "our-lib", "1.0.0", filename, "carol"); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if _, err := f.reg.ReleaseClaim(t.Context(), "hosted", "our-lib", "root", "test"); err != nil {
+		t.Fatalf("ReleaseClaim: %v", err)
+	}
+	err := f.publishPyPIAs("hosted", "our-lib", "1.0.0", filename, "different")
+	if !errors.Is(err, registry.ErrFileExists) {
+		t.Fatalf("republish after release = %v, want ErrFileExists", err)
+	}
+}
+
+// A binary one version back inserts (package_id, version, filename) only, and
+// conflicts on that triple. The schema must accept that and still key the row
+// by name so the current binary refuses the number.
+func TestRetiredFiles_PreviousVersionInsertIsKeyedByName(t *testing.T) {
+	f := newEvictFixture(t)
+	f.hostedRepo("hosted", model.ProtocolPyPI)
+	f.publishPyPI("hosted", "our-lib", "1.0.0")
+	insert := `INSERT INTO retired_files (package_id, version, filename)
+		SELECT id, '1.0.0', 'our-lib-1.0.0.tar.gz' FROM packages WHERE normalized_name = 'our-lib'
+		ON CONFLICT (package_id, version, filename) DO NOTHING`
+	f.exec(insert)
+	f.exec(insert)
+	if n := f.count(`SELECT count(*) FROM retired_files WHERE name = 'our-lib' AND repo_id IS NOT NULL`); n != 1 {
+		t.Fatalf("rows keyed by name = %d, want 1", n)
+	}
+}

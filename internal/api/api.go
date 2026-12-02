@@ -140,6 +140,8 @@ func Handler(opts Options) http.Handler {
 		r.Get("/{repo}/packages/{name}/versions/{version}/files/{filename}", a.getFile)
 		r.Delete("/{repo}/packages/{name}/versions/{version}/files/{filename}", a.deleteFile)
 
+		r.Delete("/{repo}/claims/{name}", a.releaseClaim)
+
 		r.Get("/{repo}/blocked", a.listBlocked)
 		r.Put("/{repo}/blocked/{digest}", a.blockDigest)
 		r.Delete("/{repo}/blocked/{digest}", a.unblockDigest)
@@ -459,6 +461,8 @@ func (a *api) writeRegistryError(w http.ResponseWriter, r *http.Request, err err
 		a.writeError(w, r, http.StatusConflict, "ALREADY_EXISTS", "resource already exists")
 	case errors.Is(err, registry.ErrFileExists), errors.Is(err, registry.ErrVersionExists):
 		a.writeError(w, r, http.StatusConflict, "FILE_EXISTS", err.Error())
+	case errors.Is(err, registry.ErrClaimInUse):
+		a.writeError(w, r, http.StatusConflict, "CLAIM_IN_USE", err.Error())
 	case errors.Is(err, registry.ErrHasHistory):
 		a.writeError(w, r, http.StatusConflict, "HAS_HISTORY", err.Error())
 	case errors.Is(err, registry.ErrConfigManaged):

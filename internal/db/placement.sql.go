@@ -707,6 +707,41 @@ func (q *Queries) InsertBlockedDigest(ctx context.Context, arg InsertBlockedDige
 	return i, err
 }
 
+const insertClaimRelease = `-- name: InsertClaimRelease :one
+INSERT INTO repository_claim_releases (repo_id, name, released, released_by, reason)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id, repo_id, name, released, released_by, reason, released_at
+`
+
+type InsertClaimReleaseParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Name       string    `json:"name"`
+	Released   []string  `json:"released"`
+	ReleasedBy string    `json:"released_by"`
+	Reason     string    `json:"reason"`
+}
+
+func (q *Queries) InsertClaimRelease(ctx context.Context, arg InsertClaimReleaseParams) (RepositoryClaimRelease, error) {
+	row := q.db.QueryRow(ctx, insertClaimRelease,
+		arg.RepoID,
+		arg.Name,
+		arg.Released,
+		arg.ReleasedBy,
+		arg.Reason,
+	)
+	var i RepositoryClaimRelease
+	err := row.Scan(
+		&i.ID,
+		&i.RepoID,
+		&i.Name,
+		&i.Released,
+		&i.ReleasedBy,
+		&i.Reason,
+		&i.ReleasedAt,
+	)
+	return i, err
+}
+
 const insertFileImmutable = `-- name: InsertFileImmutable :one
 INSERT INTO files (version_id, blob_digest, filename, media_type, metadata)
 VALUES ($1, $2, $3, $4, $5)
@@ -782,21 +817,31 @@ func (q *Queries) InsertManifestSubject(ctx context.Context, arg InsertManifestS
 }
 
 const insertRetiredFile = `-- name: InsertRetiredFile :exec
-INSERT INTO retired_files (package_id, version, filename)
-VALUES ($1, $2, $3)
-ON CONFLICT (package_id, version, filename) DO NOTHING
+INSERT INTO retired_files (package_id, repo_id, name, version, filename)
+VALUES ($1::uuid, $2::uuid, $3::text, $4, $5)
+ON CONFLICT (repo_id, name, version, filename) DO NOTHING
 `
 
 type InsertRetiredFileParams struct {
 	PackageID uuid.UUID `json:"package_id"`
+	RepoID    uuid.UUID `json:"repo_id"`
+	Name      string    `json:"name"`
 	Version   string    `json:"version"`
 	Filename  string    `json:"filename"`
 }
 
 // Remembers that a hosted repository published and then deleted this file
-// (SIN-52). Idempotent: a name retires once.
+// (SIN-52). Idempotent: a name retires once. Keyed by repository and
+// normalized name so a claim release (SIN-56) does not forget it; package_id
+// is kept populated for a binary one version back.
 func (q *Queries) InsertRetiredFile(ctx context.Context, arg InsertRetiredFileParams) error {
-	_, err := q.db.Exec(ctx, insertRetiredFile, arg.PackageID, arg.Version, arg.Filename)
+	_, err := q.db.Exec(ctx, insertRetiredFile,
+		arg.PackageID,
+		arg.RepoID,
+		arg.Name,
+		arg.Version,
+		arg.Filename,
+	)
 	return err
 }
 
@@ -868,19 +913,20 @@ func (q *Queries) IsDigestBlocked(ctx context.Context, arg IsDigestBlockedParams
 const isFilenameRetired = `-- name: IsFilenameRetired :one
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = $1 AND filename = $2
+    WHERE repo_id = $1::uuid AND name = $2::text AND filename = $3
 )
 `
 
 type IsFilenameRetiredParams struct {
-	PackageID uuid.UUID `json:"package_id"`
-	Filename  string    `json:"filename"`
+	RepoID   uuid.UUID `json:"repo_id"`
+	Name     string    `json:"name"`
+	Filename string    `json:"filename"`
 }
 
 // By filename within the package, whichever version it was under: the
 // version-less PyPI download path resolves by filename alone.
 func (q *Queries) IsFilenameRetired(ctx context.Context, arg IsFilenameRetiredParams) (bool, error) {
-	row := q.db.QueryRow(ctx, isFilenameRetired, arg.PackageID, arg.Filename)
+	row := q.db.QueryRow(ctx, isFilenameRetired, arg.RepoID, arg.Name, arg.Filename)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -889,17 +935,18 @@ func (q *Queries) IsFilenameRetired(ctx context.Context, arg IsFilenameRetiredPa
 const isVersionRetired = `-- name: IsVersionRetired :one
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = $1 AND version = $2
+    WHERE repo_id = $1::uuid AND name = $2::text AND version = $3
 )
 `
 
 type IsVersionRetiredParams struct {
-	PackageID uuid.UUID `json:"package_id"`
-	Version   string    `json:"version"`
+	RepoID  uuid.UUID `json:"repo_id"`
+	Name    string    `json:"name"`
+	Version string    `json:"version"`
 }
 
 func (q *Queries) IsVersionRetired(ctx context.Context, arg IsVersionRetiredParams) (bool, error) {
-	row := q.db.QueryRow(ctx, isVersionRetired, arg.PackageID, arg.Version)
+	row := q.db.QueryRow(ctx, isVersionRetired, arg.RepoID, arg.Name, arg.Version)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -942,6 +989,40 @@ func (q *Queries) ListBlockedDigests(ctx context.Context, repoID uuid.UUID) ([]R
 			&i.BlockedBy,
 			&i.Reason,
 			&i.BlockedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listClaimReleases = `-- name: ListClaimReleases :many
+SELECT id, repo_id, name, released, released_by, reason, released_at FROM repository_claim_releases
+WHERE repo_id = $1
+ORDER BY released_at, id
+`
+
+func (q *Queries) ListClaimReleases(ctx context.Context, repoID uuid.UUID) ([]RepositoryClaimRelease, error) {
+	rows, err := q.db.Query(ctx, listClaimReleases, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RepositoryClaimRelease{}
+	for rows.Next() {
+		var i RepositoryClaimRelease
+		if err := rows.Scan(
+			&i.ID,
+			&i.RepoID,
+			&i.Name,
+			&i.Released,
+			&i.ReleasedBy,
+			&i.Reason,
+			&i.ReleasedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1044,7 +1125,10 @@ SELECT p.id, p.repo_id, p.normalized_name, p.display_name FROM packages p
 JOIN repositories r ON r.id = p.repo_id
 WHERE p.repo_id = $1
   AND ($2::text IS NULL OR p.normalized_name > $2)
-  AND (r.protocol = 'oci' OR EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id))
+  AND (r.protocol = 'oci' OR EXISTS (
+        SELECT 1 FROM versions v
+        JOIN files f ON f.version_id = v.id AND f.upstream_gone_at IS NULL
+        WHERE v.package_id = p.id))
 ORDER BY p.normalized_name
 LIMIT $3
 `
@@ -1057,7 +1141,8 @@ type ListPackagesByRepoParams struct {
 
 // A hosted package row outlives its last version, because it is the name's
 // claim. Such a name has nothing to show, so it is not listed. OCI is exempt:
-// an image is a package and tags, and never has a versions row.
+// an image is a package and tags, and never has a versions row. A version whose
+// every file upstream stopped listing has nothing to show either (SIN-65).
 func (q *Queries) ListPackagesByRepo(ctx context.Context, arg ListPackagesByRepoParams) ([]Package, error) {
 	rows, err := q.db.Query(ctx, listPackagesByRepo, arg.RepoID, arg.AfterName, arg.PageLimit)
 	if err != nil {
@@ -1292,6 +1377,7 @@ func (q *Queries) ListTags(ctx context.Context, arg ListTagsParams) ([]string, e
 const listVersionsByPackage = `-- name: ListVersionsByPackage :many
 SELECT id, package_id, version, deprecated, published_at FROM versions
 WHERE package_id = $1
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = versions.id AND f.upstream_gone_at IS NULL)
   AND ($2::text IS NULL OR version > $2)
 ORDER BY version
 LIMIT $3
@@ -1303,6 +1389,7 @@ type ListVersionsByPackageParams struct {
 	PageLimit    int32       `json:"page_limit"`
 }
 
+// A version whose every file upstream stopped listing is hidden (SIN-65).
 func (q *Queries) ListVersionsByPackage(ctx context.Context, arg ListVersionsByPackageParams) ([]Version, error) {
 	rows, err := q.db.Query(ctx, listVersionsByPackage, arg.PackageID, arg.AfterVersion, arg.PageLimit)
 	if err != nil {
@@ -1319,6 +1406,54 @@ func (q *Queries) ListVersionsByPackage(ctx context.Context, arg ListVersionsByP
 			&i.Deprecated,
 			&i.PublishedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockClaimRows = `-- name: LockClaimRows :many
+SELECT p.id, p.normalized_name,
+       EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id)::bool AS has_versions
+FROM packages p
+WHERE p.repo_id = $1
+  AND (p.normalized_name = $2
+       OR ($3::text <> ''
+           AND starts_with(p.normalized_name, $3::text)))
+ORDER BY p.normalized_name
+FOR UPDATE OF p
+`
+
+type LockClaimRowsParams struct {
+	RepoID         uuid.UUID `json:"repo_id"`
+	NormalizedName string    `json:"normalized_name"`
+	ScopePrefix    string    `json:"scope_prefix"`
+}
+
+type LockClaimRowsRow struct {
+	ID             uuid.UUID `json:"id"`
+	NormalizedName string    `json:"normalized_name"`
+	HasVersions    bool      `json:"has_versions"`
+}
+
+// The package rows that make up one claim: the exact name, plus every name in
+// the scope when scope_prefix is not empty. They are locked, so a publish that
+// would reuse a row (npm.sql locks it too) waits for the release. has_versions
+// says whether the row still holds anything.
+func (q *Queries) LockClaimRows(ctx context.Context, arg LockClaimRowsParams) ([]LockClaimRowsRow, error) {
+	rows, err := q.db.Query(ctx, lockClaimRows, arg.RepoID, arg.NormalizedName, arg.ScopePrefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LockClaimRowsRow{}
+	for rows.Next() {
+		var i LockClaimRowsRow
+		if err := rows.Scan(&i.ID, &i.NormalizedName, &i.HasVersions); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

@@ -32,6 +32,12 @@ func mapRegistryError(w http.ResponseWriter, err error) {
 		// Checked first: upstream bytes failing verification are the
 		// upstream's fault, not a malformed client request.
 		writeError(w, http.StatusBadGateway, "upstream registry unavailable")
+	case errors.Is(err, resolve.ErrBusy):
+		// A read gave up waiting for its share of the packument memory budget
+		// or a place in the read lane (SIN-74). Other context errors keep
+		// their old mapping. The client is told to try again, in npm's shape.
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "registry is busy, try again")
 	case errors.Is(err, registry.ErrNotFound),
 		errors.Is(err, registry.ErrWrongProtocol),
 		errors.Is(err, registry.ErrNotPlaced):

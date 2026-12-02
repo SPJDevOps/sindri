@@ -75,12 +75,16 @@ WHERE repo_id = $1 AND normalized_name = $2;
 -- name: ListPackagesByRepo :many
 -- A hosted package row outlives its last version, because it is the name's
 -- claim. Such a name has nothing to show, so it is not listed. OCI is exempt:
--- an image is a package and tags, and never has a versions row.
+-- an image is a package and tags, and never has a versions row. A version whose
+-- every file upstream stopped listing has nothing to show either (SIN-65).
 SELECT p.* FROM packages p
 JOIN repositories r ON r.id = p.repo_id
 WHERE p.repo_id = sqlc.arg('repo_id')
   AND (sqlc.narg('after_name')::text IS NULL OR p.normalized_name > sqlc.narg('after_name'))
-  AND (r.protocol = 'oci' OR EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id))
+  AND (r.protocol = 'oci' OR EXISTS (
+        SELECT 1 FROM versions v
+        JOIN files f ON f.version_id = v.id AND f.upstream_gone_at IS NULL
+        WHERE v.package_id = p.id))
 ORDER BY p.normalized_name
 LIMIT sqlc.arg('page_limit');
 
@@ -96,8 +100,10 @@ SELECT * FROM versions
 WHERE package_id = $1 AND version = $2;
 
 -- name: ListVersionsByPackage :many
+-- A version whose every file upstream stopped listing is hidden (SIN-65).
 SELECT * FROM versions
 WHERE package_id = sqlc.arg('package_id')
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = versions.id AND f.upstream_gone_at IS NULL)
   AND (sqlc.narg('after_version')::text IS NULL OR version > sqlc.narg('after_version'))
 ORDER BY version
 LIMIT sqlc.arg('page_limit');
@@ -321,15 +327,17 @@ SELECT EXISTS (
 
 -- name: InsertRetiredFile :exec
 -- Remembers that a hosted repository published and then deleted this file
--- (SIN-52). Idempotent: a name retires once.
-INSERT INTO retired_files (package_id, version, filename)
-VALUES ($1, $2, $3)
-ON CONFLICT (package_id, version, filename) DO NOTHING;
+-- (SIN-52). Idempotent: a name retires once. Keyed by repository and
+-- normalized name so a claim release (SIN-56) does not forget it; package_id
+-- is kept populated for a binary one version back.
+INSERT INTO retired_files (package_id, repo_id, name, version, filename)
+VALUES (sqlc.arg('package_id')::uuid, sqlc.arg('repo_id')::uuid, sqlc.arg('name')::text, sqlc.arg('version'), sqlc.arg('filename'))
+ON CONFLICT (repo_id, name, version, filename) DO NOTHING;
 
 -- name: IsVersionRetired :one
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = sqlc.arg('package_id') AND version = sqlc.arg('version')
+    WHERE repo_id = sqlc.arg('repo_id')::uuid AND name = sqlc.arg('name')::text AND version = sqlc.arg('version')
 );
 
 -- name: IsFilenameRetired :one
@@ -337,7 +345,7 @@ SELECT EXISTS (
 -- version-less PyPI download path resolves by filename alone.
 SELECT EXISTS (
     SELECT 1 FROM retired_files
-    WHERE package_id = sqlc.arg('package_id') AND filename = sqlc.arg('filename')
+    WHERE repo_id = sqlc.arg('repo_id')::uuid AND name = sqlc.arg('name')::text AND filename = sqlc.arg('filename')
 );
 
 -- name: InsertManifestSubject :exec
@@ -436,3 +444,28 @@ WHERE r.name = sqlc.arg('repo_name')
   AND (sqlc.narg('after_name')::text IS NULL OR t.name > sqlc.narg('after_name'))
 ORDER BY t.name
 LIMIT sqlc.arg('page_limit');
+
+-- name: LockClaimRows :many
+-- The package rows that make up one claim: the exact name, plus every name in
+-- the scope when scope_prefix is not empty. They are locked, so a publish that
+-- would reuse a row (npm.sql locks it too) waits for the release. has_versions
+-- says whether the row still holds anything.
+SELECT p.id, p.normalized_name,
+       EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id)::bool AS has_versions
+FROM packages p
+WHERE p.repo_id = sqlc.arg('repo_id')
+  AND (p.normalized_name = sqlc.arg('normalized_name')
+       OR (sqlc.arg('scope_prefix')::text <> ''
+           AND starts_with(p.normalized_name, sqlc.arg('scope_prefix')::text)))
+ORDER BY p.normalized_name
+FOR UPDATE OF p;
+
+-- name: InsertClaimRelease :one
+INSERT INTO repository_claim_releases (repo_id, name, released, released_by, reason)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING *;
+
+-- name: ListClaimReleases :many
+SELECT * FROM repository_claim_releases
+WHERE repo_id = $1
+ORDER BY released_at, id;

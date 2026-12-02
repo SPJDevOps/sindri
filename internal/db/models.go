@@ -202,6 +202,16 @@ type RepositoryBlockedDigest struct {
 	BlockedAt time.Time `json:"blocked_at"`
 }
 
+type RepositoryClaimRelease struct {
+	ID         int64     `json:"id"`
+	RepoID     uuid.UUID `json:"repo_id"`
+	Name       string    `json:"name"`
+	Released   []string  `json:"released"`
+	ReleasedBy string    `json:"released_by"`
+	Reason     string    `json:"reason"`
+	ReleasedAt time.Time `json:"released_at"`
+}
+
 type RepositoryMember struct {
 	VirtualRepoID uuid.UUID `json:"virtual_repo_id"`
 	MemberRepoID  uuid.UUID `json:"member_repo_id"`
@@ -209,10 +219,12 @@ type RepositoryMember struct {
 }
 
 type RetiredFile struct {
-	PackageID uuid.UUID `json:"package_id"`
-	Version   string    `json:"version"`
-	Filename  string    `json:"filename"`
-	DeletedAt time.Time `json:"deleted_at"`
+	PackageID pgtype.UUID `json:"package_id"`
+	Version   string      `json:"version"`
+	Filename  string      `json:"filename"`
+	DeletedAt time.Time   `json:"deleted_at"`
+	RepoID    pgtype.UUID `json:"repo_id"`
+	Name      pgtype.Text `json:"name"`
 }
 
 type SchemaOrigin struct {

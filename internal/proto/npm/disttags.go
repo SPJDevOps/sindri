@@ -40,6 +40,8 @@ func (h *handler) listDistTags(w http.ResponseWriter, r *http.Request, rt route)
 		return
 	}
 	if resolved.Upstream != nil {
+		// Only the tags are needed, so the document's budget goes back now.
+		resolved.Upstream.Release()
 		writeJSON(w, http.StatusOK, resolved.Upstream.DistTags)
 		return
 	}

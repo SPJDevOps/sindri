@@ -106,11 +106,18 @@ func (r *Resolver) GetNPMTarball(ctx context.Context, repoName, name, filename s
 					return false, err
 				}
 			}
-			if _, err := r.npmMemberPackument(ctx, m, name); err != nil {
+			doc, err := r.npmMemberPackument(ctx, m, name)
+			if err != nil {
 				if absent(err) {
 					return false, nil
 				}
 				return false, err
+			}
+			// Only the document's existence is used. Released now, not deferred:
+			// npmMemberTarball fetches the document again and takes a second
+			// share, and holding one while waiting for another can deadlock.
+			if doc.Upstream != nil {
+				doc.Upstream.Release()
 			}
 		}
 		f, reader, err := r.npmMemberTarball(ctx, m, name, filename)

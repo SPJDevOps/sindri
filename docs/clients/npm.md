@@ -107,3 +107,10 @@ Worth knowing before you point real work at it:
 - **An upstream that refuses Sindri's credential is a 502**, not a 404, and fails a
   virtual repository's walk; a cached copy still serves. See
   [upgrading](../upgrading.md).
+- **A name stays claimed after its last version is deleted.** If you publish
+  `@types/foo` to a hosted repository by mistake, deleting the files does not free the
+  scope: a virtual repository still answers 404 for all of `@types/*`. An administrator
+  releases the claim with `DELETE /api/v1/repositories/{repo}/claims/@types%2Ffoo`, or
+  `.../claims/@types` for the whole scope, once no version is left. The release frees the name, not the version numbers you deleted: those stay
+  retired and cannot be published again. See
+  [Operating Sindri](../operations.md).

@@ -212,6 +212,52 @@ repository and package name, never the URL, headers or body. The cost is that ev
 cached or not, loads and parses the whole document, and there is no request coalescing, so
 concurrent cold reads of one package each fetch it.
 
+**Packument memory is bounded by a weighted budget, measured under load (2026-12-02,
+SIN-74).** Serving a proxied packument reads, parses and rewrites the whole document, and
+the 128 MiB bound applied to one read, not to how many ran at once. Measured with
+synthetic documents of 16 and 30 MiB (9,000 and 17,000 versions, shaped like real
+packuments) behind a proxy, one read held about 10 times its document size at peak, and
+the peak grew linearly with concurrent readers: 8 readers peaked at 1.5 to 1.9 GiB, 32 at
+8.6 to 9.5 GiB, and 64 at 14 GiB, where the reads took 30 seconds or longer and every
+upstream timeout and half the answers were lost. Reads now take a share of a 512 MiB
+budget (`golang.org/x/sync/semaphore`, in `internal/remote`) sized by the document: the
+bytes actually read on a fetch, never the declared length, since a registry's gzipped
+answer has none and any upstream could state a false one; its recorded blob size on a
+cached read. The weight is that size times 8 for the parsed and rewritten copies, capped
+at the whole budget so a document larger than that runs alone. A read waits for its
+share, for at most the upstream timeout and never past its context, and the upstream
+timeout does not run while it waits. A wait that ends is a 503 with `Retry-After` in
+npm's error shape. The handler gives the whole share back once the response is encoded,
+before it writes, so a slow client cannot hold budget that other readers wait for. The
+encoded buffer, one per response in flight, is outside the budget, so a large response
+sets its own write deadline through `http.ResponseController`: 60 seconds plus its size
+at 1 MiB/s, since the server sets no `WriteTimeout` of its own (layers stream for as long
+as they need). A client past it is cut off and the buffer freed.
+
+A body is read before it can be sized, so the read has its own limit. The first MiB of
+a body is read freely, which covers nearly every packument; past that a fetch takes a
+place in a read lane with room for as many maximum-size bodies as the budget holds
+(four by default) and keeps it until it has its share. Charging the budget a chunk at a
+time as bytes arrive was rejected: readers that hold part of the budget and wait for the
+rest deadlock when enough of them do it at once (64 cold readers filling a 512 MiB budget
+with partial reads), and a slow upstream would hold budget that cached reads need. The
+lane cannot deadlock because a reader waits for the budget only while holding a place,
+and nothing that holds budget waits for a place. With the budget and the lane, 64
+readers served gzipped without a length, like a real registry, peaked at 0.7 GiB on cached reads and
+1.1 GiB on cold fetches (0.9 GiB with 32), in about 10 seconds, with no failures. The
+budget is a bound on its estimate, not on the Go heap, which sat at about 1.5 times it;
+the factor was set from the measured 8 to 11. It is not a setting: it is an option of the
+remote client, because a value that is right depends on the host's memory and no
+deployment has needed to say. The semaphore is FIFO, so a
+small packument is not exempt from the queue: while one large document waits for budget,
+reads behind it wait too, up to the upstream timeout. Bodies under 1 MiB read before they
+are sized and so wait for budget without a lane place, and encoded response buffers sit
+outside the budget; both are bounded only by request concurrency and the write deadline.
+Still open: reads of one package are
+not coalesced, and a hosted packument is not budgeted since it is derived from rows and
+not from an upstream document. The harness is `TestLoad_PackumentReadsThroughAProxy`
+(see CONTRIBUTING.md).
+
 **A file upstream has removed stops serving at once.** Every refresh that gets an answer
 from upstream tells the registry which files the package still lists: a 200 document names
 the tarball filenames it lists, and a 404 names none. A placed file the answer does not list
@@ -299,9 +345,15 @@ assumed the first read alone waits would be too low by that in-flight round.
 row, so deleting a file removes the version when emptied and keeps the package, hidden from
 listings and absent on reads. A virtual still answers 404 for the name and does not ask a
 proxy. Publishing to it reuses the row. Deleting the repository releases the claim, but
-`DeleteRepository` refuses a repository that has promotion events, so such a repository's
-claim has no release path today. An accidental publish of `@types/foo` there blocks
-`@types/*` through that virtual until its members are restructured. It fails closed. This
+`DeleteRepository` refuses a repository that has promotion events, so for such a
+repository an admin-only `DELETE /api/v1/repositories/{repo}/claims/{name}` (SIN-56)
+deletes the emptied package rows of a name, or of a whole npm `@scope`, and records
+who did it. It refuses with 409 while any of the names holds a version. The release frees the name
+only: `retired_files` is keyed by repository and normalized name (migration 00019), not by
+package row, so the version numbers and filenames deleted earlier stay retired and cannot be
+published again. An accidental
+publish of `@types/foo` there blocked `@types/*` through that virtual until this
+release. It fails closed. This
 covers PyPI as well as npm. Rows lost to deletes made before this fix cannot be recovered,
 so such a name stays unclaimed until it is published again.
 
@@ -473,7 +525,8 @@ filesystem: this run was on macOS, whose default filesystem folds case.
   publish checks that table after its exclusive insert, so the insert's wait for an
   in-flight delete makes the tombstone visible. The refusal is `ErrVersionExists`, the
   same 409 as a live version, and it applies to identical bytes as well: this is a
-  behaviour change, because republishing a deleted version used to succeed. Versions
+  behaviour change, because republishing a deleted version used to succeed. Retirements are keyed by repository and name, so releasing a claim (SIN-56, migration
+  00019) does not free them. Versions
   deleted before migration 00009 are not remembered and can still be published again.
   Only hosted npm and PyPI repositories retire anything: a proxy
   and a hosted OCI-protocol repository do not.
@@ -487,6 +540,15 @@ filesystem: this run was on macOS, whose default filesystem folds case.
   get a 502 or are left out. Bearer credentials and private upstreams are SIN-53.
 - A refused credential on a proxy member fails the walk with a 502 rather than letting it
   fall to the next member (SIN-55).
+- Files upstream no longer lists are hidden from listings (2026-12-02, SIN-65). A proxy
+  file flagged `upstream_gone_at` (SIN-54) already answers 404 when fetched, so showing it
+  in a list would offer what a click cannot deliver. Every listing of stored proxy rows now
+  skips flagged files: the version list, the cached npm package read (`GetNPMPackage`) and
+  its dist-tags, the package list, and the UI's package rows. A version or package whose
+  every file is flagged is not shown at all, and a relisting brings it back. The
+  packuments and PyPI indexes a proxy serves come from upstream's own document, which
+  does not list a dropped file, so they needed no change. Migration 00018 adds a partial
+  index on the flag for retention's scan.
 
 ## Rejected
 
