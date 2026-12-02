@@ -45,7 +45,7 @@ func (b *memoryBudget) weight(size int64) int64 {
 func (b *memoryBudget) acquire(ctx context.Context, size int64) (*heldBudget, error) {
 	w := b.weight(size)
 	if err := b.sem.Acquire(ctx, w); err != nil {
-		return nil, fmt.Errorf("waiting for packument memory: %w", err)
+		return nil, fmt.Errorf("%w: waiting for packument memory: %w", ErrBusy, err)
 	}
 	b.inUse.Add(w)
 	return &heldBudget{budget: b, weight: w}, nil

@@ -64,6 +64,9 @@ var ErrNotFound = registry.ErrNotFound
 // answer instead. Adapters report it as a bad gateway, not an internal error.
 var ErrUpstreamUnavailable = remote.ErrUpstreamUnavailable
 
+// ErrBusy means a read gave up waiting for packument memory; the caller retries.
+var ErrBusy = remote.ErrBusy
+
 // absent reports whether err means "this member does not have it", which moves
 // a virtual walk on to the next member rather than failing it. A refusal of
 // Sindri's credential is not absence: it fails the walk, so a broken credential

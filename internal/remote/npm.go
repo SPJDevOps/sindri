@@ -261,11 +261,11 @@ func (c *Client) loadNPMPackument(ctx context.Context, name string, entry regist
 	}
 	size, err := c.reg.MetadataBlobSize(ctx, digest)
 	if err != nil {
-		return NPMPackument{}, err
+		return NPMPackument{}, fmt.Errorf("sizing cached packument of %s: %w", name, err)
 	}
 	held, err := c.acquirePackumentMemory(ctx, size)
 	if err != nil {
-		return NPMPackument{}, err
+		return NPMPackument{}, fmt.Errorf("loading cached packument of %s: %w", name, err)
 	}
 	body, err := c.reg.ReadBlobBytes(ctx, digest)
 	if err != nil {
@@ -340,8 +340,11 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 	defer releaseLane()
 	if err != nil {
 		reason := "unreadable"
-		if errors.Is(err, errMetadataTooLarge) {
+		switch {
+		case errors.Is(err, errMetadataTooLarge):
 			reason = "oversize"
+		case errors.Is(err, ErrBusy):
+			reason = "busy"
 		}
 		c.logPackumentFailure(ctx, repoName, name, reason, slog.Int64("limit", c.maxPackument))
 		return NPMPackument{}, err
@@ -419,7 +422,7 @@ func (c *Client) readPackumentBody(caller context.Context, timer *time.Timer, r 
 	err = c.readLane.Acquire(waitCtx, 1)
 	cancel()
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("waiting to read a packument: %w", err)
+		return nil, func() {}, fmt.Errorf("%w: waiting to read a packument: %w", ErrBusy, err)
 	}
 	timer.Reset(c.timeout)
 	var once sync.Once

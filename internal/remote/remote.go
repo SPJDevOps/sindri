@@ -33,6 +33,11 @@ var (
 	// verification).
 	ErrUpstreamUnavailable = errors.New("upstream unavailable")
 
+	// ErrBusy means a read gave up waiting for packument memory or for a place
+	// in the read lane (SIN-74). The server is overloaded, not the upstream,
+	// and the reader is told to retry.
+	ErrBusy = errors.New("registry is busy")
+
 	// ErrUpstreamDenied means the upstream refused Sindri's credential, or
 	// the lack of one, and gave no sign that the name might simply not exist.
 	// It also wraps ErrUpstreamUnavailable: the member cannot be read, which

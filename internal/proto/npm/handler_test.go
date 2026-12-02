@@ -19,10 +19,11 @@ import (
 func TestMapRegistryError(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name       string
-		err        error
-		wantStatus int
-		wantLeak   string
+		name           string
+		err            error
+		wantStatus     int
+		wantLeak       string
+		wantRetryAfter bool
 	}{
 		{name: "version exists is a conflict", err: registry.ErrVersionExists, wantStatus: http.StatusConflict},
 		{name: "file exists is a conflict", err: registry.ErrFileExists, wantStatus: http.StatusConflict},
@@ -34,8 +35,10 @@ func TestMapRegistryError(t *testing.T) {
 		{name: "digest mismatch", err: cas.ErrDigestMismatch, wantStatus: http.StatusBadRequest},
 		{name: "refused tarball", err: fmt.Errorf("%w: bad header", errTarballRefused), wantStatus: http.StatusBadRequest},
 		{name: "oversized unpack is the client's", err: errUnpackedTooLarge, wantStatus: http.StatusBadRequest},
-		{name: "wait for packument memory canceled is a retryable 503", err: fmt.Errorf("waiting for packument memory: %w", context.Canceled), wantStatus: http.StatusServiceUnavailable},
-		{name: "wait for packument memory timed out is a retryable 503", err: fmt.Errorf("waiting for packument memory: %w", context.DeadlineExceeded), wantStatus: http.StatusServiceUnavailable},
+		{name: "busy wait that timed out is a retryable 503", err: fmt.Errorf("%w: waiting for packument memory: %w", resolve.ErrBusy, context.DeadlineExceeded), wantStatus: http.StatusServiceUnavailable, wantRetryAfter: true},
+		{name: "busy wait that was canceled is a retryable 503", err: fmt.Errorf("%w: waiting to read a packument: %w", resolve.ErrBusy, context.Canceled), wantStatus: http.StatusServiceUnavailable, wantRetryAfter: true},
+		{name: "bare canceled context is not busy", err: fmt.Errorf("reading: %w", context.Canceled), wantStatus: http.StatusInternalServerError},
+		{name: "bare deadline is not busy", err: fmt.Errorf("reading: %w", context.DeadlineExceeded), wantStatus: http.StatusInternalServerError},
 		{name: "upstream timeout stays a 502", err: fmt.Errorf("%w: %w", resolve.ErrUpstreamUnavailable, context.DeadlineExceeded), wantStatus: http.StatusBadGateway},
 		{name: "wrapped sentinel", err: fmt.Errorf("publishing: %w", registry.ErrNotFound), wantStatus: http.StatusNotFound},
 		{name: "unknown error leaks nothing", err: errors.New("pq: password for db-host-7 failed"), wantStatus: http.StatusInternalServerError, wantLeak: "db-host-7"},
@@ -56,6 +59,9 @@ func TestMapRegistryError(t *testing.T) {
 			}
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Error == "" {
 				t.Fatalf("body = %q, want a JSON error field (err %v)", rec.Body.String(), err)
+			}
+			if got := rec.Header().Get("Retry-After") != ""; got != tc.wantRetryAfter {
+				t.Fatalf("Retry-After present = %v, want %v", got, tc.wantRetryAfter)
 			}
 			if tc.wantLeak != "" && strings.Contains(rec.Body.String(), tc.wantLeak) {
 				t.Fatalf("body %q leaks %q", rec.Body.String(), tc.wantLeak)
