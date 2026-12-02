@@ -56,5 +56,47 @@ Worth knowing before you point real work at it:
 - **Wheels and sdists only** (`.whl`, `.tar.gz`, `.tgz`), and an upload must be
   self-consistent: the filename, the packaged metadata, and twine's form fields have to
   agree on project and version. Build tools satisfy that; a hand-rolled `curl -F` may not.
-- **No yanking.** Removing a file is a `DELETE` on its management API path,
+- **Yanking is an API call.** twine has no yank command, so a publisher yanks through the
+  management API; see [Yanking a release](#yanking-a-release). Removing a file outright
+  is a `DELETE` on its management API path,
   `/api/v1/repositories/{repo}/packages/{name}/versions/{version}/files/{filename}`.
+
+## Yanking a release
+
+[PEP 592](https://peps.python.org/pep-0592/) lets a publisher withdraw a release from
+resolution without deleting it. A yanked file stays installable when a requirement pins
+it exactly (`pip install demo==2.0`, which prints pip's yanked warning and the reason),
+while `pip install demo` and every range skip it. Existing lockfiles and pinned
+deployments keep working, which is the reason to yank instead of delete.
+
+On a hosted repository, a caller with the write role yanks a version with one request. It
+yanks every file of the version, as pypi.org does. The body is optional:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $SINDRI_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"2.0 leaks a token, use 2.0.1"}' \
+  "http://127.0.0.1:8080/api/v1/repositories/internal/pypi/demo-package/2.0/yank"
+
+curl -fsS -X DELETE -H "Authorization: Bearer $SINDRI_TOKEN" \
+  "http://127.0.0.1:8080/api/v1/repositories/internal/pypi/demo-package/2.0/yank"   # un-yank
+```
+
+The name is normalized as PEP 503 does, so `Demo.Package` and `demo-package` are one
+project. The answer is 204, and 404 for an unknown project or version or a repository
+that is not a hosted PyPI repository. Yanking again replaces the reason; un-yanking a
+version that is not yanked is not an error. Sindri records who yanked and when.
+
+The index then carries the yank in both serializations: `data-yanked="reason"` on the
+file's link in HTML (an empty value when no reason was given), and `"yanked": "reason"` or
+`true` in the JSON of PEP 691, with `false` for every other file. The repository's page in
+the web interface marks the version with a yanked pill and the reason.
+
+Yanking changes only that description. No bytes move or are deleted, and no lifecycle
+state changes: a yanked artifact approved for `prod` stays approved, and its page shows
+both. Un-yank it, or delete its files, if that is not what you want. A repository's
+current version in the web interface skips yanked versions.
+
+A **proxy** repository does not yank anything itself. It carries each file's yanked state
+from the upstream's index through to its own, so a cached index matches what upstream says,
+and a yanked file is still downloadable when pinned. A virtual repository shows whatever
+its resolved member shows.
