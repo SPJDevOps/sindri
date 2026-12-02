@@ -135,15 +135,17 @@ or stops you from switching.
 What comes next, in order. The full plan and the reasons for the order are in
 [roadmap.md](roadmap.md#later).
 
-1. **High availability.** Several replicas behind a load balancer, with upload sessions
+1. **Signatures verified, not just present.** cosign and Sigstore verification for OCI and
+   npm provenance, so the `signature` gate checks that a signature verifies rather than
+   only that one exists.
+2. **Hugging Face models and datasets** as the fourth protocol: hosted, proxy, and virtual
+   behind `HF_ENDPOINT`, air-gapped deployments included.
+3. **High availability.** Several replicas behind a load balancer, with upload sessions
    shared between them, and separate `--api-only` and `--worker-only` modes. Today Sindri
    runs as one replica, because upload sessions live in memory.
-2. **Trust enforced end to end.** Signature verification for cosign and Sigstore (today the
-   `signature` gate checks that a signature exists, not that it verifies), then a Kubernetes
-   admission webhook that refuses an image not approved for that environment.
-3. **Hugging Face models and datasets** as the fourth protocol: hosted, proxy, and virtual
-   behind `HF_ENDPOINT`, air-gapped deployments included.
-4. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
+4. **A Kubernetes admission webhook** that refuses an image not approved for that
+   environment.
+5. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
    Helm's own repository format first. Helm charts as OCI artifacts work today.
 
 **On request, not scheduled:** native Google Cloud Storage and Azure Blob Storage, and OCI
