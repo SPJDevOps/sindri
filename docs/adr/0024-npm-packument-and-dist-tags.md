@@ -299,9 +299,12 @@ assumed the first read alone waits would be too low by that in-flight round.
 row, so deleting a file removes the version when emptied and keeps the package, hidden from
 listings and absent on reads. A virtual still answers 404 for the name and does not ask a
 proxy. Publishing to it reuses the row. Deleting the repository releases the claim, but
-`DeleteRepository` refuses a repository that has promotion events, so such a repository's
-claim has no release path today. An accidental publish of `@types/foo` there blocks
-`@types/*` through that virtual until its members are restructured. It fails closed. This
+`DeleteRepository` refuses a repository that has promotion events, so for such a
+repository an admin-only `DELETE /api/v1/repositories/{repo}/claims/{name}` (SIN-56)
+deletes the emptied package rows of a name, or of a whole npm `@scope`, and records
+who did it. It refuses with 409 while any of the names holds a version. An accidental
+publish of `@types/foo` there blocked `@types/*` through that virtual until this
+release. It fails closed. This
 covers PyPI as well as npm. Rows lost to deletes made before this fix cannot be recovered,
 so such a name stays unclaimed until it is published again.
 

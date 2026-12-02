@@ -202,6 +202,16 @@ type RepositoryBlockedDigest struct {
 	BlockedAt time.Time `json:"blocked_at"`
 }
 
+type RepositoryClaimRelease struct {
+	ID         int64     `json:"id"`
+	RepoID     uuid.UUID `json:"repo_id"`
+	Name       string    `json:"name"`
+	Released   []string  `json:"released"`
+	ReleasedBy string    `json:"released_by"`
+	Reason     string    `json:"reason"`
+	ReleasedAt time.Time `json:"released_at"`
+}
+
 type RepositoryMember struct {
 	VirtualRepoID uuid.UUID `json:"virtual_repo_id"`
 	MemberRepoID  uuid.UUID `json:"member_repo_id"`

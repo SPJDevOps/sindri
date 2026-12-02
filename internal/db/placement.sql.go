@@ -707,6 +707,41 @@ func (q *Queries) InsertBlockedDigest(ctx context.Context, arg InsertBlockedDige
 	return i, err
 }
 
+const insertClaimRelease = `-- name: InsertClaimRelease :one
+INSERT INTO repository_claim_releases (repo_id, name, released, released_by, reason)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id, repo_id, name, released, released_by, reason, released_at
+`
+
+type InsertClaimReleaseParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Name       string    `json:"name"`
+	Released   []string  `json:"released"`
+	ReleasedBy string    `json:"released_by"`
+	Reason     string    `json:"reason"`
+}
+
+func (q *Queries) InsertClaimRelease(ctx context.Context, arg InsertClaimReleaseParams) (RepositoryClaimRelease, error) {
+	row := q.db.QueryRow(ctx, insertClaimRelease,
+		arg.RepoID,
+		arg.Name,
+		arg.Released,
+		arg.ReleasedBy,
+		arg.Reason,
+	)
+	var i RepositoryClaimRelease
+	err := row.Scan(
+		&i.ID,
+		&i.RepoID,
+		&i.Name,
+		&i.Released,
+		&i.ReleasedBy,
+		&i.Reason,
+		&i.ReleasedAt,
+	)
+	return i, err
+}
+
 const insertFileImmutable = `-- name: InsertFileImmutable :one
 INSERT INTO files (version_id, blob_digest, filename, media_type, metadata)
 VALUES ($1, $2, $3, $4, $5)
@@ -942,6 +977,40 @@ func (q *Queries) ListBlockedDigests(ctx context.Context, repoID uuid.UUID) ([]R
 			&i.BlockedBy,
 			&i.Reason,
 			&i.BlockedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listClaimReleases = `-- name: ListClaimReleases :many
+SELECT id, repo_id, name, released, released_by, reason, released_at FROM repository_claim_releases
+WHERE repo_id = $1
+ORDER BY released_at, id
+`
+
+func (q *Queries) ListClaimReleases(ctx context.Context, repoID uuid.UUID) ([]RepositoryClaimRelease, error) {
+	rows, err := q.db.Query(ctx, listClaimReleases, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RepositoryClaimRelease{}
+	for rows.Next() {
+		var i RepositoryClaimRelease
+		if err := rows.Scan(
+			&i.ID,
+			&i.RepoID,
+			&i.Name,
+			&i.Released,
+			&i.ReleasedBy,
+			&i.Reason,
+			&i.ReleasedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1319,6 +1388,54 @@ func (q *Queries) ListVersionsByPackage(ctx context.Context, arg ListVersionsByP
 			&i.Deprecated,
 			&i.PublishedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockClaimRows = `-- name: LockClaimRows :many
+SELECT p.id, p.normalized_name,
+       EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id)::bool AS has_versions
+FROM packages p
+WHERE p.repo_id = $1
+  AND (p.normalized_name = $2
+       OR ($3::text <> ''
+           AND starts_with(p.normalized_name, $3::text)))
+ORDER BY p.normalized_name
+FOR UPDATE OF p
+`
+
+type LockClaimRowsParams struct {
+	RepoID         uuid.UUID `json:"repo_id"`
+	NormalizedName string    `json:"normalized_name"`
+	ScopePrefix    string    `json:"scope_prefix"`
+}
+
+type LockClaimRowsRow struct {
+	ID             uuid.UUID `json:"id"`
+	NormalizedName string    `json:"normalized_name"`
+	HasVersions    bool      `json:"has_versions"`
+}
+
+// The package rows that make up one claim: the exact name, plus every name in
+// the scope when scope_prefix is not empty. They are locked, so a publish that
+// would reuse a row (npm.sql locks it too) waits for the release. has_versions
+// says whether the row still holds anything.
+func (q *Queries) LockClaimRows(ctx context.Context, arg LockClaimRowsParams) ([]LockClaimRowsRow, error) {
+	rows, err := q.db.Query(ctx, lockClaimRows, arg.RepoID, arg.NormalizedName, arg.ScopePrefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LockClaimRowsRow{}
+	for rows.Next() {
+		var i LockClaimRowsRow
+		if err := rows.Scan(&i.ID, &i.NormalizedName, &i.HasVersions); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

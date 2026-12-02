@@ -92,6 +92,31 @@ another proxy member can still serve the same digest. To stop the image for clie
 pulling through a virtual repository, block the digest in every proxy member that can
 fetch it.
 
+## Releasing a name or scope claim
+
+A hosted npm or PyPI repository keeps a name's claim after its last file is deleted, so
+a name published by mistake still blocks that name, and for npm its whole `@scope`,
+through every virtual repository that lists the repository. Deleting the repository
+releases the claim, but a repository with promotion events cannot be deleted. An
+administrator releases the claim itself:
+
+```bash
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "localhost:8080/api/v1/repositories/internal/claims/@types%2Ffoo"   # one name
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "localhost:8080/api/v1/repositories/internal/claims/@types"         # a whole npm scope
+```
+
+The name is the last path segment, escaped as in a packument URL (`@scope%2Fname`). A
+bare `@scope` releases every name in the scope. The answer is 200 with the names released,
+who released them, and when, `{"name":"@types","released":["@types/foo"],...}`; an
+optional JSON body `{"reason":"..."}` is recorded with it. It is 409 `CLAIM_IN_USE` when
+any of the names still has a version: delete the files first, and nothing is released. It
+is 404 when the repository holds no such claim, and 400 for a proxy, virtual, or OCI
+repository, which hold no claims. Each release is recorded in the
+`repository_claim_releases` table. The version numbers you deleted stay retired
+(ADR 24), so they cannot be published again; only the name is freed.
+
 ## Metrics and alerts
 
 `GET /metrics` serves Prometheus metrics with no authentication, so keep it off the public

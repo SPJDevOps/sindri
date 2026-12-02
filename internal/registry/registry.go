@@ -57,6 +57,10 @@ var (
 	// ledger refers to. The ledger is append-only, so the repository stays.
 	ErrHasHistory = errors.New("repository has lifecycle history")
 
+	// ErrClaimInUse means a claim release named a package, or a scope with a
+	// package, that still holds versions. The files go first (SIN-56).
+	ErrClaimInUse = errors.New("name still has versions")
+
 	// ErrBlobUnknown means a manifest references a blob Sindri does not hold,
 	// either never pushed or collected before the manifest arrived. The OCI
 	// adapter answers MANIFEST_BLOB_UNKNOWN, and the client pushes it again.

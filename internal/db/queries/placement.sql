@@ -436,3 +436,28 @@ WHERE r.name = sqlc.arg('repo_name')
   AND (sqlc.narg('after_name')::text IS NULL OR t.name > sqlc.narg('after_name'))
 ORDER BY t.name
 LIMIT sqlc.arg('page_limit');
+
+-- name: LockClaimRows :many
+-- The package rows that make up one claim: the exact name, plus every name in
+-- the scope when scope_prefix is not empty. They are locked, so a publish that
+-- would reuse a row (npm.sql locks it too) waits for the release. has_versions
+-- says whether the row still holds anything.
+SELECT p.id, p.normalized_name,
+       EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id)::bool AS has_versions
+FROM packages p
+WHERE p.repo_id = sqlc.arg('repo_id')
+  AND (p.normalized_name = sqlc.arg('normalized_name')
+       OR (sqlc.arg('scope_prefix')::text <> ''
+           AND starts_with(p.normalized_name, sqlc.arg('scope_prefix')::text)))
+ORDER BY p.normalized_name
+FOR UPDATE OF p;
+
+-- name: InsertClaimRelease :one
+INSERT INTO repository_claim_releases (repo_id, name, released, released_by, reason)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING *;
+
+-- name: ListClaimReleases :many
+SELECT * FROM repository_claim_releases
+WHERE repo_id = $1
+ORDER BY released_at, id;
