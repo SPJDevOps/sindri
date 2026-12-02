@@ -334,7 +334,8 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 	// registry sends, and upstream could state any length anyway. Only the bytes
 	// read are evidence of the size. A body that outgrows smallPackumentRead goes
 	// through the read lane, which holds until the share is taken, so the bodies
-	// waiting for budget are bounded too.
+	// over that size waiting for budget are bounded. Smaller ones are not: they
+	// wait for budget unbounded by the lane, limited by request concurrency.
 	body, releaseLane, err := c.readPackumentBody(caller, timer, resp.Body)
 	defer releaseLane()
 	if err != nil {
@@ -576,7 +577,16 @@ func (c *Client) FetchNPMTarball(ctx context.Context, repoName, name, filename s
 		return file, rc, err
 	}
 	doc, docErr := c.FetchNPMPackument(ctx, repoName, name)
-	defer doc.Release()
+	// Only the version is used from here on, and openStream below waits for
+	// upstream's headers, so the budget share goes back before anything slow.
+	var (
+		version    NPMVersion
+		versionErr error
+	)
+	if docErr == nil {
+		version, versionErr = doc.versionWithFilename(filename)
+	}
+	doc.Release()
 	if docErr == nil || errors.Is(docErr, ErrUpstreamUnavailable) {
 		if file, rc, err := c.reg.GetNPMTarball(ctx, repoName, name, filename); err == nil {
 			return file, rc, nil
@@ -587,9 +597,8 @@ func (c *Client) FetchNPMTarball(ctx context.Context, repoName, name, filename s
 	if docErr != nil {
 		return registry.PackageFile{}, nil, docErr
 	}
-	version, err := doc.versionWithFilename(filename)
-	if err != nil {
-		return registry.PackageFile{}, nil, err
+	if versionErr != nil {
+		return registry.PackageFile{}, nil, versionErr
 	}
 	remote, err := c.reg.GetRemote(ctx, repoName)
 	if err != nil {

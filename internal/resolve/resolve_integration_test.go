@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
@@ -45,6 +46,7 @@ const (
 )
 
 type testEnv struct {
+	remote   *remote.Client
 	handler  http.Handler
 	reg      *registry.Registry
 	resolver *resolve.Resolver
@@ -58,6 +60,14 @@ type envOption func(*remote.Options)
 
 func withCredentials(c remote.Credentials) envOption {
 	return func(o *remote.Options) { o.Credentials = c }
+}
+
+// withPackumentBudget sizes the packument memory budget and the wait for it.
+func withPackumentBudget(bytes int64, timeout time.Duration) envOption {
+	return func(o *remote.Options) {
+		o.NPMPackumentBudgetBytes = bytes
+		o.Timeout = timeout
+	}
 }
 
 func newEnv(t *testing.T, upstream http.HandlerFunc, options ...envOption) *testEnv {
@@ -114,7 +124,7 @@ func newEnv(t *testing.T, upstream http.HandlerFunc, options ...envOption) *test
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
-	return &testEnv{handler: srv.Handler(), reg: reg, resolver: resolver, db: database, upstream: up, requests: &requests}
+	return &testEnv{remote: remoteClient, handler: srv.Handler(), reg: reg, resolver: resolver, db: database, upstream: up, requests: &requests}
 }
 
 func (e *testEnv) do(t *testing.T, method, path string, body []byte, contentType string) *httptest.ResponseRecorder {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/semaphore"
 )
@@ -26,6 +27,7 @@ const packumentMemoryFactor = 8
 type memoryBudget struct {
 	sem   *semaphore.Weighted
 	limit int64
+	inUse atomic.Int64 // weight currently held, for tests and diagnosis
 }
 
 func newMemoryBudget(limit int64) *memoryBudget {
@@ -45,7 +47,8 @@ func (b *memoryBudget) acquire(ctx context.Context, size int64) (*heldBudget, er
 	if err := b.sem.Acquire(ctx, w); err != nil {
 		return nil, fmt.Errorf("waiting for packument memory: %w", err)
 	}
-	return &heldBudget{sem: b.sem, weight: w}, nil
+	b.inUse.Add(w)
+	return &heldBudget{budget: b, weight: w}, nil
 }
 
 // acquirePackumentMemory waits for a share, for at most the client's timeout and
@@ -57,10 +60,15 @@ func (c *Client) acquirePackumentMemory(ctx context.Context, size int64) (*heldB
 	return c.packumentMemory.acquire(ctx, size)
 }
 
+// PackumentBudgetInUse is the packument memory budget currently held, in the
+// budget's own weight. It is zero when no read is in flight, so a test can assert
+// that every path gave its share back.
+func (c *Client) PackumentBudgetInUse() int64 { return c.packumentMemory.inUse.Load() }
+
 // heldBudget is a share of the budget. Release is safe to call more than once,
 // and on a nil share.
 type heldBudget struct {
-	sem    *semaphore.Weighted
+	budget *memoryBudget
 	mu     sync.Mutex
 	weight int64 // what is still held; zero once released
 }
@@ -71,6 +79,7 @@ func (h *heldBudget) release() {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.sem.Release(h.weight)
+	h.budget.sem.Release(h.weight)
+	h.budget.inUse.Add(-h.weight)
 	h.weight = 0
 }
