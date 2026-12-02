@@ -56,12 +56,8 @@ func parseBundle(data []byte) (*bundle.Bundle, error) {
 // root and names an accepted identity, or it was made by an accepted key. See
 // ADR 36 decision 8 for what each kind needs from the trust root.
 func verifyEntity(ctx context.Context, entity verify.SignedEntity, subject model.Digest, p Policy, roots rootSource) (match, error) {
-	content, err := entity.SignatureContent()
-	if err != nil {
+	if _, err := entity.SignatureContent(); err != nil {
 		return match{}, reject("the bundle has no signature content: %v", err)
-	}
-	if content.MessageSignatureContent() == nil {
-		return match{}, reject("the bundle holds an attestation, not a signature over the image digest")
 	}
 	vc, err := entity.VerificationContent()
 	if err != nil {
@@ -113,11 +109,29 @@ func verifyKeyless(ctx context.Context, entity verify.SignedEntity, artifact ver
 		}
 		return match{}, reject("signature does not verify: %v", err)
 	}
+	if err := requireSignatureKind(res); err != nil {
+		return match{}, err
+	}
 	if res.Signature == nil || res.Signature.Certificate == nil {
 		return match{}, reject("signature does not verify: the verifier reported no certificate")
 	}
 	cert := res.Signature.Certificate
 	return match{Issuer: cert.Issuer, Subject: cert.SubjectAlternativeName}, nil
+}
+
+// CosignSignPredicate is the in-toto predicate type of the statement cosign 3
+// signs when it signs an image: an empty claim about the digest. A bundle
+// whose statement has any other predicate type is an attestation (provenance,
+// an SBOM) and says something else about the image, so it is not a signature.
+const CosignSignPredicate = "https://sigstore.dev/cosign/sign/v1"
+
+// requireSignatureKind accepts a bundle that is a bare message signature over
+// the digest, or a DSSE envelope whose statement is cosign's sign predicate.
+func requireSignatureKind(res *verify.VerificationResult) error {
+	if res.Statement != nil && res.Statement.PredicateType != CosignSignPredicate {
+		return reject("the bundle holds an attestation (%s), not a signature over the image digest", res.Statement.PredicateType)
+	}
+	return nil
 }
 
 // certificateOptions requires from the trust root what the root can check: the
@@ -196,9 +210,13 @@ func verifyKeyed(ctx context.Context, entity verify.SignedEntity, artifact verif
 		if err != nil {
 			return match{}, fmt.Errorf("configuring the Sigstore verifier: %w", err)
 		}
-		if _, err := v.Verify(entity, verify.NewPolicy(artifact, verify.WithKey())); err != nil {
+		res, err := v.Verify(entity, verify.NewPolicy(artifact, verify.WithKey()))
+		if err != nil {
 			reasons = append(reasons, err.Error())
 			continue
+		}
+		if err := requireSignatureKind(res); err != nil {
+			return match{}, err
 		}
 		der, err := x509.MarshalPKIXPublicKey(pub)
 		if err != nil {

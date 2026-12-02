@@ -135,9 +135,8 @@ or stops you from switching.
 What comes next, in order. The full plan and the reasons for the order are in
 [roadmap.md](roadmap.md#later).
 
-1. **Signatures verified, not just present.** cosign and Sigstore verification for OCI and
-   npm provenance, so the `signature` gate checks that a signature verifies rather than
-   only that one exists.
+1. **npm provenance verification.** Signature verification for OCI images shipped in 1.9
+   ([Signatures](docs/signatures.md)); the same check for npm provenance is next.
 2. **Hugging Face models and datasets** as the fourth protocol: hosted, proxy, and virtual
    behind `HF_ENDPOINT`, air-gapped deployments included.
 3. **High availability.** Several replicas behind a load balancer, with upload sessions

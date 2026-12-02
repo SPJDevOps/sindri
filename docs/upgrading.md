@@ -282,6 +282,20 @@ differently:
 - **A proxy repository's page shows its last upstream error** while it is newer than the last
   successful fetch. See [When a proxy cannot reach its
   upstream](operations.md#when-a-proxy-cannot-reach-its-upstream).
+- **A `signature` gate can verify.** The mapping `signature: {identities: [...], keys: [...]}`
+  makes a promotion verify a Sigstore bundle that cosign pushed to the repository, and record
+  the check as evidence. See [Signatures](signatures.md). It needs no migration.
+- **A bare `signature` gate is unchanged**: it still means signature evidence is present, and
+  nothing is verified. The loader now logs a deprecation warning for each one at startup and
+  on reload. Existing promotions pass as before.
+- **A new `signatures:` section** names the Sigstore trust root. Without it, the first
+  promotion that needs a root for a keyless signature contacts `tuf-repo-cdn.sigstore.dev`
+  from the server; set `signatures.trustedRoot` to avoid that. Key-signed bundles without a
+  transparency log entry need no root. The server never contacts anything at startup for this.
+- **Rolling back with a verifying gate stored** stops the 1.8 binary from starting under
+  `serve --config`: its rule parser rejects the `signature` mapping and its configuration
+  loader rejects the `signatures:` section. Remove both before rolling back. A bare gate
+  rolls back without a change.
 
 ## Rolling back
 

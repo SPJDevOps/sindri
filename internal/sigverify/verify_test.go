@@ -292,3 +292,44 @@ func TestParseBundle_RoundTripsAKeyBundle(t *testing.T) {
 		t.Fatalf("verifying the parsed bundle: %v", err)
 	}
 }
+
+func statement(subject model.Digest, predicateType string) []byte {
+	return []byte(`{"_type":"https://in-toto.io/Statement/v1","subject":[{"digest":{"sha256":"` + subject.Hex() +
+		`"}}],"predicateType":"` + predicateType + `","predicate":{}}`)
+}
+
+// cosign 3 signs a DSSE envelope holding an in-toto statement of its sign
+// predicate; any other predicate is an attestation, not a signature.
+func TestVerifyEntity_DSSEStatements(t *testing.T) {
+	vs := newVirtual(t)
+	subject := manifestDigest(manifest)
+	policy := Policy{Identities: []Identity{{Issuer: testIssuer, Subject: testSubject}}}
+	cases := []struct {
+		name       string
+		predicate  string
+		subject    model.Digest
+		wantReason string
+	}{
+		{"CosignSignStatementIsASignature", CosignSignPredicate, subject, ""},
+		{"ProvenanceStatementIsNotASignature", "https://slsa.dev/provenance/v1", subject, "attestation"},
+		{"StatementAboutAnotherImage", CosignSignPredicate, manifestDigest([]byte("other")), "signature does not verify"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entity, err := vs.Attest(testSubject, testIssuer, statement(tc.subject, tc.predicate))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = verifyEntity(context.Background(), entity, subject, policy, rootOf(withoutCT{vs}))
+			if tc.wantReason == "" {
+				if err != nil {
+					t.Fatalf("verifyEntity: %v", err)
+				}
+				return
+			}
+			if got := reasonOf(t, err); !strings.Contains(got, tc.wantReason) {
+				t.Errorf("reason = %q, want %q", got, tc.wantReason)
+			}
+		})
+	}
+}

@@ -30,7 +30,12 @@ second decision.
    type. This is what cosign v3 pushes by default and cosign v2 pushes with
    `--new-bundle-format`. The legacy format, a `sha256-<hex>.sig` tag holding a simple
    signing payload, is out of scope and the docs say so. Sindri reads only the first
-   layer of such a manifest, and refuses a bundle larger than 1 MiB.
+   layer of such a manifest, and refuses a bundle larger than 1 MiB. cosign 3 signs a
+   DSSE envelope holding an in-toto statement with the predicate type
+   `https://sigstore.dev/cosign/sign/v1` (found by running it); a bare message signature
+   over the digest is accepted too, and a statement with any other predicate type is an
+   attestation, not a signature, and is refused. Keyed signing needs
+   `--use-signing-config=false --tlog-upload=false` to stay offline.
 
 3. **Sindri verifies at promotion.** Promotion is a write, so this is "validate at write
    time". The work is offline crypto over a few kilobytes, it is always done against the
