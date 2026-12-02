@@ -410,6 +410,33 @@ func TestUI_PyPIPackagePageGroupsFilesByVersion(t *testing.T) {
 	}
 }
 
+func TestUI_PyPIPackagePageMarksOnlyAFullyYankedVersion(t *testing.T) {
+	e := newEnv(t)
+	for _, f := range []struct{ version, filename string }{
+		{"1.0", "demo-1.0.tar.gz"}, {"2.0", "demo-2.0.tar.gz"}, {"2.0", "demo-2.0-py3-none-any.whl"},
+	} {
+		if _, err := e.reg.Publish(t.Context(), registry.PublishParams{
+			Repo: "py", Package: "demo", Version: f.version, Filename: f.filename,
+			Body: strings.NewReader(f.filename), Size: int64(len(f.filename)),
+		}); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+	}
+	if err := e.reg.YankVersion(t.Context(), "py", "demo", "2.0", "2.0 leaks a token", "user:alice"); err != nil {
+		t.Fatalf("YankVersion: %v", err)
+	}
+	r := e.get("alice", "/ui/r/py/-/package?name=demo")
+	if r.status != http.StatusOK {
+		t.Fatalf("PyPI package page: %d\n%s", r.status, r.body)
+	}
+	if n := strings.Count(r.body, `<span class="pill revoke">yanked</span>`); n != 1 {
+		t.Fatalf("page has %d yanked pills, want 1 (only 2.0 is yanked):\n%s", n, r.body)
+	}
+	if !strings.Contains(r.body, "2.0 leaks a token") {
+		t.Fatalf("page does not show the yank reason:\n%s", r.body)
+	}
+}
+
 // publishNPM places name@version in a hosted npm repository the way the adapter
 // does, moving tag.
 func (e *env) publishNPM(repo, name, version, tag string) model.Digest {
