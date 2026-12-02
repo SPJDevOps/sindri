@@ -1,6 +1,8 @@
 # 32. The OCI referrers API: a view over placed manifests
 
-- **Status:** Accepted
+- **Status:** Accepted. Decision 2 is amended by [ADR 36](0036-signature-verification.md):
+  a referrer is still never evidence by itself, but a signature Sindri verified at
+  promotion is recorded as evidence.
 - **Date:** 2026-11-13
 - **Relates to:** [ADR 13](0013-pypi-write-time-validation-and-immutable-files.md),
   [ADR 14](0014-proxy-cache-and-virtual-resolution.md),
@@ -71,8 +73,8 @@ promotion. This ADR says how the two relate.
 ## Consequences
 
 - A cosign signature pushed to Sindri is discoverable by cosign, and still does not
-  satisfy a `signature` gate. The docs say so. Reading signatures for the gate belongs
-  with signature verification (M14).
+  satisfy a bare `signature` gate. A `signature` gate with identities or keys verifies it
+  at promotion (ADR 36).
 - A client that used the fallback tag scheme against an older Sindri finds its older
   signatures only through those tags until they are pushed again. The upgrade notes say
   so.

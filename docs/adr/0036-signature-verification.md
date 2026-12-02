@@ -1,0 +1,123 @@
+# 36. Signature verification at promotion
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Relates to:** [ADR 16](0016-lifecycle-gates-and-evidence-in-v1.md),
+  [ADR 29](0029-what-a-scan-covers.md), [ADR 30](0030-severity-gate.md),
+  [ADR 32](0032-oci-referrers.md), roadmap M14
+
+## Context
+
+A `signature` gate has meant "some signature evidence is attached" since ADR 16, and
+ADR 32 added that a cosign signature pushed to Sindri is found by cosign yet never
+satisfies the gate. The pitch says Sindri answers "is exactly this digest approved?";
+for a supply-chain registry that has to include "and was it signed by someone we
+trust?". This ADR decides how Sindri verifies an OCI signature, and amends ADR 32's
+second decision.
+
+## Decision
+
+1. **The library is `github.com/sigstore/sigstore-go`.** It is the Sigstore project's
+   verification library: bundle parsing, certificate chain and SCT checks, Rekor
+   inclusion proofs, RFC 3161 timestamps, and a TUF client for the public-good trust
+   root. It is not in CLAUDE.md's locked choices, so this ADR is the record that the
+   table now has an entry: signature verification uses it. It is imported by
+   `internal/sigverify` only.
+
+2. **The format is the Sigstore bundle pushed as an OCI referrer.** The referrer's
+   `artifactType` is `application/vnd.dev.sigstore.bundle.v0.3+json`, its config is the
+   empty descriptor, and its single layer holds the bundle JSON with the same media
+   type. This is what cosign v3 pushes by default and cosign v2 pushes with
+   `--new-bundle-format`. The legacy format, a `sha256-<hex>.sig` tag holding a simple
+   signing payload, is out of scope and the docs say so. Sindri reads only the first
+   layer of such a manifest, and refuses a bundle larger than 1 MiB.
+
+3. **Sindri verifies at promotion.** Promotion is a write, so this is "validate at write
+   time". The work is offline crypto over a few kilobytes, it is always done against the
+   gate's current identities and keys, and a result is never stale. A push-time job
+   would have to be repeated whenever a gate's keys changed. The bundle blob is read
+   before the promotion transaction opens, so no transaction waits on the object store
+   (ADR 30); the evidence row is written inside it.
+
+4. **A referrer is still never evidence by itself.** This amends ADR 32 decision 2.
+   Pushing a signature does not create a row in `evidence`. When a promotion runs a
+   `signature` rule with identities or keys, Sindri reads the referrers it holds, runs
+   the verification, and only a success is recorded: `signature` evidence with metadata
+   `producer: sindri`, the issuer and subject, or the key fingerprint, the signing
+   time when the bundle has one, and the digest of the bundle manifest. The bundle's
+   blob is the evidence body. The evidence id is added to the approval's
+   `evidence_ids`, so the ledger shows what satisfied the gate. As with scans
+   (ADR 29), evidence without `producer: sindri` never satisfies a verifying rule; it
+   is not read by one at all.
+
+5. **Placement decides which referrers count (I2).** Only referrers placed in the
+   repository being promoted into are candidates: `manifest_subjects` joined with
+   `repository_blobs` for that repository, the query the referrers API uses. A signature
+   pushed to another repository for the same digest does not count. The bundle's bytes
+   are read through `cas` only after that check.
+
+6. **The gate.** The verifying form is a mapping in the gates list:
+   `signature: {identities: [...], keys: [...]}`. An identity is an OIDC issuer plus
+   either an exact `subject` or a `subjectRegExp`, which is anchored (`^(?:...)$`) so a
+   partial match cannot pass; keys are PEM public keys. Any one identity or key
+   matching passes. It is stored as `{"signature": {...}}`, a third union member beside
+   `evidence` and `scan`. A bare `signature` stays presence-only, and the loader logs a
+   deprecation warning for it.
+
+7. **Trust root.** A server-level `signatures:` section names it. `trustedRoot: <path>`
+   loads a local `trusted_root.json` and turns network access off, for an air-gapped
+   install. Without it Sindri uses sigstore-go's TUF client against the Sigstore
+   public-good instance, with the cache in `signatures.tufCacheDir`, which defaults to
+   `sindri/sigstore-tuf` under the user cache directory, as `scanning.cacheDir` does.
+   The root is fetched lazily on the first promotion that needs it, never at startup, so
+   an unreachable TUF mirror does not stop the server, and a failed fetch is retried
+   after 30 seconds rather than on every promotion. A promotion that needs the root
+   while it is unavailable fails closed with the violation `no trusted root available`.
+
+8. **What a bundle needs.** A certificate-signed (keyless) bundle needs the root: the
+   certificate chain, the SCT when the root lists CT logs, the transparency log entry
+   when the root lists Rekor logs, and a timestamp are all checked. A key-signed bundle
+   with no transparency log entry needs no root and is verified offline against the
+   gate's keys. A key-signed bundle that carries a transparency log entry has that entry
+   verified when a root is available; **when no root is available (not configured and
+   the network is down), that bundle fails closed** with `no trusted root available to
+   verify its transparency log entry`, rather than being accepted with the entry
+   ignored. A signature that claims a log entry Sindri cannot check is not treated as
+   one that claims none. Another bundle on the same subject can still satisfy the gate.
+
+## Consequences
+
+- Keyless verification checks the issuer and subject the gate names, nothing else in
+  the certificate. A gate that needs more, such as a workflow ref, can use a
+  `subjectRegExp`.
+- A key rotation is a change to the gate, applied by `serve --config`; the next
+  promotion verifies against the new keys, and approvals already in the ledger stand.
+- The ledger shows a sindri-produced `signature` evidence id per verifying gate. Because
+  that row is ordinary `signature` evidence, a bare `signature` gate on another stage is
+  satisfied by it too.
+- A promotion pays for reading up to the bundles of one subject's referrers. The number
+  read is capped at 20 per subject and each at 1 MiB.
+- Rolling back to 1.8 with a `signature` mapping stored stops that binary from
+  starting under `serve --config`, because its rule parser rejects the key (it fails
+  closed). Remove verifying gates before rolling back. The new `signatures:` section
+  also fails an older binary's strict config loader.
+- The default (online) mode contacts `tuf-repo-cdn.sigstore.dev` from the server. The
+  docs say so, and say what to set to avoid it.
+
+## Alternatives rejected
+
+- **Shelling out to cosign.** Another binary to ship and pin, a process per promotion,
+  and its failures arrive as text.
+- **Cosign's own Go packages.** They pull in a very large dependency tree for a feature
+  that needs verification only. sigstore-go is the verification half, maintained by the
+  same project for this use.
+- **Making a bare `signature` verify.** It has no identities to verify against, and it
+  would make every promotion that passes today stop passing on upgrade.
+- **Evidence uploaded through the API only.** The client would assert "this is verified"
+  or Sindri would verify a document it was handed with no tie to the image; the signature
+  cosign pushes is already where it needs to be.
+- **A queue job at push time.** It would be stale whenever a gate's keys or identities
+  changed, would need a re-run on every change, and would leave a window between push
+  and result in which a promotion fails for no reason the client can see.
+- **Ignoring a transparency log entry that cannot be checked.** It would turn a failed
+  check into a silent pass.
