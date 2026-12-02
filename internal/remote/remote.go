@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
 	"github.com/spj/sindri/internal/storage"
@@ -132,6 +134,8 @@ type Client struct {
 	maxPackument int64
 	// packumentMemory bounds the memory of all packuments in flight at once.
 	packumentMemory *memoryBudget
+	// readLane admits large packument bodies to be read, a place each.
+	readLane *semaphore.Weighted
 	// now is the clock the cache TTL and the refresh backoff read.
 	now func() time.Time
 
@@ -212,6 +216,7 @@ func New(opts Options) *Client {
 		log:             opts.Logger,
 		maxPackument:    opts.MaxNPMPackumentBytes,
 		packumentMemory: newMemoryBudget(opts.NPMPackumentBudgetBytes),
+		readLane:        semaphore.NewWeighted(max(1, opts.NPMPackumentBudgetBytes/opts.MaxNPMPackumentBytes)),
 		now:             opts.Now,
 		backoffUntil:    make(map[string]time.Time),
 		tokenCache:      make(map[string]cachedToken),

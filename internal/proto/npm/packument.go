@@ -74,8 +74,26 @@ func (h *handler) handlePackument(w http.ResponseWriter, r *http.Request, rt rou
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
+	// The server sets no write timeout of its own, since layers stream for as long
+	// as they need, so a large response sets one for itself: a floor, plus time for
+	// its bytes at a slow but real rate. A client past it is cut off and the buffer
+	// is freed. The deadline is cleared after, since the connection outlives the
+	// request.
+	rc := http.NewResponseController(w)
+	allowed := packumentWriteFloor + time.Duration(float64(len(body))/float64(packumentWriteRate)*float64(time.Second))
+	if err := rc.SetWriteDeadline(time.Now().Add(allowed)); err == nil {
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
 	_, _ = w.Write(body)
 }
+
+// A client reading a packument gets packumentWriteFloor plus its size at
+// packumentWriteRate bytes a second to take it (variables so a test can shorten
+// them). The rate is 1 MiB/s: a 30 MiB document gets a minute and a half.
+var (
+	packumentWriteFloor       = 60 * time.Second
+	packumentWriteRate  int64 = 1 << 20
+)
 
 // encodeUpstream is the rewritten document as the bytes writeJSON would send. It
 // releases the document's budget before it returns, on success and on error.
