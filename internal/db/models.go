@@ -161,6 +161,14 @@ type Provenance struct {
 	RecordedAt time.Time   `json:"recorded_at"`
 }
 
+type ProxyUpstreamError struct {
+	RepositoryID uuid.UUID   `json:"repository_id"`
+	OccurredAt   time.Time   `json:"occurred_at"`
+	Kind         string      `json:"kind"`
+	StatusCode   pgtype.Int4 `json:"status_code"`
+	UpstreamHost string      `json:"upstream_host"`
+}
+
 type Remote struct {
 	RepoID             uuid.UUID   `json:"repo_id"`
 	UpstreamUrl        string      `json:"upstream_url"`
