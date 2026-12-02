@@ -3,8 +3,11 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/spj/sindri/internal/db"
@@ -12,14 +15,38 @@ import (
 )
 
 // GateRule is one precondition for promotion into a stage. It is a union of
-// two kinds, exactly one of which is set: the subject must carry evidence of a
-// type, or its Sindri scans must stay under a severity ceiling (ADR 30). Stage
+// three kinds, exactly one of which is set: the subject must carry evidence of
+// a type, its Sindri scans must stay under a severity ceiling (ADR 30), or a
+// signature on it must verify against named identities or keys (ADR 36). Stage
 // order is not a rule (ADR 16); "must pass integration first" is not
 // expressible.
 type GateRule struct {
-	Evidence model.EvidenceType `json:"evidence,omitempty"`
-	Scan     *ScanRule          `json:"scan,omitempty"`
+	Evidence  model.EvidenceType `json:"evidence,omitempty"`
+	Scan      *ScanRule          `json:"scan,omitempty"`
+	Signature *SignatureRule     `json:"signature,omitempty"`
 }
+
+// SignatureRule is satisfied when a Sigstore bundle placed in the promoting
+// repository as a referrer of the subject verifies against any one identity or
+// any one key (ADR 36).
+type SignatureRule struct {
+	Identities []SignatureIdentity `json:"identities,omitempty"`
+	// Keys are PEM-encoded public keys, as `cosign sign --key` pairs with.
+	Keys []string `json:"keys,omitempty"`
+}
+
+// SignatureIdentity names a keyless signer: the OIDC issuer in the signing
+// certificate and either an exact Subject or a SubjectRegExp, which is
+// anchored at both ends. Exactly one of the two is set.
+type SignatureIdentity struct {
+	Issuer        string `json:"issuer"`
+	Subject       string `json:"subject,omitempty"`
+	SubjectRegExp string `json:"subject_regexp,omitempty"`
+}
+
+// AnchoredRegExp is the expression a SubjectRegExp is matched with: it must
+// match the whole subject, so a partial match cannot pass.
+func AnchoredRegExp(expr string) string { return "^(?:" + expr + ")$" }
 
 // ScanRule refuses a subject whose newest Sindri scan of any platform holds a
 // finding above MaxSeverity, or an UNKNOWN one.
@@ -65,10 +92,13 @@ func (s Severity) Refuses(finding string) bool {
 }
 
 // key identifies a rule for duplicate detection: one per evidence type, and at
-// most one scan rule.
+// most one scan rule and one verifying signature rule.
 func (r GateRule) key() string {
 	if r.Scan != nil {
 		return "scan"
+	}
+	if r.Signature != nil {
+		return "signature"
 	}
 	return "evidence:" + string(r.Evidence)
 }
@@ -93,29 +123,103 @@ func ParseGateRule(raw []byte) (GateRule, error) {
 }
 
 func (r GateRule) validate() error {
+	set := 0
+	if r.Evidence != "" {
+		set++
+	}
+	if r.Scan != nil {
+		set++
+	}
+	if r.Signature != nil {
+		set++
+	}
 	switch {
-	case r.Scan != nil && r.Evidence != "":
-		return fmt.Errorf("%w: gate rule sets both evidence and scan", ErrInvalidInput)
+	case set > 1:
+		return fmt.Errorf("%w: a gate rule sets exactly one of evidence, scan, and signature", ErrInvalidInput)
+	case r.Signature != nil:
+		return r.Signature.validate()
 	case r.Scan != nil:
 		if !r.Scan.MaxSeverity.Valid() {
 			return fmt.Errorf("%w: scan.max_severity %q must be one of critical, high, medium, low", ErrInvalidInput, r.Scan.MaxSeverity)
 		}
 		return nil
 	case r.Evidence == "":
-		return fmt.Errorf("%w: gate rule must name an evidence type or a scan rule", ErrInvalidInput)
+		return fmt.Errorf("%w: gate rule must name an evidence type, a scan rule, or a signature rule", ErrInvalidInput)
 	case !r.Evidence.Valid():
 		return fmt.Errorf("%w: unknown evidence type %q", ErrInvalidInput, r.Evidence)
 	}
 	return nil
 }
 
-// String names a rule for messages: the evidence type, or
-// scan.max_severity=<ceiling>.
+func (r *SignatureRule) validate() error {
+	if len(r.Identities) == 0 && len(r.Keys) == 0 {
+		return fmt.Errorf("%w: signature rule needs at least one identity or key", ErrInvalidInput)
+	}
+	for i, id := range r.Identities {
+		if id.Issuer == "" {
+			return fmt.Errorf("%w: signature.identities[%d].issuer is required", ErrInvalidInput, i)
+		}
+		if (id.Subject == "") == (id.SubjectRegExp == "") {
+			return fmt.Errorf("%w: signature.identities[%d] must set exactly one of subject and subject_regexp", ErrInvalidInput, i)
+		}
+		if id.SubjectRegExp != "" {
+			if _, err := regexp.Compile(AnchoredRegExp(id.SubjectRegExp)); err != nil {
+				return fmt.Errorf("%w: signature.identities[%d].subject_regexp does not compile: %w", ErrInvalidInput, i, err)
+			}
+		}
+	}
+	for i, k := range r.Keys {
+		if err := validatePublicKeyPEM(k); err != nil {
+			return fmt.Errorf("%w: signature.keys[%d]: %w", ErrInvalidInput, i, err)
+		}
+	}
+	return nil
+}
+
+// validatePublicKeyPEM accepts one PEM block holding a PKIX public key.
+func validatePublicKeyPEM(s string) error {
+	block, rest := pem.Decode([]byte(s))
+	if block == nil {
+		return fmt.Errorf("is not PEM")
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return fmt.Errorf("holds more than one PEM block")
+	}
+	if block.Type != "PUBLIC KEY" {
+		return fmt.Errorf("is a %q block, not a PUBLIC KEY", block.Type)
+	}
+	if _, err := x509.ParsePKIXPublicKey(block.Bytes); err != nil {
+		return fmt.Errorf("is not a public key: %w", err)
+	}
+	return nil
+}
+
+// String names a rule for messages: the evidence type,
+// scan.max_severity=<ceiling>, or signature with what it accepts.
 func (r GateRule) String() string {
+	if r.Signature != nil {
+		return r.Signature.String()
+	}
 	if r.Scan != nil {
 		return "scan.max_severity=" + string(r.Scan.MaxSeverity)
 	}
 	return string(r.Evidence)
+}
+
+// String names what a signature rule accepts, for violations and logs.
+func (r *SignatureRule) String() string {
+	parts := make([]string, 0, len(r.Identities)+1)
+	for _, id := range r.Identities {
+		subject := id.Subject
+		if id.SubjectRegExp != "" {
+			subject = "~" + id.SubjectRegExp
+		}
+		parts = append(parts, subject+" via "+id.Issuer)
+	}
+	if n := len(r.Keys); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d key(s)", n))
+	}
+	return "signature(" + strings.Join(parts, ", ") + ")"
 }
 
 // StageSpec declares one stage and its gates.
