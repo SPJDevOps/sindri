@@ -212,6 +212,31 @@ repository and package name, never the URL, headers or body. The cost is that ev
 cached or not, loads and parses the whole document, and there is no request coalescing, so
 concurrent cold reads of one package each fetch it.
 
+**Packument memory is bounded by a weighted budget, measured under load (2026-12-02,
+SIN-74).** Serving a proxied packument reads, parses and rewrites the whole document, and
+the 128 MiB bound applied to one read, not to how many ran at once. Measured with
+synthetic documents of 16 and 30 MiB (9,000 and 17,000 versions, shaped like real
+packuments) behind a proxy, one read held about 10 times its document size at peak, and
+the peak grew linearly with concurrent readers: 8 readers peaked at 1.5 to 1.9 GiB, 32 at
+8.6 to 9.5 GiB, and 64 at 14 GiB, where the reads took 30 seconds or longer and every
+upstream timeout and half the answers were lost. Reads now take a share of a 512 MiB
+budget (`golang.org/x/sync/semaphore`, in `internal/remote`) sized by the document: its
+declared length on a fetch, its recorded blob size on a cached read, times 8 for the
+parsed and rewritten copies, capped at the whole budget so a document larger than that
+runs alone. A read waits for its share and gives up with its context, and the 30 second
+upstream timeout does not run while it waits. A wait that ends is a 503 with `Retry-After`
+in npm's error shape. The handler gives back most of the share once the response is
+encoded and keeps what the buffer costs until it is written, so a slow client holds the
+buffer and not the parse. With the budget the same 64 readers peaked at 0.8 GiB, in 12 to 15
+seconds, with no failures. The budget is a bound on that estimate, not on the Go heap,
+which sat at about 1.5 times it; the factor was set from the measured 8 to 11. It is not
+a setting: it is an option of the remote client, because a value that is right depends on
+the host's memory and no deployment has needed to say. A small packument weighs little, so
+installs that read hundreds of them do not queue behind a large one. Still open: reads of
+one package are not coalesced, and a hosted packument is not budgeted since it is derived
+from rows and not from an upstream document. The harness is `TestLoad_PackumentReadsThroughAProxy`
+(see CONTRIBUTING.md).
+
 **A file upstream has removed stops serving at once.** Every refresh that gets an answer
 from upstream tells the registry which files the package still lists: a 200 document names
 the tarball filenames it lists, and a 404 names none. A placed file the answer does not list
