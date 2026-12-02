@@ -840,7 +840,9 @@ publish is scanned, and promotion is refused above a severity.
 | 13, Nov 16–22 | Pre-announcement hardening ✅ | SIN-116, 73, 75, 81, 82, 84, 85 | v1.5.1 ✅ |
 | 14, Nov 16–22 | Notifications ✅ | SIN-117, 112 | v1.6.0 ✅ |
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
-| 16–17, two weeks from the announcement | M12 feedback window | outside reports; SIN-56, 58, 65, 74, 76 as filler | patches |
+| 16, Dec 2–13 | Tidy-up and signature verification | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 |
+| 17, Dec 14–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111 | v1.10.0 |
+| 18, Dec 21–27 | M13 high availability | SIN-71, 133, 134, 113 | v1.11.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
 week. Sprint 7 closed early on Nov 6, so Sprint 8 started on Nov 9 and Sprints 9 and 10
@@ -885,13 +887,22 @@ accessibility pass (SIN-99), last so that it audits the final pages. They add fe
 they ship as v1.8.0 rather than v1.7.2, recorded under
 [v1.8.0 — UI pages that answer](#v180--ui-pages-that-answer-) below.
 
-Not scheduled: SIN-56, 58, 65, 74, and 76 from the hardening epic, kept as filler for the
-M12 window. SIN-118, an optional `format: slack` on a webhook so a notification can post
+Planned on 2026-12-02, after the announcement went out. Sprint 16 is the M12 window: no
+outside issue had been opened, so it takes the hardening filler, the two UI leftovers, and
+signature verification (SIN-42), which pulls M14's first half forward so the `signature`
+gate verifies instead of only checking presence. SIN-122 had already merged in PR #89 and is
+closed with it. Hugging Face (M15) then moves ahead of high availability (M13): the order is
+v1.9.0, v1.10.0 Hugging Face, v1.11.0 HA, then the admission webhook (SIN-40, M14's second
+half). SIN-40's split serve modes moved to SIN-133 in M13. The air-gapped import API
+(SIN-123, ADR 35, proposed) is not scheduled. If hosted Hugging Face upload (SIN-130) runs
+long, it takes its own sprint and HA moves back a week.
+
+Not scheduled: SIN-58 (the npm tarball parser on Windows) from the hardening epic. SIN-118, an optional `format: slack` on a webhook so a notification can post
 straight to a Slack incoming webhook, waits for what adopters ask for in that window; it
 needs its own ADR, because ADR 34 left Slack formatting out. SIN-80 shipped in Sprint 10, SIN-83 and SIN-86 (the gate scripts' leaked
 Docker volumes) in Sprint 12, and SIN-73, 75, 81, 82, 84, 85 and 116 shipped in Sprint 13 as v1.5.1.
-SIN-122, from the v1.8.0 review, joins the hardening epic: a proxy's artifact page must never
-show a hosted subject's state.
+SIN-122, from the v1.8.0 review, joined the hardening epic and shipped in PR #89: a proxy's
+artifact page never shows a hosted subject's state.
 
 ---
 
@@ -1566,10 +1577,23 @@ to be enough. Notifications were planned here and moved to Sprint 14 (SIN-117), 
 the hardening list to Sprint 13, so that the window holds only what strangers report. Gate: every issue opened by an outside adopter in the window is answered, and the
 ones that block adoption are fixed.
 
+**Order since 2026-12-02:** M15, then M13, then the rest of M14, decided after the
+announcement. Signature verification (SIN-42), M14's first half, ships in Sprint 16, and the
+admission webhook (SIN-40) follows M13.
+
+**M15, Hugging Face as the fourth protocol.** Committed on 2026-11-16: the Hub download
+protocol for models and datasets behind `HF_ENDPOINT`, hosted, proxy, and virtual, proxying
+huggingface.co with hosted names that proxies cannot shadow. An organisation can then keep
+models on its own infrastructure, air-gapped included, behind the same lifecycle gates and
+provenance as its code, which nobody offers today. It is a new adapter on the shared core
+plus a small additive migration for its protocol and subject kind, as npm needed (ADR 24).
+Watch out for file size: a model is many gigabytes, so uploads, the proxy cache, and garbage
+collection get their first real test at that scale.
+
 **M13, high availability.** Shared upload sessions, several replicas (SIN-71), and the split
 `--api-only` and `--worker-only` modes the pitch promises; the queue table was built for
 this (ADR 20), so the work is moving upload sessions out of process memory and adding the
-two flags. This comes first because "grows with you" is the claim no competitor makes, and
+two flags. This was first until 2026-12-02 because "grows with you" is the claim no competitor makes, and
 it is unkept until a second replica runs. It also makes M14 credible: a cluster whose
 deployments are gated on a single-replica registry is the scaling story a platform team
 fears. Gate: a chunked `docker push` through a load balancer across three replicas, and a
@@ -1582,15 +1606,6 @@ demonstration of the thesis: a deployment refused because exactly that digest is
 approved for that environment. Gate: a `kind` cluster refuses an unapproved image and admits
 it after promotion, and a promotion gated on `signature` refuses an artifact whose signature
 does not verify.
-
-**M15, Hugging Face as the fourth protocol.** Committed on 2026-11-16: the Hub download
-protocol for models and datasets behind `HF_ENDPOINT`, hosted, proxy, and virtual, proxying
-huggingface.co with hosted names that proxies cannot shadow. An organisation can then keep
-models on its own infrastructure, air-gapped included, behind the same lifecycle gates and
-provenance as its code, which nobody offers today. It is a new adapter on the shared core
-plus a small additive migration for its protocol and subject kind, as npm needed (ADR 24).
-Watch out for file size: a model is many gigabytes, so uploads, the proxy cache, and garbage
-collection get their first real test at that scale.
 
 **M16, a fifth protocol, chosen by demand.** If adopters have not said which, the default is
 **Maven**: hosted, proxy, and virtual, with `maven-metadata.xml` and checksum files, because
