@@ -97,13 +97,13 @@ func signatureBundle(t *testing.T, k sigKey, imageDigest string) []byte {
 // cosign does: an empty config, one bundle layer, a subject.
 func (s *stack) pushSignature(repo, imageDigest string, bundle []byte) string {
 	s.t.Helper()
-	empty := []byte("{}")
-	for _, blob := range [][]byte{empty, bundle} {
-		r := s.request(http.MethodPost, "/v2/"+repo+"/blobs/uploads/?digest="+sha(blob), bytes.NewReader(blob), bearer(bootstrapToken))
-		if r.status != http.StatusCreated {
-			s.t.Fatalf("pushing signature blob: %d %s", r.status, r.body)
-		}
-	}
+	return s.pushReferrer(repo, imageDigest, sigverify.BundleArtifactType, bundle, "")
+}
+
+// referrerManifest is the manifest pushSignature pushes. note is an
+// annotation, so that two referrers of the same bytes have different digests.
+func (s *stack) referrerManifest(repo, imageDigest, layerType string, layer []byte, note string) []byte {
+	s.t.Helper()
 	head := s.request(http.MethodHead, "/v2/"+repo+"/manifests/"+imageDigest, nil, bearer(bootstrapToken))
 	if head.status != http.StatusOK {
 		s.t.Fatalf("HEAD subject in %s: %d", repo, head.status)
@@ -112,17 +112,34 @@ func (s *stack) pushSignature(repo, imageDigest string, bundle []byte) string {
 	if _, err := fmt.Sscan(head.header.Get("Content-Length"), &subjectSize); err != nil {
 		s.t.Fatal(err)
 	}
-	manifest, err := json.Marshal(ocispec.Manifest{
+	m := ocispec.Manifest{
 		Versioned:    specs.Versioned{SchemaVersion: 2},
 		MediaType:    ocispec.MediaTypeImageManifest,
 		ArtifactType: sigverify.BundleArtifactType,
 		Config:       ocispec.DescriptorEmptyJSON,
-		Layers:       []ocispec.Descriptor{{MediaType: sigverify.BundleArtifactType, Digest: digest.Digest(sha(bundle)), Size: int64(len(bundle))}},
+		Layers:       []ocispec.Descriptor{{MediaType: layerType, Digest: digest.Digest(sha(layer)), Size: int64(len(layer))}},
 		Subject:      &ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: digest.Digest(imageDigest), Size: subjectSize},
-	})
+	}
+	if note != "" {
+		m.Annotations = map[string]string{"note": note}
+	}
+	manifest, err := json.Marshal(m)
 	if err != nil {
 		s.t.Fatal(err)
 	}
+	return manifest
+}
+
+func (s *stack) pushReferrer(repo, imageDigest, layerType string, layer []byte, note string) string {
+	s.t.Helper()
+	empty := []byte("{}")
+	for _, blob := range [][]byte{empty, layer} {
+		r := s.request(http.MethodPost, "/v2/"+repo+"/blobs/uploads/?digest="+sha(blob), bytes.NewReader(blob), bearer(bootstrapToken))
+		if r.status != http.StatusCreated {
+			s.t.Fatalf("pushing signature blob: %d %s", r.status, r.body)
+		}
+	}
+	manifest := s.referrerManifest(repo, imageDigest, layerType, layer, note)
 	ref := sha(manifest)
 	r := s.request(http.MethodPut, "/v2/"+repo+"/manifests/"+ref, bytes.NewReader(manifest), func(req *http.Request) {
 		req.Header.Set("Content-Type", ocispec.MediaTypeImageManifest)
@@ -353,5 +370,80 @@ func TestSignatureGate_ABareGateDoesNotReadAnotherRepositorysVerification(t *tes
 	got := s.tryPromote(img, "other", "legacy")
 	if got.status != http.StatusConflict || len(got.Error.Missing) != 1 || got.Error.Missing[0] != "signature" {
 		t.Fatalf("bare gate in other: %d %s, want 409 missing [signature]", got.status, got.body)
+	}
+}
+
+// sortsLast signs until the referrer manifest of the bundle has a digest
+// above every one in others, so that the digest-ordered listing the first
+// implementation used would put it past any cap.
+func (s *stack) sortsLast(repo, img string, k sigKey, others []string) []byte {
+	s.t.Helper()
+	for i := 0; i < 2000; i++ {
+		b := signatureBundle(s.t, k, img)
+		ref := sha(s.referrerManifest(repo, img, sigverify.BundleArtifactType, b, ""))
+		last := true
+		for _, o := range others {
+			if o > ref {
+				last = false
+				break
+			}
+		}
+		if last {
+			return b
+		}
+	}
+	s.t.Fatal("no signature sorted after the others")
+	return nil
+}
+
+// A pusher can fill a subject's referrers with junk. Junk that is not even a
+// bundle must not crowd the real signature out, and when so many bundles exist
+// that some are not read, the violation says so.
+func TestSignatureGate_JunkReferrersDoNotCrowdOutTheSignature(t *testing.T) {
+	k := newSigKey(t)
+	s := signatureStack(t, k)
+	img := s.push("docker", "1.0", "junk")
+	type junk struct {
+		layer []byte
+		note  string
+	}
+	var all []junk
+	var digests []string
+	for i := 0; i < 25; i++ {
+		j := junk{layer: []byte(fmt.Sprintf("junk %d", i)), note: fmt.Sprint(i)}
+		all = append(all, j)
+		digests = append(digests, sha(s.referrerManifest("docker", img, "text/plain", j.layer, j.note)))
+	}
+	s.pushSignature("docker", img, s.sortsLast("docker", img, k, digests))
+	for _, j := range all {
+		s.pushReferrer("docker", img, "text/plain", j.layer, j.note)
+	}
+	if got := s.tryPromote(img, "docker", "prod"); got.status != http.StatusCreated {
+		t.Fatalf("promote with 25 junk referrers: %d %s, want 201", got.status, got.body)
+	}
+}
+
+func TestSignatureGate_SaysWhenItDidNotReadEveryBundle(t *testing.T) {
+	k, other := newSigKey(t), newSigKey(t)
+	s := signatureStack(t, k)
+	img := s.push("docker", "1.0", "crowded")
+	type decoy struct {
+		bundle []byte
+		note   string
+	}
+	var all []decoy
+	var digests []string
+	for i := 0; i < sigverify.MaxCandidates; i++ {
+		d := decoy{bundle: signatureBundle(t, other, img), note: fmt.Sprint(i)}
+		all = append(all, d)
+		digests = append(digests, sha(s.referrerManifest("docker", img, sigverify.BundleArtifactType, d.bundle, d.note)))
+	}
+	s.pushSignature("docker", img, s.sortsLast("docker", img, k, digests))
+	for _, d := range all {
+		s.pushReferrer("docker", img, sigverify.BundleArtifactType, d.bundle, d.note)
+	}
+	got := s.tryPromote(img, "docker", "prod")
+	if got.status != http.StatusConflict || !strings.Contains(got.reasons(), "more than 20 signature referrers; only the newest 20 were checked") {
+		t.Fatalf("promote: %d %s, want 409 saying only the newest 20 were checked", got.status, got.body)
 	}
 }

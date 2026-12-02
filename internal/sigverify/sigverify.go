@@ -27,9 +27,15 @@ const (
 	// verification. Real bundles are a few kilobytes.
 	MaxBundleBytes = 1 << 20
 
-	// MaxCandidates bounds how many referrers of one subject are read. They are
-	// taken in digest order, so the bound is deterministic.
+	// MaxCandidates bounds how many bundles of one subject are verified. They are
+	// taken newest first, and a referrer that is not a well-formed bundle
+	// reference (not JSON, not exactly one bundle layer, too large) is skipped
+	// without counting against it.
 	MaxCandidates = 20
+
+	// MaxScanned bounds how many referrers of one subject are looked at, so
+	// that skipping malformed ones stays cheap.
+	MaxScanned = 100
 )
 
 // ErrNotVerified is matched by every *NotVerifiedError.
@@ -97,15 +103,18 @@ func New(q *db.Queries, store *cas.Store, roots *Roots) *Verifier {
 // candidate failed; any other error is a failure of Sindri's own (database,
 // object store), and the caller must treat it as a refusal.
 func (v *Verifier) Verify(ctx context.Context, repoID uuid.UUID, subject model.Digest, p Policy) (Result, error) {
-	rows, err := v.q.ListReferrers(ctx, db.ListReferrersParams{
+	rows, err := v.q.ListNewestReferrers(ctx, db.ListNewestReferrersParams{
 		RepoID:        repoID,
 		SubjectDigest: subject.String(),
 		ArtifactType:  BundleArtifactType,
-		AfterDigest:   "",
-		PageLimit:     MaxCandidates,
+		PageLimit:     MaxScanned + 1,
 	})
 	if err != nil {
 		return Result{}, fmt.Errorf("listing signature referrers of %s: %w", subject, err)
+	}
+	unlisted := len(rows) > MaxScanned
+	if unlisted {
+		rows = rows[:MaxScanned]
 	}
 	if len(rows) == 0 {
 		return Result{}, &NotVerifiedError{Reasons: []string{
@@ -114,12 +123,20 @@ func (v *Verifier) Verify(ctx context.Context, repoID uuid.UUID, subject model.D
 	}
 
 	var reasons []string
+	attempts, skipped := 0, false
 	for _, row := range rows {
-		referrer, err := model.ParseDigest(row.ReferrerDigest)
-		if err != nil {
-			return Result{}, fmt.Errorf("stored referrer digest %q: %w", row.ReferrerDigest, err)
+		if attempts >= MaxCandidates {
+			skipped = true
+			break
 		}
-		res, err := v.verifyReferrer(ctx, repoID, subject, referrer, p)
+		referrer, err := model.ParseDigest(row)
+		if err != nil {
+			return Result{}, fmt.Errorf("stored referrer digest %q: %w", row, err)
+		}
+		res, attempted, err := v.verifyReferrer(ctx, repoID, subject, referrer, p)
+		if attempted {
+			attempts++
+		}
 		if err == nil {
 			return res, nil
 		}
@@ -129,46 +146,56 @@ func (v *Verifier) Verify(ctx context.Context, repoID uuid.UUID, subject model.D
 		}
 		reasons = append(reasons, "bundle "+referrer.String()+": "+rej.reason)
 	}
+	switch {
+	case skipped:
+		reasons = append(reasons, fmt.Sprintf("more than %d signature referrers; only the newest %d were checked", MaxCandidates, MaxCandidates))
+	case unlisted:
+		reasons = append(reasons, fmt.Sprintf("more than %d signature referrers; only the newest %d were looked at", MaxScanned, MaxScanned))
+	}
 	return Result{}, &NotVerifiedError{Reasons: reasons}
 }
 
-func (v *Verifier) verifyReferrer(ctx context.Context, repoID uuid.UUID, subject, referrer model.Digest, p Policy) (Result, error) {
+func (v *Verifier) verifyReferrer(ctx context.Context, repoID uuid.UUID, subject, referrer model.Digest, p Policy) (Result, bool, error) {
+	// attempted is true once the bundle parsed and its signature was checked:
+	// only that costs crypto, so only that counts against MaxCandidates.
+	attempted := false
 	raw, err := v.readPlaced(ctx, repoID, referrer, MaxBundleBytes)
 	if err != nil {
-		return Result{}, err
+		return Result{}, attempted, err
 	}
 	var m ocispec.Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return Result{}, reject("the referrer manifest is not valid JSON: %v", err)
+		return Result{}, attempted, reject("the referrer manifest is not valid JSON: %v", err)
 	}
 	if len(m.Layers) != 1 || !strings.HasPrefix(m.Layers[0].MediaType, "application/vnd.dev.sigstore.bundle") {
-		return Result{}, reject("the referrer manifest does not hold exactly one Sigstore bundle layer")
+		return Result{}, attempted, reject("the referrer manifest does not hold exactly one Sigstore bundle layer")
 	}
 	layer := m.Layers[0]
 	bundleDigest, err := model.ParseDigest(layer.Digest.String())
 	if err != nil {
-		return Result{}, reject("the bundle layer digest is malformed: %v", err)
+		return Result{}, attempted, reject("the bundle layer digest is malformed: %v", err)
 	}
 	if layer.Size > MaxBundleBytes {
-		return Result{}, reject("the bundle is %d bytes, over the %d byte limit", layer.Size, MaxBundleBytes)
+		return Result{}, attempted, reject("the bundle is %d bytes, over the %d byte limit", layer.Size, MaxBundleBytes)
 	}
 	data, err := v.readPlaced(ctx, repoID, bundleDigest, MaxBundleBytes)
 	if err != nil {
-		return Result{}, err
+		return Result{}, attempted, err
 	}
 
 	b, err := parseBundle(data)
 	if err != nil {
-		return Result{}, err
+		return Result{}, attempted, err
 	}
+	attempted = true
 	got, err := verifyEntity(ctx, b, subject, p, v.roots)
 	if err != nil {
-		return Result{}, err
+		return Result{}, attempted, err
 	}
 	return Result{
 		Referrer: referrer, Bundle: bundleDigest, BundleSize: int64(len(data)),
 		Issuer: got.Issuer, Subject: got.Subject, KeyID: got.KeyID,
-	}, nil
+	}, attempted, nil
 }
 
 // notPlaced marks a blob the referrer names but this repository does not

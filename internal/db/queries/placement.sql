@@ -371,6 +371,21 @@ WHERE ms.subject_digest = sqlc.arg('subject_digest')
 ORDER BY ms.referrer_digest
 LIMIT sqlc.arg('page_limit');
 
+-- name: ListNewestReferrers :many
+-- Invariant I2: placed in this repository, as ListReferrers. Newest first (the
+-- referrer manifest blob's creation time, then digest), which is the order the
+-- signature verifier reads them in, so that a pusher cannot hide a real
+-- signature behind older junk.
+SELECT ms.referrer_digest
+FROM manifest_subjects ms
+JOIN repository_blobs rb
+  ON rb.repo_id = sqlc.arg('repo_id') AND rb.digest = ms.referrer_digest
+JOIN blobs b ON b.digest = ms.referrer_digest
+WHERE ms.subject_digest = sqlc.arg('subject_digest')
+  AND ms.artifact_type = sqlc.arg('artifact_type')::text
+ORDER BY b.created_at DESC, ms.referrer_digest DESC
+LIMIT sqlc.arg('page_limit');
+
 -- name: InsertBlockedDigest :one
 -- Idempotent: a second block of the same digest keeps the first audit row.
 WITH ins AS (

@@ -120,7 +120,14 @@ second decision.
   that row is ordinary `signature` evidence, a bare `signature` gate on another stage is
   satisfied by it too.
 - A promotion pays for reading up to the bundles of one subject's referrers. The number
-  read is capped at 20 per subject and each at 1 MiB.
+  verified is capped at the newest 20 per subject and each at 1 MiB. Referrers are taken
+  newest first, by the creation time of the referrer manifest's blob, and one that is not
+  a well-formed bundle reference (not JSON, not exactly one bundle layer, too large) is
+  skipped without counting against the 20, with at most 100 looked at, so a pusher with
+  write access cannot hide a real signature behind junk by sheer number without
+  also pushing 20 newer verifiable-looking bundles. When some are not checked the
+  violation says so (`more than 20 signature referrers; only the newest 20 were
+  checked`). This is a denial of service for that subject at worst, never an acceptance.
 - Rolling back to 1.8 with a `signature` mapping stored stops that binary from
   starting under `serve --config`, because its rule parser rejects the key (it fails
   closed). Remove verifying gates before rolling back. The new `signatures:` section

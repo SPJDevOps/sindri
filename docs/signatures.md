@@ -210,8 +210,11 @@ image neither shows nor counts it.
 
 ## Limits
 
-- One image's first 20 signature referrers, in digest order, are read, and each bundle may
-  be at most 1 MiB.
+- Sindri verifies at most the newest 20 signature bundles of one image in the repository, newest
+  first, and each bundle may be at most 1 MiB. A referrer that is not a well-formed bundle
+  reference does not count against the 20, and at most 100 referrers are looked at. When more
+  exist the refusal says `more than 20 signature referrers; only the newest 20 were checked`:
+  anyone who can push to the repository can add referrers, so remove stale ones.
 - Only SHA-256 digests are supported, which is all Sindri stores.
 - An image index (a multi-platform image) is signed as one manifest, and the signature is
   checked against the index's digest. cosign signs each platform manifest too with
