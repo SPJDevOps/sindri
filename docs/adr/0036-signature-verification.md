@@ -89,8 +89,12 @@ second decision.
    `sindri/sigstore-tuf` under the user cache directory, as `scanning.cacheDir` does.
    The root is fetched lazily on the first promotion that needs it, never at startup, so
    an unreachable TUF mirror does not stop the server, and a failed fetch is retried
-   after 30 seconds rather than on every promotion. A promotion that needs the root
-   while it is unavailable fails closed with the violation `no trusted root available`.
+   after 30 seconds rather than on every promotion. A root already fetched is kept when a
+   refresh fails, but for at most 7 days after its last successful fetch; keeping it
+   forever would defeat TUF's freeze protection, which is that a client that cannot
+   refresh its metadata stops trusting the old copy. A promotion that needs the root
+   while it is unavailable, or older than that, fails closed with the violation
+   `no trusted root available`.
 
 8. **What a bundle needs.** A certificate-signed (keyless) bundle needs the root: the
    certificate chain, the SCT when the root lists CT logs, the transparency log entry

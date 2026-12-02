@@ -172,9 +172,11 @@ signatures:
   through its TUF repository (`tuf-repo-cdn.sigstore.dev`), and keeps the TUF metadata in
   `signatures.tufCacheDir`, which defaults to `sindri/sigstore-tuf` under the user cache
   directory. It fetches on the first promotion that needs it, never at startup, refreshes
-  every 12 hours, and keeps the older root if a refresh fails. If the very first fetch
-  fails, the promotion is refused with `no trusted root available` and the cause, and the
-  next attempt waits 30 seconds.
+  every 12 hours, and keeps the older root if a refresh fails, for at most 7 days after the
+  last successful fetch. Beyond that the promotion is refused with `no trusted root
+  available`, because a client that cannot refresh TUF metadata must not trust the old
+  copy forever. If the very first fetch fails the promotion is refused the same way, and
+  the next attempt waits 30 seconds.
 - **With `trustedRoot`**, Sindri reads that `trusted_root.json` and makes no network
   request for verification. This is the setting for an air-gapped install and for a private
   Sigstore deployment. Produce the file with `cosign trusted-root create`, or copy it from

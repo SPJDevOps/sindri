@@ -32,8 +32,13 @@ type RootConfig struct {
 
 const (
 	// refetchAfter is how long a root fetched through TUF is used before the
-	// TUF client is asked again. A failed refresh keeps the older root.
+	// TUF client is asked again. A failed refresh keeps the older root for up
+	// to maxStale.
 	refetchAfter = 12 * time.Hour
+	// maxStale is how long after its last successful fetch a root is still
+	// used when refreshing it fails. Beyond it, verification that needs the
+	// root fails closed.
+	maxStale = 7 * 24 * time.Hour
 	// retryAfter is how long a failed first fetch is not retried, so an
 	// unreachable mirror costs one attempt per window rather than one per
 	// promotion.
@@ -83,8 +88,8 @@ func (r *Roots) TrustedMaterial(ctx context.Context) (root.TrustedMaterial, erro
 	if r.cached != nil && now.Sub(r.fetchedAt) < refetchAfter {
 		return r.cached, nil
 	}
-	if r.cached == nil && r.lastErr != nil && now.Sub(r.failedAt) < retryAfter {
-		return nil, r.lastErr
+	if r.lastErr != nil && now.Sub(r.failedAt) < retryAfter {
+		return r.fallback(now, r.lastErr)
 	}
 	dir, err := r.cacheDir()
 	if err == nil {
@@ -95,15 +100,25 @@ func (r *Roots) TrustedMaterial(ctx context.Context) (root.TrustedMaterial, erro
 			return tm, nil
 		}
 	}
-	if r.cached != nil {
-		// A stale root that verified yesterday beats refusing every promotion
-		// because the mirror is down today.
-		slog.Warn("refreshing the Sigstore trust root failed; keeping the previous one", "error", err)
-		r.fetchedAt = now
-		return r.cached, nil
-	}
 	r.failedAt, r.lastErr = now, err
-	return nil, err
+	return r.fallback(now, err)
+}
+
+// fallback answers after a failed fetch. A root that verified recently beats
+// refusing every promotion because the mirror is down today, but only for
+// maxStale since the last successful fetch: TUF's freeze protection is that a
+// client refuses metadata it cannot refresh, and keeping a root forever would
+// defeat it (ADR 36).
+func (r *Roots) fallback(now time.Time, err error) (root.TrustedMaterial, error) {
+	if r.cached == nil {
+		return nil, err
+	}
+	if age := now.Sub(r.fetchedAt); age >= maxStale {
+		return nil, fmt.Errorf("the trust root was last fetched %s ago, beyond the %s Sindri keeps it, and refreshing it failed: %w",
+			age.Round(time.Hour), maxStale, err)
+	}
+	slog.Warn("refreshing the Sigstore trust root failed; keeping the previous one", "error", err, "fetched_at", r.fetchedAt)
+	return r.cached, nil
 }
 
 func (r *Roots) cacheDir() (string, error) {
