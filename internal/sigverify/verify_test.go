@@ -190,6 +190,9 @@ func TestVerifyEntity_Keyless(t *testing.T) {
 				if m.Issuer != testIssuer || m.Subject != testSubject || m.KeyID != "" {
 					t.Errorf("match = %+v, want the certificate's issuer and subject", m)
 				}
+				if m.SignedAt.IsZero() || time.Since(m.SignedAt) > time.Hour || time.Until(m.SignedAt) > 10*time.Minute {
+					t.Errorf("SignedAt = %v, want the verified timestamp of the signature", m.SignedAt)
+				}
 				return
 			}
 			if got := reasonOf(t, err); !strings.Contains(got, tc.wantReason) {

@@ -29,8 +29,8 @@ second decision.
    empty descriptor, and its single layer holds the bundle JSON with the same media
    type. This is what cosign v3 pushes by default and cosign v2 pushes with
    `--new-bundle-format`. The legacy format, a `sha256-<hex>.sig` tag holding a simple
-   signing payload, is out of scope and the docs say so. Sindri reads only the first
-   layer of such a manifest, and refuses a bundle larger than 1 MiB. cosign 3 signs a
+   signing payload, is out of scope and the docs say so. Sindri requires exactly one
+   layer in such a manifest, and refuses a bundle larger than 1 MiB. cosign 3 signs a
    DSSE envelope holding an in-toto statement with the predicate type
    `https://sigstore.dev/cosign/sign/v1` (found by running it); a bare message signature
    over the digest is accepted too, and a statement with any other predicate type is an
@@ -48,8 +48,10 @@ second decision.
    Pushing a signature does not create a row in `evidence`. When a promotion runs a
    `signature` rule with identities or keys, Sindri reads the referrers it holds, runs
    the verification, and only a success is recorded: `signature` evidence with metadata
-   `producer: sindri`, the issuer and subject, or the key fingerprint, the signing
-   time when the bundle has one, and the digest of the bundle manifest. The bundle's
+   `producer: sindri`, the issuer and subject, or the key fingerprint, `signed_at`, the
+   earliest timestamp the verifier checked (a timestamp authority's or the log's), which a
+   keyless bundle always has and a key-signed bundle with no log entry does not, so the
+   field is absent for that one, and the digest of the bundle manifest. The bundle's
    blob is the evidence body. The evidence id is added to the approval's
    `evidence_ids`, so the ledger shows what satisfied the gate. As with scans
    (ADR 29), evidence without `producer: sindri` never satisfies a verifying rule; it
@@ -132,6 +134,8 @@ second decision.
   starting under `serve --config`, because its rule parser rejects the key (it fails
   closed). Remove verifying gates before rolling back. The new `signatures:` section
   also fails an older binary's strict config loader.
+  Without `--config`, a 1.8 binary starts, but a promotion into a stage whose stored gates
+  include a signature mapping fails, because its rule parser rejects the mapping.
 - The default (online) mode contacts `tuf-repo-cdn.sigstore.dev` from the server. The
   docs say so, and say what to set to avoid it.
 

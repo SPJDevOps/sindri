@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -78,6 +79,9 @@ type Result struct {
 	BundleSize       int64
 	// Issuer and Subject are set for a keyless signature, KeyID for a key.
 	Issuer, Subject, KeyID string
+	// SignedAt is the signing time the verifier checked, zero when it checked
+	// none (see match.SignedAt).
+	SignedAt time.Time
 }
 
 // Verifier verifies signatures on subjects placed in repositories.
@@ -194,7 +198,7 @@ func (v *Verifier) verifyReferrer(ctx context.Context, repoID uuid.UUID, subject
 	}
 	return Result{
 		Referrer: referrer, Bundle: bundleDigest, BundleSize: int64(len(data)),
-		Issuer: got.Issuer, Subject: got.Subject, KeyID: got.KeyID,
+		Issuer: got.Issuer, Subject: got.Subject, KeyID: got.KeyID, SignedAt: got.SignedAt,
 	}, attempted, nil
 }
 

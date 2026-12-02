@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -132,6 +133,9 @@ func recordSignature(ctx context.Context, q *db.Queries, digest model.Digest, re
 	if out.result.Subject != "" {
 		meta["issuer"] = out.result.Issuer
 		meta["subject"] = out.result.Subject
+	}
+	if !out.result.SignedAt.IsZero() {
+		meta["signed_at"] = out.result.SignedAt.Format(time.RFC3339)
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {

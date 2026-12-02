@@ -38,6 +38,21 @@ type match struct {
 	// KeyID is "sha256:" and the hex digest of the matching key's DER, for a
 	// key match.
 	KeyID string
+	// SignedAt is the earliest timestamp the verifier checked for the
+	// signature (a timestamp authority's or the transparency log's), and zero
+	// when it checked none, as for a key-signed bundle with no log entry.
+	SignedAt time.Time
+}
+
+// signedAt returns the earliest verified timestamp of a result, or zero.
+func signedAt(res *verify.VerificationResult) time.Time {
+	var earliest time.Time
+	for _, ts := range res.VerifiedTimestamps {
+		if earliest.IsZero() || ts.Timestamp.Before(earliest) {
+			earliest = ts.Timestamp
+		}
+	}
+	return earliest.UTC()
 }
 
 // parseBundle decodes a Sigstore bundle. Anything sigstore-go does not accept as
@@ -120,7 +135,7 @@ func verifyKeyless(ctx context.Context, entity verify.SignedEntity, artifact ver
 		return match{}, reject("signature does not verify: the verifier reported no certificate")
 	}
 	cert := res.Signature.Certificate
-	return match{Issuer: cert.Issuer, Subject: cert.SubjectAlternativeName}, nil
+	return match{Issuer: cert.Issuer, Subject: cert.SubjectAlternativeName, SignedAt: signedAt(res)}, nil
 }
 
 // CosignSignPredicate is the in-toto predicate type of the statement cosign 3
@@ -234,7 +249,7 @@ func verifyKeyed(ctx context.Context, entity verify.SignedEntity, artifact verif
 			return match{}, fmt.Errorf("gate key %d: encoding for its fingerprint: %w", i, err)
 		}
 		sum := sha256.Sum256(der)
-		return match{KeyID: "sha256:" + hex.EncodeToString(sum[:])}, nil
+		return match{KeyID: "sha256:" + hex.EncodeToString(sum[:]), SignedAt: signedAt(res)}, nil
 	}
 	return match{}, reject("signature does not verify against any key the gate lists: %s", strings.Join(reasons, "; "))
 }
