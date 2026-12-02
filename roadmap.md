@@ -840,7 +840,7 @@ publish is scanned, and promotion is refused above a severity.
 | 13, Nov 16–22 | Pre-announcement hardening ✅ | SIN-116, 73, 75, 81, 82, 84, 85 | v1.5.1 ✅ |
 | 14, Nov 16–22 | Notifications ✅ | SIN-117, 112 | v1.6.0 ✅ |
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
-| 16, Dec 2–13 | Tidy-up and signature verification | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 |
+| 16, Dec 2–13 | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
 | 17, Dec 14–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111 | v1.10.0 |
 | 18, Dec 21–27 | M13 high availability | SIN-71, 133, 134, 113 | v1.11.0 |
 
@@ -1559,6 +1559,61 @@ CI on main and the release workflow passed on facacab, and v1.8.0 is published w
 binaries, the 1.8.0 and 1.8.0-trivy images (amd64 and arm64), the 1.8.0 chart, and the docs
 site. The manual VoiceOver pass recorded in `web/DESIGN.md` is still to do.
 
+### v1.9.0 — Tidy-up and signature verification ✅
+
+**Goal.** Close the hardening tickets and the two UI leftovers, and make the `signature` gate
+verify a signature instead of only checking that one is present: M14's first half, pulled
+forward into Sprint 16, the M12 feedback window. Three PRs: #95, #96, #97.
+
+**Scope.**
+- [x] An administrator releases a hosted npm or PyPI name or scope claim with
+  `DELETE /api/v1/repositories/{repo}/claims/{name}`, refused while a version remains; each
+  release is recorded, and deleted version numbers stay retired across it (SIN-56)
+- [x] Files flagged `upstream_gone_at` are hidden from listings, behind a partial index, and
+  the redirect and cached-bearer gaps are tested (SIN-65)
+- [x] An npm proxy's packument memory is bounded by a 512 MiB byte budget with a read lane
+  and a write deadline; a request that cannot get a share answers 503 with `Retry-After`
+  (SIN-74, ADR 24)
+- [x] Compose's MinIO healthcheck waits for the real server, as the tests do (SIN-76, ADR 11)
+- [x] A proxy page shows its last upstream error until the next successful fetch, stored
+  per proxy as kind, status, and host only, written at most once a minute (SIN-120)
+- [x] PyPI yanking (PEP 592): a hosted repository yanks a version through the API, a proxy
+  carries upstream's state through, and the simple index and the UI show it (SIN-121)
+- [x] A `signature: {identities, keys}` gate verifies the Sigstore bundle `cosign sign`
+  pushes as an OCI referrer, keyless against a trusted root (TUF, or a local file when
+  air-gapped) or with PEM public keys, at promotion. The verification is recorded as
+  evidence scoped to its repository (I2) and cited by the approval. A bare `signature`
+  stays presence-only with a deprecation warning. ADR 36, which amends ADR 32 decision 2
+  (SIN-42)
+
+**Out of scope.** npm provenance, which moves to its own ticket after M15. The legacy
+`sha256-<hex>.sig` signature tags. The admission webhook (SIN-40), M14's second half.
+
+**Gate.**
+```bash
+make ci
+make test-integration
+make docs
+scripts/signature-gate.sh    # real cosign v3: signed image promoted, unsigned and wrong-key refused
+git tag v1.9.0 && git push origin v1.9.0   # the release workflow is green
+```
+
+**Gate run, 2026-12-02.** Each PR passed `make ci`, `make test-integration`, and `make docs`
+before review, and #97 passed `scripts/signature-gate.sh` against real cosign v3.1.6. Each
+PR had a final review, and each finding was fixed with a test shown to fail without the fix.
+The ones that mattered: a packument budget leak on the virtual tarball path, a claim release
+that un-retired version numbers, stalled upstreams not recorded as errors, signature
+evidence readable from a repository that never placed the subject, and Rekor v2 key bundles
+refused. CI then found go.mod untidy, so `make ci` now runs `go mod tidy -diff` too.
+
+Known limits: keyless verification is tested with sigstore-go's fixtures, not against the
+public-good instance. A refused redirect is not recorded as an upstream error, and a proxy's
+yanked state is not shown as a pill in the UI.
+
+CI on main and the release workflow passed on 7992a98, and v1.9.0 is published with
+binaries, the 1.9.0 and 1.9.0-trivy images (amd64 and arm64), the 1.9.0 chart, and the docs
+site, which now has the signatures page.
+
 ---
 
 ### Later
@@ -1578,7 +1633,7 @@ the hardening list to Sprint 13, so that the window holds only what strangers re
 ones that block adoption are fixed.
 
 **Order since 2026-12-02:** M15, then M13, then the rest of M14, decided after the
-announcement. Signature verification (SIN-42), M14's first half, ships in Sprint 16, and the
+announcement. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
 admission webhook (SIN-40) follows M13.
 
 **M15, Hugging Face as the fourth protocol.** Committed on 2026-11-16: the Hub download
@@ -1600,8 +1655,8 @@ fears. Gate: a chunked `docker push` through a load balancer across three replic
 worker-only pod draining the queue.
 
 **M14, trust enforced end to end.** Signature verification for cosign and Sigstore, then
-the Kubernetes admission webhook calling the decision endpoint. Today the `signature` gate
-checks presence, not validity, which a careful reader will find. The webhook is the clearest
+the Kubernetes admission webhook calling the decision endpoint. The first half shipped in
+v1.9.0: a `signature: {identities, keys}` gate verifies the signature (ADR 36). The webhook is the clearest
 demonstration of the thesis: a deployment refused because exactly that digest is not
 approved for that environment. Gate: a `kind` cluster refuses an unapproved image and admits
 it after promotion, and a promotion gated on `signature` refuses an artifact whose signature
@@ -1644,8 +1699,8 @@ shared look, UX, and size targets, and each ticket gets a milestone when it is p
   repository list at scale (SIN-96), repository and package rows (SIN-97), sign-in and
   error pages (SIN-98), accessibility (SIN-99), test harness (SIN-100). SIN-90, 91, and 100
   come first; the rest build on them.
-  SIN-90 to 93 and 96 to 100 shipped in v1.7.0 and v1.8.0. Left over from SIN-97: a proxy's
-  last upstream error (SIN-120) and PyPI yanked state (SIN-121), each needing stored data.
+  SIN-90 to 93 and 96 to 100 shipped in v1.7.0 and v1.8.0, and SIN-97's leftovers, a
+  proxy's last upstream error (SIN-120) and PyPI yanked state (SIN-121), in v1.9.0.
 - **New views:** search (SIN-101), home (SIN-102), vulnerability overview and CVE page
   (SIN-103), environments (SIN-104), activity (SIN-105), "me" (SIN-106), system page
   (SIN-107), resolution explainer (SIN-108), compare (SIN-109).
