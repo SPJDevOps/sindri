@@ -18,6 +18,7 @@ FROM dist_tags d
 JOIN versions v ON v.id = d.version_id
 WHERE d.package_id = ANY($1::uuid[])
   AND d.tag = 'latest'
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL)
 `
 
 type ListLatestDistTagsRow struct {
@@ -178,6 +179,7 @@ WITH matched AS (
     FROM packages p
     JOIN versions v ON v.package_id = p.id
     WHERE p.repo_id = $4
+      AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL)
       AND ($5::text = '' OR strpos(lower(p.normalized_name), lower($5::text)) > 0)
     GROUP BY p.id
 )
@@ -253,6 +255,7 @@ const listVersionsForPackages = `-- name: ListVersionsForPackages :many
 SELECT v.package_id, v.version
 FROM versions v
 WHERE v.package_id = ANY($1::uuid[])
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL)
 `
 
 type ListVersionsForPackagesRow struct {

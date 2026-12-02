@@ -1200,3 +1200,54 @@ func TestGC_StaleProxyContentIsCollectedOnceRetentionEvictsIt(t *testing.T) {
 		}
 	}
 }
+
+// TestGC_FlaggedProxyFileKeepsItsBytesUntilRetentionRemovesTheRow covers SIN-54's
+// two-step reclamation (ADR 19, ADR 24): a cached file upstream stopped listing is
+// flagged, not deleted, and its row still roots the blob, so a collector pass
+// before retention keeps the bytes. Only once retention removes the row does the
+// next pass free them.
+func TestGC_FlaggedProxyFileKeepsItsBytesUntilRetentionRemovesTheRow(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	if _, err := f.reg.CreateRepository(ctx, registry.CreateRepositoryParams{
+		Name: "pyproxy", Type: model.RepoTypeProxy, Protocol: model.ProtocolPyPI,
+		UpstreamURL: "https://upstream.invalid", TTLSeconds: 60,
+	}); err != nil {
+		t.Fatalf("CreateRepository: %v", err)
+	}
+	blob, err := f.cas.PutBytes(ctx, []byte("bytes of a file upstream dropped"))
+	if err != nil {
+		t.Fatalf("PutBytes: %v", err)
+	}
+	if _, err := f.reg.PlaceCachedFile(ctx, registry.PlaceCachedFileParams{
+		Repo: "pyproxy", Package: "demo", Version: "1.0", Filename: "demo-1.0.tar.gz", Blob: blob,
+	}); err != nil {
+		t.Fatalf("PlaceCachedFile: %v", err)
+	}
+	if err := f.reg.SyncProxyFiles(ctx, "pyproxy", "demo", nil); err != nil {
+		t.Fatalf("SyncProxyFiles: %v", err)
+	}
+	if n := f.count(`SELECT count(*) FROM files WHERE upstream_gone_at IS NOT NULL`); n != 1 {
+		t.Fatalf("%d flagged files, want the refresh to flag one", n)
+	}
+	f.age()
+
+	f.assertNotCandidate("flagged proxy file", blob.Digest)
+	f.collect()
+	f.assertSurvives("flagged proxy file", blob.Digest)
+
+	// Retention removes only what has been flagged longer than the allowance.
+	if res, err := f.reg.EvictStaleCache(ctx, time.Hour); err != nil || res.GoneFiles != 0 {
+		t.Fatalf("EvictStaleCache inside the allowance = %+v, %v; want nothing removed", res, err)
+	}
+	f.collect()
+	f.assertSurvives("flagged proxy file inside the allowance", blob.Digest)
+
+	f.exec(`UPDATE files SET upstream_gone_at = now() - interval '2 hours'`)
+	if res, err := f.reg.EvictStaleCache(ctx, time.Hour); err != nil || res.GoneFiles != 1 {
+		t.Fatalf("EvictStaleCache after the allowance = %+v, %v; want the file removed", res, err)
+	}
+	f.age()
+	f.collect()
+	f.assertCollected("blob of a file retention removed", blob.Digest)
+}

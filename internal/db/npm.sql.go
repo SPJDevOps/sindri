@@ -105,6 +105,7 @@ SELECT dt.tag, v.version
 FROM dist_tags dt
 JOIN versions v ON v.id = dt.version_id
 WHERE dt.package_id = $1
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = v.id AND f.upstream_gone_at IS NULL)
 ORDER BY dt.tag
 `
 
@@ -165,6 +166,7 @@ FROM versions v
 JOIN files f ON f.version_id = v.id
 JOIN blobs b ON b.digest = f.blob_digest
 WHERE v.package_id = $1
+  AND f.upstream_gone_at IS NULL
 ORDER BY v.version, f.filename
 `
 
@@ -181,6 +183,8 @@ type ListNPMVersionsRow struct {
 	BlobSize    int64              `json:"blob_size"`
 }
 
+// A file upstream no longer lists is hidden, as it is from every listing
+// (SIN-65, ADR 24): fetching it already answers 404.
 func (q *Queries) ListNPMVersions(ctx context.Context, packageID uuid.UUID) ([]ListNPMVersionsRow, error) {
 	rows, err := q.db.Query(ctx, listNPMVersions, packageID)
 	if err != nil {

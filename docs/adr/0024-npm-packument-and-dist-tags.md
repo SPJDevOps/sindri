@@ -490,6 +490,15 @@ filesystem: this run was on macOS, whose default filesystem folds case.
   get a 502 or are left out. Bearer credentials and private upstreams are SIN-53.
 - A refused credential on a proxy member fails the walk with a 502 rather than letting it
   fall to the next member (SIN-55).
+- Files upstream no longer lists are hidden from listings (2026-12-02, SIN-65). A proxy
+  file flagged `upstream_gone_at` (SIN-54) already answers 404 when fetched, so showing it
+  in a list would offer what a click cannot deliver. Every listing of stored proxy rows now
+  skips flagged files: the version list, the cached npm package read (`GetNPMPackage`) and
+  its dist-tags, the package list, and the UI's package rows. A version or package whose
+  every file is flagged is not shown at all, and a relisting brings it back. The
+  packuments and PyPI indexes a proxy serves come from upstream's own document, which
+  does not list a dropped file, so they needed no change. Migration 00018 adds a partial
+  index on the flag for retention's scan.
 
 ## Rejected
 

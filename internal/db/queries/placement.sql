@@ -75,12 +75,16 @@ WHERE repo_id = $1 AND normalized_name = $2;
 -- name: ListPackagesByRepo :many
 -- A hosted package row outlives its last version, because it is the name's
 -- claim. Such a name has nothing to show, so it is not listed. OCI is exempt:
--- an image is a package and tags, and never has a versions row.
+-- an image is a package and tags, and never has a versions row. A version whose
+-- every file upstream stopped listing has nothing to show either (SIN-65).
 SELECT p.* FROM packages p
 JOIN repositories r ON r.id = p.repo_id
 WHERE p.repo_id = sqlc.arg('repo_id')
   AND (sqlc.narg('after_name')::text IS NULL OR p.normalized_name > sqlc.narg('after_name'))
-  AND (r.protocol = 'oci' OR EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id))
+  AND (r.protocol = 'oci' OR EXISTS (
+        SELECT 1 FROM versions v
+        JOIN files f ON f.version_id = v.id AND f.upstream_gone_at IS NULL
+        WHERE v.package_id = p.id))
 ORDER BY p.normalized_name
 LIMIT sqlc.arg('page_limit');
 
@@ -96,8 +100,10 @@ SELECT * FROM versions
 WHERE package_id = $1 AND version = $2;
 
 -- name: ListVersionsByPackage :many
+-- A version whose every file upstream stopped listing is hidden (SIN-65).
 SELECT * FROM versions
 WHERE package_id = sqlc.arg('package_id')
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = versions.id AND f.upstream_gone_at IS NULL)
   AND (sqlc.narg('after_version')::text IS NULL OR version > sqlc.narg('after_version'))
 ORDER BY version
 LIMIT sqlc.arg('page_limit');

@@ -1113,7 +1113,10 @@ SELECT p.id, p.repo_id, p.normalized_name, p.display_name FROM packages p
 JOIN repositories r ON r.id = p.repo_id
 WHERE p.repo_id = $1
   AND ($2::text IS NULL OR p.normalized_name > $2)
-  AND (r.protocol = 'oci' OR EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id))
+  AND (r.protocol = 'oci' OR EXISTS (
+        SELECT 1 FROM versions v
+        JOIN files f ON f.version_id = v.id AND f.upstream_gone_at IS NULL
+        WHERE v.package_id = p.id))
 ORDER BY p.normalized_name
 LIMIT $3
 `
@@ -1126,7 +1129,8 @@ type ListPackagesByRepoParams struct {
 
 // A hosted package row outlives its last version, because it is the name's
 // claim. Such a name has nothing to show, so it is not listed. OCI is exempt:
-// an image is a package and tags, and never has a versions row.
+// an image is a package and tags, and never has a versions row. A version whose
+// every file upstream stopped listing has nothing to show either (SIN-65).
 func (q *Queries) ListPackagesByRepo(ctx context.Context, arg ListPackagesByRepoParams) ([]Package, error) {
 	rows, err := q.db.Query(ctx, listPackagesByRepo, arg.RepoID, arg.AfterName, arg.PageLimit)
 	if err != nil {
@@ -1361,6 +1365,7 @@ func (q *Queries) ListTags(ctx context.Context, arg ListTagsParams) ([]string, e
 const listVersionsByPackage = `-- name: ListVersionsByPackage :many
 SELECT id, package_id, version, deprecated, published_at FROM versions
 WHERE package_id = $1
+  AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = versions.id AND f.upstream_gone_at IS NULL)
   AND ($2::text IS NULL OR version > $2)
 ORDER BY version
 LIMIT $3
@@ -1372,6 +1377,7 @@ type ListVersionsByPackageParams struct {
 	PageLimit    int32       `json:"page_limit"`
 }
 
+// A version whose every file upstream stopped listing is hidden (SIN-65).
 func (q *Queries) ListVersionsByPackage(ctx context.Context, arg ListVersionsByPackageParams) ([]Version, error) {
 	rows, err := q.db.Query(ctx, listVersionsByPackage, arg.PackageID, arg.AfterVersion, arg.PageLimit)
 	if err != nil {
