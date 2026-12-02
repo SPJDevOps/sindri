@@ -3,7 +3,9 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -216,8 +218,11 @@ func (r *SignatureRule) String() string {
 		}
 		parts = append(parts, subject+" via "+id.Issuer)
 	}
-	if n := len(r.Keys); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d key(s)", n))
+	// A short digest per key, so a key rotation changes the description the
+	// reconciler compares to report a stage change.
+	for _, k := range r.Keys {
+		sum := sha256.Sum256([]byte(strings.TrimSpace(k)))
+		parts = append(parts, "key "+hex.EncodeToString(sum[:4]))
 	}
 	return "signature(" + strings.Join(parts, ", ") + ")"
 }

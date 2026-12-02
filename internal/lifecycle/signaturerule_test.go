@@ -105,7 +105,7 @@ func TestSignatureRule_StringNamesTheRule(t *testing.T) {
 		Keys:       []string{"k"},
 	}}
 	got := r.String()
-	for _, want := range []string{"signature", "me", "a.*", "1 key"} {
+	for _, want := range []string{"signature", "me", "a.*", "key "} {
 		if !strings.Contains(got, want) {
 			t.Errorf("String() = %q, want it to mention %q", got, want)
 		}
