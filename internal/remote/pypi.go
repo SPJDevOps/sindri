@@ -324,7 +324,7 @@ func (c *Client) FetchPyPIFile(ctx context.Context, repoName, project, version, 
 		return registry.PackageFile{}, nil, c.refusal(ctx, repoName, resp.StatusCode, classify(resp.StatusCode))
 	}
 
-	body := c.newCachingBody(streamCtx, resp, cancel, idle, expectedDigest, func(ctx context.Context, info storage.BlobInfo) error {
+	body := c.newCachingBody(streamCtx, repoName, remote, resp, cancel, idle, expectedDigest, func(ctx context.Context, info storage.BlobInfo) error {
 		_, err := c.reg.PlaceCachedFile(ctx, registry.PlaceCachedFileParams{
 			Repo:      repoName,
 			Package:   project,

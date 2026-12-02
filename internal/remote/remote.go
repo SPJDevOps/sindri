@@ -150,6 +150,12 @@ type Client struct {
 	backoffMu    sync.Mutex
 	backoffUntil map[string]time.Time
 
+	// failedAt holds, per repository, when its last upstream failure was handed
+	// to the recorder (SIN-120): the in-process half of the once-a-minute limit.
+	failMu   sync.Mutex
+	failedAt map[string]time.Time
+	failures sync.WaitGroup
+
 	// tokenCache holds bearer tokens obtained from WWW-Authenticate
 	// challenges, keyed by registry host and image, since a token's scope is
 	// one repository.
@@ -224,6 +230,7 @@ func New(opts Options) *Client {
 		readLane:        semaphore.NewWeighted(max(1, opts.NPMPackumentBudgetBytes/opts.MaxNPMPackumentBytes)),
 		now:             opts.Now,
 		backoffUntil:    make(map[string]time.Time),
+		failedAt:        make(map[string]time.Time),
 		tokenCache:      make(map[string]cachedToken),
 	}
 }
@@ -306,6 +313,13 @@ type upstreamRequest struct {
 // and completing one bearer challenge when the upstream issues it. The caller
 // closes the response body.
 func (c *Client) do(ctx context.Context, ur upstreamRequest) (*http.Response, error) {
+	resp, err := c.exchange(ctx, ur)
+	c.observe(ctx, ur, resp, err)
+	return resp, err
+}
+
+// exchange is do without the failure bookkeeping.
+func (c *Client) exchange(ctx context.Context, ur upstreamRequest) (*http.Response, error) {
 	send := func(bearer string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, ur.method, ur.url, nil)
 		if err != nil {
@@ -434,7 +448,7 @@ func (c *Client) openStream(ctx context.Context, ur upstreamRequest) (*http.Resp
 }
 
 // newCachingBody wraps an upstream response opened by openStream.
-func (c *Client) newCachingBody(ctx context.Context, resp *http.Response, cancel context.CancelFunc, idle *time.Timer,
+func (c *Client) newCachingBody(ctx context.Context, repoName string, remote registry.Remote, resp *http.Response, cancel context.CancelFunc, idle *time.Timer,
 	expected model.Digest, place func(context.Context, storage.BlobInfo) error,
 ) *cachingBody {
 	cache, err := c.reg.NewCacheWriter(ctx)
@@ -454,6 +468,11 @@ func (c *Client) newCachingBody(ctx context.Context, resp *http.Response, cancel
 		size:        resp.ContentLength,
 		cache:       cache,
 		place:       place,
+		fail: func(err error) {
+			if kind, ok := failureOf(err); ok {
+				c.noteFailure(ctx, repoName, remote, kind, 0)
+			}
+		},
 	}
 }
 

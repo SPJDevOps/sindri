@@ -1,0 +1,135 @@
+package remote
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/spj/sindri/internal/model"
+	"github.com/spj/sindri/internal/registry"
+)
+
+// failureWindow is how often a repository's last upstream failure is written
+// (SIN-120). The database enforces it for every replica; the in-process check
+// only spares it the round trip during a burst.
+const failureWindow = time.Minute
+
+// failureWriteTimeout bounds the best-effort write. It is detached from the
+// request, which may already be over.
+const failureWriteTimeout = 5 * time.Second
+
+// truncatedError marks a body that ended or broke before it was complete. It
+// prints as its cause, so wrapping an error in it changes no message.
+type truncatedError struct{ error }
+
+func (e truncatedError) Unwrap() error { return e.error }
+
+// invalidError marks a complete body that failed verification.
+type invalidError struct{ error }
+
+func (e invalidError) Unwrap() error { return e.error }
+
+// failureOf says how err, an error from talking to an upstream, would be named
+// on the repository page. ok is false for what is not an upstream failure: a
+// caller that went away, a 404 (an answer), a document that is too large, a
+// registry that is busy, or an error of Sindri's own.
+func failureOf(err error) (kind registry.UpstreamErrorKind, ok bool) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errMetadataTooLarge) ||
+		errors.Is(err, ErrBusy) || errors.Is(err, ErrUpstreamNotFound) {
+		return "", false
+	}
+	var (
+		unknownAuthority x509.UnknownAuthorityError
+		invalidCert      x509.CertificateInvalidError
+		hostname         x509.HostnameError
+		verification     *tls.CertificateVerificationError
+		record           tls.RecordHeaderError
+		netErr           net.Error
+		invalid          invalidError
+		truncated        truncatedError
+	)
+	switch {
+	case errors.As(err, &invalid):
+		return registry.UpstreamErrorInvalid, true
+	case errors.As(err, &unknownAuthority), errors.As(err, &invalidCert), errors.As(err, &hostname),
+		errors.As(err, &verification), errors.As(err, &record), strings.Contains(err.Error(), "tls: "):
+		return registry.UpstreamErrorTLS, true
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return registry.UpstreamErrorTimeout, true
+	case errors.As(err, &truncated):
+		return registry.UpstreamErrorTruncated, true
+	case errors.Is(err, errUpstreamDown), errors.As(err, &netErr):
+		return registry.UpstreamErrorNetwork, true
+	}
+	return "", false
+}
+
+// recordedHost is the host (with its port, if any) of a configured upstream
+// URL, through model.URLHost, which drops user info, path and query: a stored
+// URL may carry credentials or a token (SIN-116, security rule 4). A URL with
+// no host becomes "unknown".
+func recordedHost(upstreamURL string) string {
+	_, host, found := strings.Cut(model.URLHost(upstreamURL), "://")
+	if !found {
+		return "unknown"
+	}
+	return host
+}
+
+// observe notes the outcome of one upstream request: a transport failure, or a
+// status that is neither success nor a plain not-found.
+func (c *Client) observe(ctx context.Context, ur upstreamRequest, resp *http.Response, err error) {
+	if err != nil {
+		if kind, ok := failureOf(err); ok {
+			c.noteFailure(ctx, ur.repo, ur.remote, kind, 0)
+		}
+		return
+	}
+	switch code := resp.StatusCode; {
+	case code < http.StatusBadRequest || code == http.StatusNotFound:
+	case (code == http.StatusUnauthorized || code == http.StatusForbidden) && ur.tokenKey != "" && ur.remote.CredentialsRef == "":
+		// An anonymous OCI caller refused a name: the registry saying it is not
+		// there for us, which resolution treats as a miss (ErrUpstreamHidden).
+	default:
+		c.noteFailure(ctx, ur.repo, ur.remote, registry.UpstreamErrorStatus, code)
+	}
+}
+
+// noteFailure stores the latest upstream failure of repo for its page, at most
+// once a window and never on the request's path: the write runs in the
+// background with a context detached from the request, and a failure of it is
+// logged and dropped. The record holds the kind, the status and the host of the
+// configured upstream, nothing from the request or the response.
+func (c *Client) noteFailure(ctx context.Context, repo string, remote registry.Remote, kind registry.UpstreamErrorKind, status int) {
+	now := c.now()
+	c.failMu.Lock()
+	if last, seen := c.failedAt[repo]; seen && now.Sub(last) < failureWindow {
+		c.failMu.Unlock()
+		return
+	}
+	c.failedAt[repo] = now
+	c.failMu.Unlock()
+
+	e := registry.UpstreamError{OccurredAt: now, Kind: kind, Status: status, Host: recordedHost(remote.UpstreamURL)}
+	// Values stay (the request id the logger reads); cancellation does not.
+	wctx := context.WithoutCancel(ctx)
+	c.failures.Add(1)
+	go func() {
+		defer c.failures.Done()
+		wctx, cancel := context.WithTimeout(wctx, failureWriteTimeout)
+		defer cancel()
+		if _, err := c.reg.RecordUpstreamError(wctx, repo, e); err != nil {
+			c.log.WarnContext(wctx, "recording the upstream error failed", slog.String("repository", repo), slog.Any("error", err))
+		}
+	}()
+}
+
+// Drain waits for the upstream failure records still being written. Tests call
+// it before reading them back, and a shutdown may call it to lose none.
+func (c *Client) Drain() { c.failures.Wait() }

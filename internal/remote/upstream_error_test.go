@@ -1,0 +1,59 @@
+package remote
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"testing"
+
+	"github.com/spj/sindri/internal/registry"
+)
+
+func TestFailureOf_ClassifiesHowARequestFailed(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantKind registry.UpstreamErrorKind
+		wantOK   bool
+	}{
+		{"NotFoundIsAnAnswer", classify(http.StatusNotFound), "", false},
+		{"Timeout", down(fmt.Errorf("slow: %w", context.DeadlineExceeded)), registry.UpstreamErrorTimeout, true},
+		{"CertificateUnknown", down(&net.OpError{Op: "dial", Err: x509.UnknownAuthorityError{}}), registry.UpstreamErrorTLS, true},
+		{"TLSVerification", down(&tls.CertificateVerificationError{}), registry.UpstreamErrorTLS, true},
+		{"ConnectionRefused", down(&net.OpError{Op: "dial", Err: errors.New("connection refused")}), registry.UpstreamErrorNetwork, true},
+		{"CallerWentAway", down(context.Canceled), "", false},
+		{"BodyCutShort", fmt.Errorf("%w: reading body: %w", ErrUpstreamUnavailable, truncatedError{io.ErrUnexpectedEOF}), registry.UpstreamErrorTruncated, true},
+		{"BodyOversize", fmt.Errorf("%w: %w", ErrUpstreamUnavailable, errMetadataTooLarge), "", false},
+		{"Unrelated", errors.New("database is down"), "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, ok := failureOf(tc.err)
+			if ok != tc.wantOK || kind != tc.wantKind {
+				t.Fatalf("failureOf = (%q, %v), want (%q, %v)", kind, ok, tc.wantKind, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestUpstreamHost_KeepsOnlyTheHost(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"Plain", "https://registry-1.docker.io", "registry-1.docker.io"},
+		{"WithPort", "http://127.0.0.1:5000/v2/", "127.0.0.1:5000"},
+		{"UserinfoRemoved", "https://tok3n:pw@pypi.example/simple", "pypi.example"},
+		{"QueryDropped", "https://a.example/x?token=zzz", "a.example"},
+		{"Garbage", "://%%", "unknown"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := recordedHost(tc.in); got != tc.want {
+				t.Fatalf("recordedHost(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
