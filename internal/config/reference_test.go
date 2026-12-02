@@ -603,6 +603,8 @@ var handTables = map[string][]keyProbe{
 	"lifecycle.gates": {
 		{prefix: "", doc: "lifecycle: {stages: [{name: p, gates: [{zzz: 1}]}]}\n"},
 		{prefix: "scan.", doc: "lifecycle: {stages: [{name: p, gates: [{scan: {zzz: 1}}]}]}\n"},
+		{prefix: "signature.", doc: "lifecycle: {stages: [{name: p, gates: [{signature: {zzz: 1}}]}]}\n"},
+		{prefix: "signature.identities[].", doc: "lifecycle: {stages: [{name: p, gates: [{signature: {identities: [{zzz: 1}]}}]}]}\n"},
 	},
 	"defaults": {
 		{prefix: "", doc: "defaults: {zzz: 1}\n"},

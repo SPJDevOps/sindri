@@ -171,11 +171,27 @@ type Stage struct {
 }
 
 // Gate is one promotion precondition, written as an evidence type (a bare
-// string) or as a `scan` mapping. Exactly one field is set. ADR 30 defines the
-// scan rule.
+// string), a `scan` mapping, or a `signature` mapping. Exactly one field is
+// set. ADR 30 defines the scan rule and ADR 36 the signature rule.
 type Gate struct {
-	Evidence model.EvidenceType `json:"evidence,omitempty"`
-	Scan     *ScanGate          `json:"scan,omitempty"`
+	Evidence  model.EvidenceType `json:"evidence,omitempty"`
+	Scan      *ScanGate          `json:"scan,omitempty"`
+	Signature *SignatureGate     `json:"signature,omitempty"`
+}
+
+// SignatureGate is satisfied by a Sigstore bundle that verifies against any
+// one identity or key (ADR 36). Keys are PEM public keys.
+type SignatureGate struct {
+	Identities []SignatureIdentity `json:"identities,omitempty"`
+	Keys       []string            `json:"keys,omitempty"`
+}
+
+// SignatureIdentity is a keyless signer: the certificate's OIDC issuer and
+// either an exact subject or a regular expression that must match all of it.
+type SignatureIdentity struct {
+	Issuer        string `json:"issuer"`
+	Subject       string `json:"subject,omitempty"`
+	SubjectRegExp string `json:"subjectRegExp,omitempty"`
 }
 
 // ScanGate refuses a subject whose scans hold a finding above MaxSeverity.
@@ -185,6 +201,9 @@ type ScanGate struct {
 
 // String names a gate the way the file writes it.
 func (g Gate) String() string {
+	if g.Signature != nil {
+		return fmt.Sprintf("signature(%d identities, %d keys)", len(g.Signature.Identities), len(g.Signature.Keys))
+	}
 	if g.Scan != nil {
 		return "scan.maxSeverity=" + g.Scan.MaxSeverity
 	}

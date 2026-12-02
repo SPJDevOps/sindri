@@ -88,7 +88,18 @@ repos:
 lifecycle:
   stages: [dev, integration, prod]
   gates:
+    integration:
+      - signature
     prod:
       - sbom
-      - signature
+      - signature:
+          identities:
+            - {issuer: "https://token.actions.githubusercontent.com", subjectRegExp: "https://github.com/acme/.*/\\.github/workflows/release\\.yml@refs/tags/.*"}
+            - {issuer: "https://accounts.example.invalid", subject: release@example.invalid}
+          keys:
+            - |
+              -----BEGIN PUBLIC KEY-----
+              MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkRuTKHDnH0V8pZ0fuYI0zGNZeOQx
+              RZsibAOg7+meNN2FzUkKIAytob2DTSlOpxiXlcVXIAXeADyjQY2+3ykgCw==
+              -----END PUBLIC KEY-----
       - scan: {maxSeverity: high}

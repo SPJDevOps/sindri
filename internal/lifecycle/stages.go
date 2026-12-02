@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"regexp"
 	"strings"
@@ -45,10 +43,6 @@ type SignatureIdentity struct {
 	Subject       string `json:"subject,omitempty"`
 	SubjectRegExp string `json:"subject_regexp,omitempty"`
 }
-
-// AnchoredRegExp is the expression a SubjectRegExp is matched with: it must
-// match the whole subject, so a partial match cannot pass.
-func AnchoredRegExp(expr string) string { return "^(?:" + expr + ")$" }
 
 // ScanRule refuses a subject whose newest Sindri scan of any platform holds a
 // finding above MaxSeverity, or an UNKNOWN one.
@@ -165,33 +159,15 @@ func (r *SignatureRule) validate() error {
 			return fmt.Errorf("%w: signature.identities[%d] must set exactly one of subject and subject_regexp", ErrInvalidInput, i)
 		}
 		if id.SubjectRegExp != "" {
-			if _, err := regexp.Compile(AnchoredRegExp(id.SubjectRegExp)); err != nil {
+			if _, err := regexp.Compile(model.AnchoredRegExp(id.SubjectRegExp)); err != nil {
 				return fmt.Errorf("%w: signature.identities[%d].subject_regexp does not compile: %w", ErrInvalidInput, i, err)
 			}
 		}
 	}
 	for i, k := range r.Keys {
-		if err := validatePublicKeyPEM(k); err != nil {
+		if err := model.ValidatePublicKeyPEM(k); err != nil {
 			return fmt.Errorf("%w: signature.keys[%d]: %w", ErrInvalidInput, i, err)
 		}
-	}
-	return nil
-}
-
-// validatePublicKeyPEM accepts one PEM block holding a PKIX public key.
-func validatePublicKeyPEM(s string) error {
-	block, rest := pem.Decode([]byte(s))
-	if block == nil {
-		return fmt.Errorf("is not PEM")
-	}
-	if len(bytes.TrimSpace(rest)) > 0 {
-		return fmt.Errorf("holds more than one PEM block")
-	}
-	if block.Type != "PUBLIC KEY" {
-		return fmt.Errorf("is a %q block, not a PUBLIC KEY", block.Type)
-	}
-	if _, err := x509.ParsePKIXPublicKey(block.Bytes); err != nil {
-		return fmt.Errorf("is not a public key: %w", err)
 	}
 	return nil
 }
