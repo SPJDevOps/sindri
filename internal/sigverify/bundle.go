@@ -1,0 +1,211 @@
+package sigverify
+
+import (
+	"context"
+	"crypto"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/sigstore/sigstore-go/pkg/bundle"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/verify"
+	"github.com/sigstore/sigstore/pkg/cryptoutils"
+	"github.com/sigstore/sigstore/pkg/signature"
+
+	"github.com/spj/sindri/internal/model"
+)
+
+// rejection is why one bundle did not satisfy the policy. It is an expected
+// outcome, not a failure of Sindri: Verify collects one per bundle and reports
+// them together.
+type rejection struct{ reason string }
+
+func (r *rejection) Error() string { return r.reason }
+
+func reject(format string, args ...any) error {
+	return &rejection{reason: fmt.Sprintf(format, args...)}
+}
+
+// match is what satisfied the policy.
+type match struct {
+	// Issuer and Subject are the signing certificate's, for a keyless match.
+	Issuer, Subject string
+	// KeyID is "sha256:" and the hex digest of the matching key's DER, for a
+	// key match.
+	KeyID string
+}
+
+// parseBundle decodes a Sigstore bundle. Anything sigstore-go does not accept as
+// a bundle of a version it supports is a rejection, never an error: the bytes
+// are the pusher's.
+func parseBundle(data []byte) (*bundle.Bundle, error) {
+	var b bundle.Bundle
+	if err := b.UnmarshalJSON(data); err != nil {
+		return nil, reject("not a Sigstore bundle this build can read: %v", err)
+	}
+	return &b, nil
+}
+
+// verifyEntity checks one signed entity against the policy: the signature is
+// over the subject's digest, and either its certificate chains to the trust
+// root and names an accepted identity, or it was made by an accepted key. See
+// ADR 36 decision 8 for what each kind needs from the trust root.
+func verifyEntity(ctx context.Context, entity verify.SignedEntity, subject model.Digest, p Policy, roots rootSource) (match, error) {
+	content, err := entity.SignatureContent()
+	if err != nil {
+		return match{}, reject("the bundle has no signature content: %v", err)
+	}
+	if content.MessageSignatureContent() == nil {
+		return match{}, reject("the bundle holds an attestation, not a signature over the image digest")
+	}
+	vc, err := entity.VerificationContent()
+	if err != nil {
+		return match{}, reject("the bundle has no verification material: %v", err)
+	}
+	digest, err := hex.DecodeString(subject.Hex())
+	if err != nil || subject.Algorithm() != model.AlgorithmSHA256 {
+		return match{}, fmt.Errorf("subject %s is not a sha256 digest", subject)
+	}
+	artifact := verify.WithArtifactDigest("sha256", digest)
+
+	if vc.Certificate() != nil {
+		return verifyKeyless(ctx, entity, artifact, p, roots)
+	}
+	return verifyKeyed(ctx, entity, artifact, p, roots)
+}
+
+func verifyKeyless(ctx context.Context, entity verify.SignedEntity, artifact verify.ArtifactPolicyOption, p Policy, roots rootSource) (match, error) {
+	if len(p.Identities) == 0 {
+		return match{}, reject("the bundle is signed with a certificate and the gate lists no identities")
+	}
+	tm, err := roots.TrustedMaterial(ctx)
+	if err != nil {
+		return match{}, reject("no trusted root available: %v", err)
+	}
+	identities := make([]verify.PolicyOption, 0, len(p.Identities))
+	for _, id := range p.Identities {
+		var ci verify.CertificateIdentity
+		if id.SubjectRegExp != "" {
+			ci, err = verify.NewShortCertificateIdentity(id.Issuer, "", "", model.AnchoredRegExp(id.SubjectRegExp))
+		} else {
+			ci, err = verify.NewShortCertificateIdentity(id.Issuer, "", id.Subject, "")
+		}
+		if err != nil {
+			return match{}, fmt.Errorf("building the certificate identity for issuer %s: %w", id.Issuer, err)
+		}
+		identities = append(identities, verify.WithCertificateIdentity(ci))
+	}
+
+	v, err := verify.NewVerifier(tm, certificateOptions(tm)...)
+	if err != nil {
+		return match{}, fmt.Errorf("configuring the Sigstore verifier: %w", err)
+	}
+	res, err := v.Verify(entity, verify.NewPolicy(artifact, identities...))
+	if err != nil {
+		var noID *verify.ErrNoMatchingCertificateIdentity
+		if errors.As(err, &noID) {
+			return match{}, reject("certificate identity does not match any identity the gate lists: %v", err)
+		}
+		return match{}, reject("signature does not verify: %v", err)
+	}
+	if res.Signature == nil || res.Signature.Certificate == nil {
+		return match{}, reject("signature does not verify: the verifier reported no certificate")
+	}
+	cert := res.Signature.Certificate
+	return match{Issuer: cert.Extensions.Issuer, Subject: cert.SubjectAlternativeName}, nil
+}
+
+// certificateOptions requires from the trust root what the root can check: the
+// transparency log entry and its timestamp when the root lists logs, the SCT
+// when it lists CT logs, a signed timestamp when it lists authorities, and
+// otherwise the current time (a private deployment with long-lived
+// certificates).
+func certificateOptions(tm root.TrustedMaterial) []verify.VerifierOption {
+	var opts []verify.VerifierOption
+	if len(tm.CTLogs()) > 0 {
+		opts = append(opts, verify.WithSignedCertificateTimestamps(1))
+	}
+	logs, tsas := len(tm.RekorLogs()) > 0, len(tm.TimestampingAuthorities()) > 0
+	switch {
+	case logs && tsas:
+		opts = append(opts, verify.WithTransparencyLog(1), verify.WithObserverTimestamps(1))
+	case logs:
+		opts = append(opts, verify.WithTransparencyLog(1), verify.WithIntegratedTimestamps(1))
+	case tsas:
+		opts = append(opts, verify.WithSignedTimestamps(1))
+	default:
+		opts = append(opts, verify.WithCurrentTime())
+	}
+	return opts
+}
+
+// keyMaterial trusts one public key whatever hint the bundle gives it: the
+// gate's keys are the trust, and a hint is the signer's own label.
+type keyMaterial struct {
+	*root.BaseTrustedMaterial
+	key root.TimeConstrainedVerifier
+}
+
+func (k keyMaterial) PublicKeyVerifier(string) (root.TimeConstrainedVerifier, error) {
+	return k.key, nil
+}
+
+func (k keyMaterial) PublicKeyVerifiers() []root.TimeConstrainedVerifier {
+	return []root.TimeConstrainedVerifier{k.key}
+}
+
+func verifyKeyed(ctx context.Context, entity verify.SignedEntity, artifact verify.ArtifactPolicyOption, p Policy, roots rootSource) (match, error) {
+	if len(p.Keys) == 0 {
+		return match{}, reject("the bundle is signed with a key and the gate lists no keys")
+	}
+	// A log entry the verifier cannot check is not the same as no log entry
+	// (ADR 36): the bundle fails closed rather than passing with it ignored.
+	var logged root.TrustedMaterial
+	var opts = []verify.VerifierOption{verify.WithNoObserverTimestamps()}
+	if entries, err := entity.TlogEntries(); err != nil {
+		return match{}, reject("the bundle's transparency log entries are unreadable: %v", err)
+	} else if len(entries) > 0 {
+		tm, err := roots.TrustedMaterial(ctx)
+		if err != nil {
+			return match{}, reject("no trusted root available to verify its transparency log entry: %v", err)
+		}
+		logged = tm
+		opts = []verify.VerifierOption{verify.WithTransparencyLog(1), verify.WithIntegratedTimestamps(1)}
+	}
+
+	var reasons []string
+	for i, pemKey := range p.Keys {
+		pub, err := cryptoutils.UnmarshalPEMToPublicKey([]byte(pemKey))
+		if err != nil {
+			return match{}, fmt.Errorf("gate key %d: %w", i, err)
+		}
+		sv, err := signature.LoadVerifier(pub, crypto.SHA256)
+		if err != nil {
+			return match{}, fmt.Errorf("gate key %d: loading a verifier: %w", i, err)
+		}
+		var tm root.TrustedMaterial = keyMaterial{key: root.NewExpiringKey(sv, time.Time{}, time.Time{})}
+		if logged != nil {
+			tm = root.TrustedMaterialCollection{tm, logged}
+		}
+		v, err := verify.NewVerifier(tm, opts...)
+		if err != nil {
+			return match{}, fmt.Errorf("configuring the Sigstore verifier: %w", err)
+		}
+		if _, err := v.Verify(entity, verify.NewPolicy(artifact, verify.WithKey())); err != nil {
+			reasons = append(reasons, err.Error())
+			continue
+		}
+		der, err := x509.MarshalPKIXPublicKey(pub)
+		if err != nil {
+			return match{}, fmt.Errorf("gate key %d: encoding for its fingerprint: %w", i, err)
+		}
+		sum := sha256.Sum256(der)
+		return match{KeyID: "sha256:" + hex.EncodeToString(sum[:])}, nil
+	}
+	return match{}, reject("signature does not verify against any key the gate lists: %s", strings.Join(reasons, "; "))
+}
