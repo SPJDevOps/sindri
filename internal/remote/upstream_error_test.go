@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/spj/sindri/internal/registry"
 )
@@ -46,7 +47,7 @@ func TestFailureOf_ClassifiesHowARequestFailed(t *testing.T) {
 	}
 }
 
-func TestUpstreamHost_KeepsOnlyTheHost(t *testing.T) {
+func TestRecordedHost_KeepsOnlyTheHost(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{"Plain", "https://registry-1.docker.io", "registry-1.docker.io"},
 		{"WithPort", "http://127.0.0.1:5000/v2/", "127.0.0.1:5000"},
@@ -90,5 +91,35 @@ func TestRecordableStatus_OnlyUpstreamHealthIsRecorded(t *testing.T) {
 				t.Fatalf("recordableStatus(%d, %v) = %v, want %v", tc.code, tc.credential, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAdmitFailure_ThrottlesPerRepositoryInProcess(t *testing.T) {
+	now := time.Now()
+	c := &Client{failedAt: make(map[string]time.Time), now: func() time.Time { return now }}
+	steps := []struct {
+		name    string
+		advance time.Duration
+		repo    string
+		want    bool
+	}{
+		{"FirstFailureIsAdmitted", 0, "a", true},
+		{"SecondWithinTheWindowIsDropped", 59 * time.Second, "a", false},
+		{"AnotherRepositoryIsIndependent", 0, "b", true},
+		{"PastTheWindowIsAdmittedAgain", 2 * time.Second, "a", true},
+	}
+	for _, st := range steps {
+		now = now.Add(st.advance)
+		if got := c.admitFailure(st.repo); got != st.want {
+			t.Fatalf("%s: admitFailure(%q) = %v, want %v", st.name, st.repo, got, st.want)
+		}
+	}
+}
+
+func TestAdmitFailure_NothingIsAdmittedAfterShutdown(t *testing.T) {
+	c := &Client{failedAt: make(map[string]time.Time), now: time.Now}
+	c.Shutdown()
+	if c.admitFailure("a") {
+		t.Fatal("a failure was admitted after Shutdown")
 	}
 }

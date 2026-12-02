@@ -154,7 +154,10 @@ type Client struct {
 	// to the recorder (SIN-120): the in-process half of the once-a-minute limit.
 	failMu   sync.Mutex
 	failedAt map[string]time.Time
-	failures sync.WaitGroup
+	// failClosed is set by Shutdown. It is read and the WaitGroup is added to
+	// under failMu, so no Add can race the Wait that follows the flag.
+	failClosed bool
+	failures   sync.WaitGroup
 
 	// tokenCache holds bearer tokens obtained from WWW-Authenticate
 	// challenges, keyed by registry host and image, since a token's scope is

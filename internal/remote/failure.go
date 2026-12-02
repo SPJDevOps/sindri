@@ -143,6 +143,25 @@ func (c *Client) observe(ctx context.Context, ur upstreamRequest, resp *http.Res
 	}
 }
 
+// admitFailure says whether a failure of repo may be written now: not after
+// Shutdown began, and not within the window of the previous one. When it says
+// yes the write is counted for Shutdown, under the same lock that checks the
+// flag.
+func (c *Client) admitFailure(repo string) bool {
+	now := c.now()
+	c.failMu.Lock()
+	defer c.failMu.Unlock()
+	if c.failClosed {
+		return false
+	}
+	if last, seen := c.failedAt[repo]; seen && now.Sub(last) < failureWindow {
+		return false
+	}
+	c.failedAt[repo] = now
+	c.failures.Add(1)
+	return true
+}
+
 // noteFailure stores the latest upstream failure of repo for its page, at most
 // once a window and never on the request's path: the write runs in the
 // background with a context detached from the request, and a failure of it is
@@ -150,18 +169,13 @@ func (c *Client) observe(ctx context.Context, ur upstreamRequest, resp *http.Res
 // configured upstream, nothing from the request or the response.
 func (c *Client) noteFailure(ctx context.Context, repo string, remote registry.Remote, kind registry.UpstreamErrorKind, status int) {
 	now := c.now()
-	c.failMu.Lock()
-	if last, seen := c.failedAt[repo]; seen && now.Sub(last) < failureWindow {
-		c.failMu.Unlock()
+	if !c.admitFailure(repo) {
 		return
 	}
-	c.failedAt[repo] = now
-	c.failMu.Unlock()
 
 	e := registry.UpstreamError{OccurredAt: now, Kind: kind, Status: status, Host: recordedHost(remote.UpstreamURL)}
 	// Values stay (the request id the logger reads); cancellation does not.
 	wctx := context.WithoutCancel(ctx)
-	c.failures.Add(1)
 	go func() {
 		defer c.failures.Done()
 		wctx, cancel := context.WithTimeout(wctx, failureWriteTimeout)
@@ -173,5 +187,16 @@ func (c *Client) noteFailure(ctx context.Context, repo string, remote registry.R
 }
 
 // Drain waits for the upstream failure records still being written. Tests call
-// it before reading them back, and a shutdown may call it to lose none.
+// it before reading them back; it leaves the client recording.
 func (c *Client) Drain() { c.failures.Wait() }
+
+// Shutdown stops recording upstream failures and waits for the writes in
+// flight, so none is lost to the database pool closing. Call it after the
+// server has stopped serving requests and before the pool closes. A failure
+// that happens afterwards is skipped.
+func (c *Client) Shutdown() {
+	c.failMu.Lock()
+	c.failClosed = true
+	c.failMu.Unlock()
+	c.failures.Wait()
+}
