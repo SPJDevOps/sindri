@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/spj/sindri/internal/cas"
 	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/evidence"
@@ -48,7 +50,7 @@ func TestAttach_MetadataRoundTripsAndDefaultsToEmpty(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Attach: %v", err)
 			}
-			list, err := svc.List(t.Context(), subject)
+			list, err := svc.List(t.Context(), subject, everyRepo)
 			if err != nil {
 				t.Fatalf("List: %v", err)
 			}
@@ -105,7 +107,7 @@ func TestAttach_InTxErrorRollsBackTheEvidenceRow(t *testing.T) {
 	if seen.ID == "" {
 		t.Error("hook did not receive the inserted evidence")
 	}
-	list, err := svc.List(t.Context(), subject)
+	list, err := svc.List(t.Context(), subject, everyRepo)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -122,7 +124,11 @@ func TestAttach_InTxErrorRollsBackTheEvidenceRow(t *testing.T) {
 	if err != nil || !hooked {
 		t.Fatalf("Attach with a passing hook: %v (hooked=%v)", err, hooked)
 	}
-	if list, _ = svc.List(t.Context(), subject); len(list) != 1 || list[0].ID != ev.ID {
+	if list, _ = svc.List(t.Context(), subject, everyRepo); len(list) != 1 || list[0].ID != ev.ID {
 		t.Errorf("evidence rows after a passing hook = %d, want 1", len(list))
 	}
 }
+
+// everyRepo reads every repository: these tests are about the documents, not
+// about who may see a repository's verifications.
+func everyRepo(context.Context, uuid.UUID) (bool, error) { return true, nil }

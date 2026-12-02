@@ -283,12 +283,20 @@ func (a *api) attachEvidence(w http.ResponseWriter, r *http.Request) {
 	a.writeJSON(w, r, http.StatusCreated, evidenceJSON(ev))
 }
 
+// evidenceReader is the caller's read access to the repositories that
+// Sindri-produced evidence is tied to (ADR 36). Reading a subject is allowed
+// through any repository that holds it; reading a verification is allowed
+// only through the repository it was made in.
+func (a *api) evidenceReader(r *http.Request) evidence.Reader {
+	return evidence.ReadableBy(principal(r), a.reg.GetRepositoryByID, func(err error) bool { return errors.Is(err, registry.ErrNotFound) })
+}
+
 func (a *api) listEvidence(w http.ResponseWriter, r *http.Request) {
 	digest, ok := a.pathDigest(w, r)
 	if !ok || !a.requireSubject(w, r, digest, auth.RoleRead) {
 		return
 	}
-	list, err := a.evidence.List(r.Context(), digest)
+	list, err := a.evidence.List(r.Context(), digest, a.evidenceReader(r))
 	if err != nil {
 		a.writeLifecycleError(w, r, err)
 		return
@@ -305,7 +313,7 @@ func (a *api) getEvidence(w http.ResponseWriter, r *http.Request) {
 	if !ok || !a.requireSubject(w, r, digest, auth.RoleRead) {
 		return
 	}
-	ev, rc, err := a.evidence.Open(r.Context(), digest, chi.URLParam(r, "id"))
+	ev, rc, err := a.evidence.Open(r.Context(), digest, chi.URLParam(r, "id"), a.evidenceReader(r))
 	if err != nil {
 		a.writeLifecycleError(w, r, err)
 		return

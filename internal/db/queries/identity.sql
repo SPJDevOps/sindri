@@ -30,8 +30,8 @@ WHERE digest = $1
 ORDER BY recorded_at, id;
 
 -- name: InsertEvidence :one
-INSERT INTO evidence (subject_digest, type, media_type, blob_digest, metadata, created_by)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO evidence (subject_digest, type, media_type, blob_digest, metadata, created_by, repo_id)
+VALUES ($1, $2, $3, $4, $5, $6, sqlc.narg('repo_id'))
 RETURNING *;
 
 -- name: ListEvidence :many
@@ -45,9 +45,11 @@ SELECT * FROM evidence
 WHERE subject_digest = $1 AND id = $2;
 
 -- name: ListNewestEvidenceByType :many
--- The evidence a presence gate reads: the newest row of each type.
+-- The evidence a presence gate reads: the newest row of each type. A row
+-- verified in another repository (repo_id set) is not this repository's.
 SELECT DISTINCT ON (type) id, type FROM evidence
 WHERE subject_digest = $1
+  AND (repo_id IS NULL OR repo_id = $2)
 ORDER BY type, created_at DESC, id DESC;
 
 -- name: ListNewestSindriScans :many

@@ -142,8 +142,20 @@ type stageOut struct {
 // gateOut writes an evidence gate as a bare string and a scan gate as a
 // `scan` mapping, the spelling the loader reads.
 type gateOut struct {
-	evidence string
-	scan     *scanOut
+	evidence  string
+	scan      *scanOut
+	signature *signatureOut
+}
+
+type signatureOut struct {
+	Identities []identityOut `yaml:"identities,omitempty"`
+	Keys       []string      `yaml:"keys,omitempty"`
+}
+
+type identityOut struct {
+	Issuer        string `yaml:"issuer"`
+	Subject       string `yaml:"subject,omitempty"`
+	SubjectRegExp string `yaml:"subjectRegExp,omitempty"`
 }
 
 type scanOut struct {
@@ -151,6 +163,11 @@ type scanOut struct {
 }
 
 func (g gateOut) MarshalYAML() (any, error) {
+	if g.signature != nil {
+		return struct {
+			Signature signatureOut `yaml:"signature"`
+		}{*g.signature}, nil
+	}
 	if g.scan != nil {
 		return struct {
 			Scan scanOut `yaml:"scan"`
@@ -179,6 +196,14 @@ func MarshalManifests(m *Manifests) ([]byte, error) {
 		for _, st := range m.Lifecycle.Stages {
 			o := stageOut{Name: st.Name}
 			for _, g := range st.Gates {
+				if g.Signature != nil {
+					sig := &signatureOut{Keys: g.Signature.Keys}
+					for _, id := range g.Signature.Identities {
+						sig.Identities = append(sig.Identities, identityOut(id))
+					}
+					o.Gates = append(o.Gates, gateOut{signature: sig})
+					continue
+				}
 				if g.Scan != nil {
 					o.Gates = append(o.Gates, gateOut{scan: &scanOut{MaxSeverity: g.Scan.MaxSeverity}})
 					continue

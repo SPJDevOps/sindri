@@ -2,8 +2,10 @@
 // of promotion and revocation events (invariant I3, ADR 4, ADR 16).
 //
 // Promotion changes state, never location: every operation here reads or
-// appends rows. Nothing in this package touches the CAS, and the integration
-// suite asserts the blob count is unchanged across a promotion sequence.
+// appends rows. Nothing in this package writes to the CAS, and the integration
+// suite asserts the blob count is unchanged across a promotion sequence. The
+// one read of bytes is signature verification, done by sigverify before the
+// promotion's transaction opens (ADR 36).
 package lifecycle
 
 import (
@@ -16,11 +18,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/notify"
+	"github.com/spj/sindri/internal/sigverify"
 )
 
 var (
@@ -136,13 +140,26 @@ const (
 	ActionRevoke Action = "revoke"
 )
 
+// SignatureVerifier verifies the signatures on a subject placed in a
+// repository against a policy. *sigverify.Verifier is the implementation.
+type SignatureVerifier interface {
+	Verify(ctx context.Context, repoID uuid.UUID, subject model.Digest, p sigverify.Policy) (sigverify.Result, error)
+}
+
 // Service reads and appends lifecycle state.
 type Service struct {
 	pool *pgxpool.Pool
 	q    *db.Queries
 	// notifier is optional; nil sends nothing.
 	notifier *notify.Notifier
+	// verifier is optional; nil makes every verifying signature rule refuse.
+	verifier SignatureVerifier
 }
+
+// SetSignatureVerifier lets a stage's `signature` rules verify (ADR 36). Call
+// it before the service takes requests. Without one, a verifying rule refuses
+// every promotion, which is the safe reading of a gate that cannot be checked.
+func (s *Service) SetSignatureVerifier(v SignatureVerifier) { s.verifier = v }
 
 // SetNotifier makes every promotion record its lifecycle.promoted webhook
 // deliveries in the promotion's own transaction (ADR 34). Call it before the
@@ -202,6 +219,16 @@ func (s *Service) change(ctx context.Context, p ChangeParams, action Action) (Ev
 		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
 	}
 
+	// Signatures are verified before the transaction opens: it reads blobs,
+	// and no transaction should wait on the object store (ADR 30, ADR 36).
+	var signed map[string]signatureOutcome
+	if action == ActionApprove {
+		var err error
+		if signed, err = s.verifySignatures(ctx, p); err != nil {
+			return Event{}, err
+		}
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Event{}, fmt.Errorf("beginning %s transaction: %w", action, err)
@@ -221,7 +248,7 @@ func (s *Service) change(ctx context.Context, p ChangeParams, action Action) (Ev
 			return Event{}, fmt.Errorf("%w: %s may promote only into the stages its lifecycle lists, and %s is not one of them",
 				ErrNotPromotable, repo.Name, stage.Name)
 		}
-		evidenceIDs, err = evaluateGates(ctx, q, p.Digest, stage)
+		evidenceIDs, err = evaluateGates(ctx, q, p.Digest, repo.ID, stage, signed)
 		if err != nil {
 			return Event{}, err
 		}
@@ -362,7 +389,7 @@ func resolveTarget(ctx context.Context, q *db.Queries, p ChangeParams) (db.Repos
 // presence rule that lacks its evidence and every severity rule that failed,
 // so one attempt shows everything to fix. Any other failure, including an
 // unreadable stored rule or scan metadata, fails closed.
-func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, stage db.LifecycleStage) ([]uuid.UUID, error) {
+func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, stage db.LifecycleStage, signed map[string]signatureOutcome) ([]uuid.UUID, error) {
 	gates, err := q.ListGatesForStage(ctx, stage.ID)
 	if err != nil {
 		return nil, fmt.Errorf("loading gates for %s: %w", stage.Name, err)
@@ -387,6 +414,9 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, stag
 		loaded bool
 	)
 	for _, rule := range rules {
+		if rule.Signature != nil {
+			continue
+		}
 		if rule.Scan != nil && !loaded {
 			scans, err = q.ListNewestSindriScans(ctx, digest.String())
 			if err != nil {
@@ -395,7 +425,7 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, stag
 			loaded = true
 		}
 		if rule.Scan == nil && newest == nil {
-			rows, err := q.ListNewestEvidenceByType(ctx, digest.String())
+			rows, err := q.ListNewestEvidenceByType(ctx, db.ListNewestEvidenceByTypeParams{SubjectDigest: digest.String(), RepoID: pgtype.UUID{Bytes: repoID, Valid: true}})
 			if err != nil {
 				return nil, fmt.Errorf("loading evidence of %s: %w", digest, err)
 			}
@@ -419,6 +449,17 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, stag
 		}
 	}
 	for _, rule := range rules {
+		if rule.Signature != nil {
+			id, vs, err := recordSignature(ctx, q, digest, repoID, rule, signed)
+			if err != nil {
+				return nil, err
+			}
+			violations = append(violations, vs...)
+			if vs == nil {
+				read(id)
+			}
+			continue
+		}
 		if rule.Scan == nil {
 			id, ok := newest[string(rule.Evidence)]
 			if !ok {

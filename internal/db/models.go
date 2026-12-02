@@ -37,14 +37,15 @@ type DistTagEvent struct {
 }
 
 type Evidence struct {
-	ID            uuid.UUID `json:"id"`
-	SubjectDigest string    `json:"subject_digest"`
-	Type          string    `json:"type"`
-	MediaType     string    `json:"media_type"`
-	BlobDigest    string    `json:"blob_digest"`
-	Metadata      []byte    `json:"metadata"`
-	CreatedAt     time.Time `json:"created_at"`
-	CreatedBy     string    `json:"created_by"`
+	ID            uuid.UUID   `json:"id"`
+	SubjectDigest string      `json:"subject_digest"`
+	Type          string      `json:"type"`
+	MediaType     string      `json:"media_type"`
+	BlobDigest    string      `json:"blob_digest"`
+	Metadata      []byte      `json:"metadata"`
+	CreatedAt     time.Time   `json:"created_at"`
+	CreatedBy     string      `json:"created_by"`
+	RepoID        pgtype.UUID `json:"repo_id"`
 }
 
 type File struct {

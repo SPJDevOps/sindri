@@ -1064,7 +1064,7 @@ func (h *handler) identity(r *http.Request, data *artifactPage, s lifecycle.Subj
 
 	// Metadata only: evidence documents are read through the API, which
 	// authorizes them per subject, never served by the UI.
-	ev, err := h.opts.Evidence.List(ctx, s.Digest)
+	ev, err := h.opts.Evidence.List(ctx, s.Digest, evidence.ReadableBy(principal(r), h.opts.Registry.GetRepositoryByID, isRepoGone))
 	if err != nil {
 		return err
 	}
@@ -1366,3 +1366,6 @@ func stageChoices(data *artifactPage) (promote, revoke string) {
 	}
 	return promote, revoke
 }
+
+// isRepoGone reports a repository lookup that found nothing.
+func isRepoGone(err error) bool { return errors.Is(err, registry.ErrNotFound) }

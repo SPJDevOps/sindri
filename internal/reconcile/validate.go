@@ -201,6 +201,16 @@ func StageSpecs(lc *config.Lifecycle) []lifecycle.StageSpec {
 	for _, st := range lc.Stages {
 		spec := lifecycle.StageSpec{Name: st.Name}
 		for _, g := range st.Gates {
+			if g.Signature != nil {
+				rule := &lifecycle.SignatureRule{Keys: g.Signature.Keys}
+				for _, id := range g.Signature.Identities {
+					rule.Identities = append(rule.Identities, lifecycle.SignatureIdentity{
+						Issuer: id.Issuer, Subject: id.Subject, SubjectRegExp: id.SubjectRegExp,
+					})
+				}
+				spec.Gates = append(spec.Gates, lifecycle.GateRule{Signature: rule})
+				continue
+			}
 			if g.Scan != nil {
 				spec.Gates = append(spec.Gates, lifecycle.GateRule{Scan: &lifecycle.ScanRule{MaxSeverity: lifecycle.Severity(g.Scan.MaxSeverity)}})
 				continue

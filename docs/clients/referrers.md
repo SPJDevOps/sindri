@@ -81,11 +81,11 @@ A long list is paged with a `Link` header, as the tags list is.
 
 ## What to know
 
-- **A referrer is not evidence.** A lifecycle gate that requires a `signature` or an
-  `sbom` reads only what was attached through
-  `POST /api/v1/subjects/{digest}/evidence`. A cosign signature pushed as a referrer is
-  discoverable by cosign and does not satisfy the gate. Sindri does not verify
-  signatures yet.
+- **A referrer is not evidence.** Pushing a signature records nothing. A `signature` gate
+  written as a mapping, with identities or keys, reads the signatures placed in the
+  repository when you promote, verifies them, and only then records `signature` evidence
+  ([Signatures](../signatures.md)). A bare `signature` gate reads only what was attached
+  through `POST /api/v1/subjects/{digest}/evidence`, and a referrer does not satisfy it.
 - **Each repository has its own list.** A list holds the referrers pushed to that
   repository and no others, even when another repository holds the same image.
 - **Hosted repositories only.** A proxy repository answers with an empty list and does

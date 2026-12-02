@@ -32,6 +32,7 @@ Do not substitute these without an ADR.
 | Logging | `log/slog` | Stdlib, structured, no dependency |
 | Metrics | `prometheus/client_golang` | Expected by the target audience |
 | OCI types | `opencontainers/image-spec` | Never hand-roll manifest JSON |
+| Signature verification | `sigstore/sigstore-go` | The verification half of Sigstore, bundles and TUF included; ADR 36 |
 | Auth | `coreos/go-oidc` + `x/oauth2` | Correct token and JWKS handling |
 | Tests | `testcontainers-go` | Real Postgres and MinIO, not fakes |
 | UI | Go templates + htmx, embedded | A Node build would break the single-binary promise |
@@ -100,7 +101,7 @@ loaded trees. `TestReconcile_ShortAndLongFormsProduceIdenticalDatabaseState` com
 database each form produces. A new configuration field is not done until
 `testdata/config/sindri.yaml` and `testdata/manifests/` both use it. The exception is
 server-level settings (`listen`, `storage`, `database`, `log`, `auth`, `worker`,
-`scanning`, `notifications`, `ui`, `publicUrl`): manifests describe repositories and lifecycle, so these have
+`scanning`, `notifications`, `signatures`, `ui`, `publicUrl`): manifests describe repositories and lifecycle, so these have
 no manifest form and appear in `testdata/config/sindri.yaml` only.
 
 The reconciler owns rows with `managed_by = config`, and records which trigger owns

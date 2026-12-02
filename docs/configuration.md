@@ -282,6 +282,22 @@ and goes through the job queue. See [ADR 34](adr/0034-webhook-notifications.md).
 | `maxAttempts` | integer | How many times one delivery is attempted before it is recorded as failed, with the queue's exponential backoff between attempts. Between 1 and 50. | `8` |
 <!-- END GENERATED: notifications -->
 
+### `signatures`
+
+Where signature verification gets its Sigstore trust root. It is a server-level setting
+with no manifest form, because which trust root a server believes is an operator concern.
+The identities and keys a gate accepts are in the `lifecycle` section, and
+[Signatures](signatures.md) explains both. Restart the server to change it.
+
+<!-- BEGIN GENERATED: signatures -->
+<!-- Generated from internal/config by `make reference`. Edit the struct comments, not this table. -->
+
+| Key | Type | Meaning | Default |
+|---|---|---|---|
+| `trustedRoot` | string | Path to a `trusted_root.json`, as written by `cosign trusted-root create` or copied from a Sigstore deployment. Setting it turns network access for verification off: nothing is fetched, which is the setting for an air-gapped install and for a private Sigstore deployment. Empty uses the Sigstore public-good instance through its TUF repository, fetched on the first promotion that needs it, never at startup. | unset |
+| `tufCacheDir` | string | Where the TUF client keeps its metadata between promotions. Empty uses `sindri/sigstore-tuf` under the user's cache directory (`$XDG_CACHE_HOME`, or `~/.cache` on Linux). Cannot be combined with `trustedRoot`, which reads no cache. | unset |
+<!-- END GENERATED: signatures -->
+
 ### `ui`
 
 The read-only web interface under `/ui`. It is a server-level setting with no manifest
@@ -377,12 +393,15 @@ The ordered stages and the evidence each requires.
 |---|---|---|---|
 | `stages` | list | An ordered list. Each entry is a stage name, or a mapping with `name` and `gates`. | no stages |
 | `stages[].name` | string | The stage name, in the mapping spelling. | |
-| `stages[].gates` | list of gates | Rules to promote into the stage, in the mapping spelling. Each entry is an evidence type (a string) or a `scan` mapping. | no gates |
+| `stages[].gates` | list of gates | Rules to promote into the stage, in the mapping spelling. Each entry is an evidence type (a string), a `scan` mapping, or a `signature` mapping. | no gates |
 | `gates` | map of stage to list of gates | A map from a stage name to the rules to promote into it, for example `prod: [sbom, signature, {scan: {maxSeverity: high}}]`. The stage must be declared in `stages`, and a stage's gates are written in one place, not both. | no gates |
 
-A gate is an evidence type, or a `scan` mapping that refuses a subject whose newest
-Sindri scan of any platform holds a finding above a severity ceiling. A stage takes at
-most one `scan` rule.
+A gate is an evidence type, a `scan` mapping that refuses a subject whose newest
+Sindri scan of any platform holds a finding above a severity ceiling, or a `signature`
+mapping that verifies a Sigstore signature on the image. A stage takes at most one `scan`
+rule and one `signature` rule. A bare `signature` (the string) only checks that signature
+evidence is present and logs a deprecation warning at load; the mapping is what verifies
+([Signatures](signatures.md)).
 
 <!-- keys checked against the loader: lifecycle.gates -->
 
@@ -390,6 +409,12 @@ most one `scan` rule.
 |---|---|---|---|
 | `scan` | mapping | A scan rule, written in place of an evidence type. | |
 | `scan.maxSeverity` | string | The ceiling: `critical`, `high`, `medium`, or `low`. `high` refuses only critical findings; an unrated (`UNKNOWN`) finding is refused at every ceiling. | |
+| `signature` | mapping | A signature rule, written in place of an evidence type. Needs at least one identity or key; any one of them matching passes. | |
+| `signature.identities` | list of mappings | Keyless signers the rule accepts. | none |
+| `signature.identities[].issuer` | string | The OIDC issuer in the signing certificate, exact match. Required. | |
+| `signature.identities[].subject` | string | The certificate subject (the signer's identity), exact match. Set this or `subjectRegExp`, not both. | |
+| `signature.identities[].subjectRegExp` | string | A regular expression the whole subject must match; it is anchored at both ends. Set this or `subject`. | |
+| `signature.keys` | list of strings | PEM public keys, as written by `cosign generate-key-pair` to `cosign.pub`. | none |
 
 ```yaml
 lifecycle:
@@ -397,7 +422,10 @@ lifecycle:
   gates:
     prod:
       - sbom
-      - signature
+      - signature:
+          identities:
+            - issuer: https://token.actions.githubusercontent.com
+              subjectRegExp: 'https://github.com/acme/.*/\.github/workflows/release\.yml@refs/tags/.*'
       - scan: {maxSeverity: high}
 ```
 

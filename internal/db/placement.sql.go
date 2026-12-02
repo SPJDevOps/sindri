@@ -1137,6 +1137,54 @@ func (q *Queries) ListManifestChildren(ctx context.Context, parentDigest string)
 	return items, nil
 }
 
+const listNewestReferrers = `-- name: ListNewestReferrers :many
+SELECT ms.referrer_digest
+FROM manifest_subjects ms
+JOIN repository_blobs rb
+  ON rb.repo_id = $1 AND rb.digest = ms.referrer_digest
+JOIN blobs b ON b.digest = ms.referrer_digest
+WHERE ms.subject_digest = $2
+  AND ms.artifact_type = $3::text
+ORDER BY b.created_at DESC, ms.referrer_digest DESC
+LIMIT $4
+`
+
+type ListNewestReferrersParams struct {
+	RepoID        uuid.UUID `json:"repo_id"`
+	SubjectDigest string    `json:"subject_digest"`
+	ArtifactType  string    `json:"artifact_type"`
+	PageLimit     int32     `json:"page_limit"`
+}
+
+// Invariant I2: placed in this repository, as ListReferrers. Newest first (the
+// referrer manifest blob's creation time, then digest), which is the order the
+// signature verifier reads them in, so that a pusher cannot hide a real
+// signature behind older junk.
+func (q *Queries) ListNewestReferrers(ctx context.Context, arg ListNewestReferrersParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listNewestReferrers,
+		arg.RepoID,
+		arg.SubjectDigest,
+		arg.ArtifactType,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var referrer_digest string
+		if err := rows.Scan(&referrer_digest); err != nil {
+			return nil, err
+		}
+		items = append(items, referrer_digest)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPackagesByRepo = `-- name: ListPackagesByRepo :many
 SELECT p.id, p.repo_id, p.normalized_name, p.display_name FROM packages p
 JOIN repositories r ON r.id = p.repo_id

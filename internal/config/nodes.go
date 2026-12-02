@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -245,7 +246,8 @@ func readStrings(c *errs, n *yaml.Node, field string) ([]string, bool) {
 var scanSeverities = []string{"critical", "high", "medium", "low"}
 
 // readGates decodes a stage's gate list. An entry is an evidence type, written
-// as a string, or a `scan: {maxSeverity: ...}` mapping. Both spellings of the
+// as a string, a `scan: {maxSeverity: ...}` mapping, or a
+// `signature: {identities: [...], keys: [...]}` mapping. Both spellings of the
 // lifecycle section read gates through here, so they cannot disagree.
 func readGates(c *errs, n *yaml.Node, field string) []Gate {
 	n = resolveAlias(n)
@@ -254,48 +256,148 @@ func readGates(c *errs, n *yaml.Node, field string) []Gate {
 		return nil
 	}
 	out := make([]Gate, 0, len(n.Content))
-	scans := 0
+	scans, signatures := 0, 0
 	for i, item := range n.Content {
 		f := fmt.Sprintf("%s[%d]", field, i)
 		item = resolveAlias(item)
 		if item.Kind != yaml.MappingNode {
 			if s, ok := readString(c, item, f); ok {
+				if s == string(model.EvidenceSignature) {
+					slog.Warn("a bare signature gate only checks that signature evidence is present; "+
+						"it verifies nothing, and a later release may remove it: write signature: {identities: [...], keys: [...]} to verify (ADR 36)",
+						"field", f, "line", item.Line)
+				}
 				out = append(out, Gate{Evidence: model.EvidenceType(s)})
 			}
 			continue
 		}
-		m, ok := readMapping(c, item, f, "scan")
+		m, ok := readMapping(c, item, f, "scan", "signature")
 		if !ok {
 			continue
 		}
-		if !m.has("scan") {
-			c.add(item.Line, f, "a gate mapping must set scan")
-			continue
+		switch {
+		case m.has("scan") && m.has("signature"):
+			c.add(item.Line, f, "a gate mapping sets scan or signature, not both")
+		case m.has("scan"):
+			g, ok := readScanGate(c, m, f)
+			if !ok {
+				continue
+			}
+			if scans++; scans > 1 {
+				c.add(m.lineOf("scan"), f+".scan", "a stage takes one scan rule")
+				continue
+			}
+			out = append(out, Gate{Scan: g})
+		case m.has("signature"):
+			g, ok := readSignatureGate(c, m, f)
+			if !ok {
+				continue
+			}
+			if signatures++; signatures > 1 {
+				c.add(m.lineOf("signature"), f+".signature", "a stage takes one signature rule")
+				continue
+			}
+			out = append(out, Gate{Signature: g})
+		default:
+			c.add(item.Line, f, "a gate mapping must set scan or signature")
 		}
-		sm, ok := readMapping(c, m.value["scan"], f+".scan", "maxSeverity")
-		if !ok {
-			continue
-		}
-		if !sm.has("maxSeverity") {
-			c.add(m.lineOf("scan"), f+".scan", "must set maxSeverity")
-			continue
-		}
-		sev, ok := readString(c, sm.value["maxSeverity"], f+".scan.maxSeverity")
-		if !ok {
-			continue
-		}
-		if !slices.Contains(scanSeverities, sev) {
-			c.add(sm.lineOf("maxSeverity"), f+".scan.maxSeverity", "unknown severity %q, expected one of: %s", sev, strings.Join(scanSeverities, ", "))
-			continue
-		}
-		scans++
-		if scans > 1 {
-			c.add(m.lineOf("scan"), f+".scan", "a stage takes one scan rule")
-			continue
-		}
-		out = append(out, Gate{Scan: &ScanGate{MaxSeverity: sev}})
 	}
 	return out
+}
+
+func readScanGate(c *errs, m mapping, f string) (*ScanGate, bool) {
+	sm, ok := readMapping(c, m.value["scan"], f+".scan", "maxSeverity")
+	if !ok {
+		return nil, false
+	}
+	if !sm.has("maxSeverity") {
+		c.add(m.lineOf("scan"), f+".scan", "must set maxSeverity")
+		return nil, false
+	}
+	sev, ok := readString(c, sm.value["maxSeverity"], f+".scan.maxSeverity")
+	if !ok {
+		return nil, false
+	}
+	if !slices.Contains(scanSeverities, sev) {
+		c.add(sm.lineOf("maxSeverity"), f+".scan.maxSeverity", "unknown severity %q, expected one of: %s", sev, strings.Join(scanSeverities, ", "))
+		return nil, false
+	}
+	return &ScanGate{MaxSeverity: sev}, true
+}
+
+// readSignatureGate decodes `signature: {identities, keys}` and checks what a
+// loader can without a trust root: that each identity is well formed, that a
+// regular expression compiles, and that each key is a PEM public key (ADR 36).
+func readSignatureGate(c *errs, m mapping, f string) (*SignatureGate, bool) {
+	sf := f + ".signature"
+	sm, ok := readMapping(c, m.value["signature"], sf, "identities", "keys")
+	if !ok {
+		return nil, false
+	}
+	g := &SignatureGate{}
+	good := true
+	if sm.has("identities") {
+		in := resolveAlias(sm.value["identities"])
+		if in.Kind != yaml.SequenceNode {
+			c.add(in.Line, sf+".identities", "expected a list, got %s", kindName(in.Kind))
+			return nil, false
+		}
+		for i, item := range in.Content {
+			idf := fmt.Sprintf("%s.identities[%d]", sf, i)
+			im, ok := readMapping(c, item, idf, "issuer", "subject", "subjectRegExp")
+			if !ok {
+				good = false
+				continue
+			}
+			var id SignatureIdentity
+			for _, kv := range []struct {
+				key string
+				dst *string
+			}{{"issuer", &id.Issuer}, {"subject", &id.Subject}, {"subjectRegExp", &id.SubjectRegExp}} {
+				if !im.has(kv.key) {
+					continue
+				}
+				s, ok := readString(c, im.value[kv.key], idf+"."+kv.key)
+				if !ok {
+					good = false
+					continue
+				}
+				*kv.dst = s
+			}
+			switch {
+			case id.Issuer == "":
+				c.add(item.Line, idf, "must set issuer")
+				good = false
+			case (id.Subject == "") == (id.SubjectRegExp == ""):
+				c.add(item.Line, idf, "must set exactly one of subject and subjectRegExp")
+				good = false
+			case id.SubjectRegExp != "":
+				if _, err := model.AnchoredRegExp(id.SubjectRegExp); err != nil {
+					c.add(im.lineOf("subjectRegExp"), idf+".subjectRegExp", "does not compile: %v", err)
+					good = false
+				}
+			}
+			g.Identities = append(g.Identities, id)
+		}
+	}
+	if sm.has("keys") {
+		keys, ok := readStrings(c, sm.value["keys"], sf+".keys")
+		if !ok {
+			return nil, false
+		}
+		for i, k := range keys {
+			if err := model.ValidatePublicKeyPEM(k); err != nil {
+				c.add(sm.lineOf("keys"), fmt.Sprintf("%s.keys[%d]", sf, i), "%v", err)
+				good = false
+			}
+		}
+		g.Keys = keys
+	}
+	if good && len(g.Identities) == 0 && len(g.Keys) == 0 {
+		c.add(m.lineOf("signature"), sf, "needs at least one identity or key")
+		good = false
+	}
+	return g, good
 }
 
 // readBool decodes a scalar boolean.

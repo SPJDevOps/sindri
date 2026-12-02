@@ -8,6 +8,7 @@
 - [Using pip and twine](clients/pip.md)
 - [Using npm, pnpm, and yarn](clients/npm.md)
 - [Signatures and SBOMs with cosign and oras](clients/referrers.md)
+- [Signatures](signatures.md)
 - [Scanning and the severity gate](scanning.md)
 - [Notifications](notifications.md)
 - [Configuration reference](configuration.md)
@@ -64,3 +65,4 @@
   - [33. What is open stays open, paid work is added beside it, and the CNCF is a goal](adr/0033-open-source-boundary-and-cncf.md)
   - [34. Webhook notifications on a new finding and on a promotion](adr/0034-webhook-notifications.md)
   - [35. A public import API and artifact requests, for air-gapped upstreams](adr/0035-public-import-api-and-artifact-requests.md)
+  - [36. Signature verification at promotion](adr/0036-signature-verification.md)

@@ -42,6 +42,7 @@ type Config struct {
 	Worker        Worker        `yaml:"worker"`
 	Scanning      Scanning      `yaml:"scanning"`
 	Notifications Notifications `yaml:"notifications"`
+	Signatures    Signatures    `yaml:"signatures"`
 	UI            UI            `yaml:"ui"`
 
 	// The origin clients reach this server at, for example
@@ -77,6 +78,7 @@ func Default() Config {
 		Worker:        defaultWorker(),
 		Scanning:      defaultScanning(),
 		Notifications: defaultNotifications(),
+		Signatures:    defaultSignatures(),
 		UI:            defaultUI(),
 	}
 }
@@ -201,6 +203,7 @@ func (c *Config) applyDefaults() {
 	c.Worker.applyDefaults()
 	c.Scanning.applyDefaults()
 	c.Notifications.applyDefaults()
+	c.Signatures.applyDefaults()
 	c.UI.applyDefaults()
 }
 
@@ -216,6 +219,7 @@ func (c *Config) Validate() error {
 		c.Worker.validate,
 		c.Scanning.validate,
 		c.Notifications.validate,
+		c.Signatures.validate,
 		c.UI.validate,
 		c.Credentials.validate,
 	} {

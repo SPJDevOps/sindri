@@ -120,6 +120,7 @@ func scanJobs(t *testing.T, dbURL string) []scanJob {
 }
 
 type evidenceItem struct {
+	ID        string                     `json:"id"`
 	Type      string                     `json:"type"`
 	MediaType string                     `json:"media_type"`
 	CreatedBy string                     `json:"created_by"`

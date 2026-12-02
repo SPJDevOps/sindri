@@ -174,7 +174,7 @@ func (q *Queries) GetCurrentState(ctx context.Context, arg GetCurrentStateParams
 }
 
 const getEvidence = `-- name: GetEvidence :one
-SELECT id, subject_digest, type, media_type, blob_digest, metadata, created_at, created_by FROM evidence
+SELECT id, subject_digest, type, media_type, blob_digest, metadata, created_at, created_by, repo_id FROM evidence
 WHERE subject_digest = $1 AND id = $2
 `
 
@@ -196,6 +196,7 @@ func (q *Queries) GetEvidence(ctx context.Context, arg GetEvidenceParams) (Evide
 		&i.Metadata,
 		&i.CreatedAt,
 		&i.CreatedBy,
+		&i.RepoID,
 	)
 	return i, err
 }
@@ -230,18 +231,19 @@ func (q *Queries) GetSubject(ctx context.Context, digest string) (Subject, error
 }
 
 const insertEvidence = `-- name: InsertEvidence :one
-INSERT INTO evidence (subject_digest, type, media_type, blob_digest, metadata, created_by)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, subject_digest, type, media_type, blob_digest, metadata, created_at, created_by
+INSERT INTO evidence (subject_digest, type, media_type, blob_digest, metadata, created_by, repo_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, subject_digest, type, media_type, blob_digest, metadata, created_at, created_by, repo_id
 `
 
 type InsertEvidenceParams struct {
-	SubjectDigest string `json:"subject_digest"`
-	Type          string `json:"type"`
-	MediaType     string `json:"media_type"`
-	BlobDigest    string `json:"blob_digest"`
-	Metadata      []byte `json:"metadata"`
-	CreatedBy     string `json:"created_by"`
+	SubjectDigest string      `json:"subject_digest"`
+	Type          string      `json:"type"`
+	MediaType     string      `json:"media_type"`
+	BlobDigest    string      `json:"blob_digest"`
+	Metadata      []byte      `json:"metadata"`
+	CreatedBy     string      `json:"created_by"`
+	RepoID        pgtype.UUID `json:"repo_id"`
 }
 
 func (q *Queries) InsertEvidence(ctx context.Context, arg InsertEvidenceParams) (Evidence, error) {
@@ -252,6 +254,7 @@ func (q *Queries) InsertEvidence(ctx context.Context, arg InsertEvidenceParams) 
 		arg.BlobDigest,
 		arg.Metadata,
 		arg.CreatedBy,
+		arg.RepoID,
 	)
 	var i Evidence
 	err := row.Scan(
@@ -263,6 +266,7 @@ func (q *Queries) InsertEvidence(ctx context.Context, arg InsertEvidenceParams) 
 		&i.Metadata,
 		&i.CreatedAt,
 		&i.CreatedBy,
+		&i.RepoID,
 	)
 	return i, err
 }
@@ -529,7 +533,7 @@ func (q *Queries) ListCurrentStates(ctx context.Context, subjectDigest string) (
 }
 
 const listEvidence = `-- name: ListEvidence :many
-SELECT id, subject_digest, type, media_type, blob_digest, metadata, created_at, created_by FROM evidence
+SELECT id, subject_digest, type, media_type, blob_digest, metadata, created_at, created_by, repo_id FROM evidence
 WHERE subject_digest = $1
 ORDER BY created_at, id
 `
@@ -552,6 +556,7 @@ func (q *Queries) ListEvidence(ctx context.Context, subjectDigest string) ([]Evi
 			&i.Metadata,
 			&i.CreatedAt,
 			&i.CreatedBy,
+			&i.RepoID,
 		); err != nil {
 			return nil, err
 		}
@@ -685,17 +690,24 @@ func (q *Queries) ListLifecycleEvents(ctx context.Context, subjectDigest string)
 const listNewestEvidenceByType = `-- name: ListNewestEvidenceByType :many
 SELECT DISTINCT ON (type) id, type FROM evidence
 WHERE subject_digest = $1
+  AND (repo_id IS NULL OR repo_id = $2)
 ORDER BY type, created_at DESC, id DESC
 `
+
+type ListNewestEvidenceByTypeParams struct {
+	SubjectDigest string      `json:"subject_digest"`
+	RepoID        pgtype.UUID `json:"repo_id"`
+}
 
 type ListNewestEvidenceByTypeRow struct {
 	ID   uuid.UUID `json:"id"`
 	Type string    `json:"type"`
 }
 
-// The evidence a presence gate reads: the newest row of each type.
-func (q *Queries) ListNewestEvidenceByType(ctx context.Context, subjectDigest string) ([]ListNewestEvidenceByTypeRow, error) {
-	rows, err := q.db.Query(ctx, listNewestEvidenceByType, subjectDigest)
+// The evidence a presence gate reads: the newest row of each type. A row
+// verified in another repository (repo_id set) is not this repository's.
+func (q *Queries) ListNewestEvidenceByType(ctx context.Context, arg ListNewestEvidenceByTypeParams) ([]ListNewestEvidenceByTypeRow, error) {
+	rows, err := q.db.Query(ctx, listNewestEvidenceByType, arg.SubjectDigest, arg.RepoID)
 	if err != nil {
 		return nil, err
 	}

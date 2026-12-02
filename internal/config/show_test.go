@@ -137,6 +137,8 @@ var plainServerFields = []string{
 	"Notifications.Webhooks[0].Repositories[0]",
 	"Scanning.CacheDir",
 	"Scanning.Trivy",
+	"Signatures.TUFCacheDir",
+	"Signatures.TrustedRoot",
 	"Storage.AccessKeyID",
 	"Storage.Backend",
 	"Storage.Bucket",
