@@ -87,7 +87,11 @@ func verifyKeyless(ctx context.Context, entity verify.SignedEntity, artifact ver
 	for _, id := range p.Identities {
 		var ci verify.CertificateIdentity
 		if id.SubjectRegExp != "" {
-			ci, err = verify.NewShortCertificateIdentity(id.Issuer, "", "", model.AnchoredRegExp(id.SubjectRegExp))
+			var anchored string
+			if anchored, err = model.AnchoredRegExp(id.SubjectRegExp); err != nil {
+				return match{}, fmt.Errorf("the subject expression of the identity for issuer %s: %w", id.Issuer, err)
+			}
+			ci, err = verify.NewShortCertificateIdentity(id.Issuer, "", "", anchored)
 		} else {
 			ci, err = verify.NewShortCertificateIdentity(id.Issuer, "", id.Subject, "")
 		}

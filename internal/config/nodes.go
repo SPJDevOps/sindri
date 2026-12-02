@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -373,7 +372,7 @@ func readSignatureGate(c *errs, m mapping, f string) (*SignatureGate, bool) {
 				c.add(item.Line, idf, "must set exactly one of subject and subjectRegExp")
 				good = false
 			case id.SubjectRegExp != "":
-				if _, err := regexp.Compile(model.AnchoredRegExp(id.SubjectRegExp)); err != nil {
+				if _, err := model.AnchoredRegExp(id.SubjectRegExp); err != nil {
 					c.add(im.lineOf("subjectRegExp"), idf+".subjectRegExp", "does not compile: %v", err)
 					good = false
 				}

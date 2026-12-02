@@ -43,6 +43,7 @@ func TestSignatureGate_Rejects(t *testing.T) {
 		{"IdentityWithoutIssuer", `{signature: {identities: [{subject: a}]}}`, []string{"identities[0]", "issuer"}},
 		{"IdentityWithBothSubjects", `{signature: {identities: [{issuer: i, subject: a, subjectRegExp: b}]}}`, []string{"identities[0]", "exactly one of subject and subjectRegExp"}},
 		{"IdentityWithNeitherSubject", `{signature: {identities: [{issuer: i}]}}`, []string{"identities[0]", "exactly one of subject and subjectRegExp"}},
+		{"RegExpThatEscapesTheAnchorIsRefused", `{signature: {identities: [{issuer: i, subjectRegExp: "x)|(?:.*"}]}}`, []string{"identities[0].subjectRegExp", "does not compile"}},
 		{"RegExpDoesNotCompile", `{signature: {identities: [{issuer: i, subjectRegExp: "("}]}}`, []string{"identities[0].subjectRegExp", "does not compile"}},
 		{"KeyIsNotPEM", `{signature: {keys: [nope]}}`, []string{"keys[0]", "is not PEM"}},
 		{"UnknownField", `{signature: {keys: [x], threshold: 2}}`, []string{`unknown field "threshold"`}},

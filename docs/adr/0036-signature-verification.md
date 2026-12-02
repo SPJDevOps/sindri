@@ -76,8 +76,10 @@ second decision.
 
 6. **The gate.** The verifying form is a mapping in the gates list:
    `signature: {identities: [...], keys: [...]}`. An identity is an OIDC issuer plus
-   either an exact `subject` or a `subjectRegExp`, which is anchored (`^(?:...)$`) so a
-   partial match cannot pass; keys are PEM public keys. Any one identity or key
+   either an exact `subject` or a `subjectRegExp`, which is anchored (`\A(?:...)\z`) so a
+   partial match cannot pass. The expression must compile on its own, and the anchored
+   form is built from its parsed syntax tree rather than by string concatenation, so no
+   expression can close the anchor's group and escape it; keys are PEM public keys. Any one identity or key
    matching passes. It is stored as `{"signature": {...}}`, a third union member beside
    `evidence` and `scan`. A bare `signature` stays presence-only, and the loader logs a
    deprecation warning for it.

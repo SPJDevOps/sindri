@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/spj/sindri/internal/db"
@@ -159,7 +158,7 @@ func (r *SignatureRule) validate() error {
 			return fmt.Errorf("%w: signature.identities[%d] must set exactly one of subject and subject_regexp", ErrInvalidInput, i)
 		}
 		if id.SubjectRegExp != "" {
-			if _, err := regexp.Compile(model.AnchoredRegExp(id.SubjectRegExp)); err != nil {
+			if _, err := model.AnchoredRegExp(id.SubjectRegExp); err != nil {
 				return fmt.Errorf("%w: signature.identities[%d].subject_regexp does not compile: %w", ErrInvalidInput, i, err)
 			}
 		}
