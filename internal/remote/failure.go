@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -23,6 +24,22 @@ const failureWindow = time.Minute
 // failureWriteTimeout bounds the best-effort write. It is detached from the
 // request, which may already be over.
 const failureWriteTimeout = 5 * time.Second
+
+// errUpstreamTimeout is the cause a request's context is cancelled with when
+// the upstream took too long. It is a deadline for errors.Is, but the context
+// itself reports Canceled, which failureOf must not mistake for a caller that
+// went away: withCause recovers it.
+var errUpstreamTimeout = fmt.Errorf("upstream did not answer in time: %w", context.DeadlineExceeded)
+
+// withCause returns the timeout cause when err is only the cancellation that
+// ctx's own timer caused, and err otherwise. A caller that hung up leaves a
+// cause that is not errUpstreamTimeout, so it stays a cancellation.
+func withCause(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), errUpstreamTimeout) {
+		return context.Cause(ctx)
+	}
+	return err
+}
 
 // truncatedError marks a body that ended or broke before it was complete. It
 // prints as its cause, so wrapping an error in it changes no message.
@@ -86,7 +103,7 @@ func recordedHost(upstreamURL string) string {
 // status that is neither success nor a plain not-found.
 func (c *Client) observe(ctx context.Context, ur upstreamRequest, resp *http.Response, err error) {
 	if err != nil {
-		if kind, ok := failureOf(err); ok {
+		if kind, ok := failureOf(withCause(ctx, err)); ok {
 			c.noteFailure(ctx, ur.repo, ur.remote, kind, 0)
 		}
 		return

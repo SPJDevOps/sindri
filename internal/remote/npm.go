@@ -286,9 +286,9 @@ func (c *Client) fetchAndCacheNPMPackument(ctx context.Context, repoName, name s
 	// upstream and a read queued for memory has not been talking to it. A wait ends
 	// with the caller's context, not this one.
 	caller := ctx
-	ctx, cancel := context.WithCancel(caller)
-	defer cancel()
-	timer := time.AfterFunc(c.timeout, cancel)
+	ctx, cancelCause := context.WithCancelCause(caller)
+	defer cancelCause(context.Canceled)
+	timer := time.AfterFunc(c.timeout, func() { cancelCause(errUpstreamTimeout) })
 	defer timer.Stop()
 
 	resp, err := c.do(ctx, upstreamRequest{

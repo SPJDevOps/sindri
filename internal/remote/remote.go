@@ -435,8 +435,9 @@ func sameOrigin(a, b string) bool {
 // The timeout covers the wait for response headers and then each gap between
 // body reads, so a slow but steady large download is not cut off.
 func (c *Client) openStream(ctx context.Context, ur upstreamRequest) (*http.Response, context.Context, context.CancelFunc, *time.Timer, error) {
-	streamCtx, cancel := context.WithCancel(ctx)
-	idle := time.AfterFunc(c.timeout, cancel)
+	streamCtx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(context.Canceled) }
+	idle := time.AfterFunc(c.timeout, func() { cancelCause(errUpstreamTimeout) })
 	resp, err := c.do(streamCtx, ur)
 	if err != nil {
 		idle.Stop()
@@ -469,7 +470,7 @@ func (c *Client) newCachingBody(ctx context.Context, repoName string, remote reg
 		cache:       cache,
 		place:       place,
 		fail: func(err error) {
-			if kind, ok := failureOf(err); ok {
+			if kind, ok := failureOf(withCause(ctx, err)); ok {
 				c.noteFailure(ctx, repoName, remote, kind, 0)
 			}
 		},
