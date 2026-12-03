@@ -423,6 +423,8 @@ func TestHFUpload_ValidateYAMLAcceptsAModelCardAndRefusesBrokenMetadata(t *testi
 		{"BrokenYAML", map[string]string{"content": "---\nlicense: [oops\n---\n", "repoType": "model"}, http.StatusBadRequest, "not valid YAML"},
 		{"ListAtTheRoot", map[string]string{"content": "---\n- a\n---\n", "repoType": "model"}, http.StatusBadRequest, "not a YAML mapping"},
 		{"Space", map[string]string{"content": "", "repoType": "space"}, http.StatusBadRequest, ""},
+		{"BlockOverTheCap", map[string]string{"content": "---\n# " + strings.Repeat("a", maxCardMetadata+10) + "\n---\n", "repoType": "model"}, http.StatusBadRequest, "too large"},
+		{"BodyOverTheCap", map[string]string{"content": strings.Repeat("a", maxCardBody+10), "repoType": "model"}, http.StatusRequestEntityTooLarge, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -433,7 +435,7 @@ func TestHFUpload_ValidateYAMLAcceptsAModelCardAndRefusesBrokenMetadata(t *testi
 			if tc.status == http.StatusOK && !strings.Contains(string(r.body), `"errors":[]`) {
 				t.Errorf("an accepted card answers %s, want empty errors", r.body)
 			}
-			if tc.wantMsg != "" && !strings.Contains(string(r.body), `"errors":[{"message":`) || !strings.Contains(string(r.body), tc.wantMsg) {
+			if tc.wantMsg != "" && (!strings.Contains(string(r.body), `"errors":[{"message":`) || !strings.Contains(string(r.body), tc.wantMsg)) {
 				t.Errorf("a refused card answers %s, want errors naming %q", r.body, tc.wantMsg)
 			}
 		})

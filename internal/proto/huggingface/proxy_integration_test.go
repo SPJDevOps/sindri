@@ -511,3 +511,96 @@ func TestHuggingFace_ThroughAVirtualRepositoryTheFirstMemberWithTheIdSuppliesThe
 		t.Errorf("unknown revision = %d %q, want 404 RevisionNotFound", miss.status, miss.header.Get("X-Error-Code"))
 	}
 }
+
+const (
+	shard1 = "model-00001-of-00002.safetensors"
+	shard2 = "model-00002-of-00002.safetensors"
+	index  = "model.safetensors.index.json"
+)
+
+// shardedBodies are a sharded safetensors model: an index in git, two shards of
+// distinct bytes, and no model.safetensors.
+func shardedBodies() (indexBody, body1, body2 []byte) {
+	indexBody = []byte(`{"metadata":{"total_size":8192},"weight_map":{"a":"` + shard1 + `","b":"` + shard2 + `"}}`)
+	return indexBody, randomBytes(4096, 21), randomBytes(4096, 22)
+}
+
+// readSharded runs the reads vLLM makes of a sharded model, all at once, through
+// the virtual repository, and checks every answer.
+func readSharded(t *testing.T, f *fixture, id string) {
+	t.Helper()
+	indexBody, body1, body2 := shardedBodies()
+	path := func(file string) string { return "/huggingface/" + virtualRepo + "/" + id + "/resolve/main/" + file }
+	type read struct {
+		name, method, file string
+		want               int
+		body               []byte
+	}
+	reads := []read{
+		{"HeadOfTheSingleFileWeights", http.MethodHead, "model.safetensors", http.StatusNotFound, nil},
+		{"Index", http.MethodGet, index, http.StatusOK, indexBody},
+		{"Shard1", http.MethodGet, shard1, http.StatusOK, body1},
+		{"Shard2", http.MethodGet, shard2, http.StatusOK, body2},
+	}
+	results := make([]response, len(reads))
+	var wg sync.WaitGroup
+	for i, rd := range reads {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = f.do(adminToken, rd.method, path(rd.file), nil)
+		}()
+	}
+	wg.Wait()
+	for i, rd := range reads {
+		r := results[i]
+		if r.status != rd.want || r.err != nil {
+			t.Errorf("%s = %d %v, want %d", rd.name, r.status, r.err, rd.want)
+			continue
+		}
+		if rd.want == http.StatusNotFound && r.header.Get("X-Error-Code") != "EntryNotFound" {
+			t.Errorf("%s X-Error-Code = %q, want EntryNotFound", rd.name, r.header.Get("X-Error-Code"))
+		}
+		if rd.body != nil && !bytes.Equal(r.body, rd.body) {
+			t.Errorf("%s returned %d bytes that are not the file", rd.name, len(r.body))
+		}
+	}
+	// A range of a shard, as a loader reading a tensor header makes it.
+	rg := f.get(path(shard1), "Range", "bytes=8-23")
+	if rg.status != http.StatusPartialContent || !bytes.Equal(rg.body, body1[8:24]) || rg.header.Get("Content-Range") != "bytes 8-23/4096" {
+		t.Errorf("Range on shard 1 = %d %q %q", rg.status, rg.body, rg.header.Get("Content-Range"))
+	}
+	if r := f.get(path(shard2), "Range", "bytes=-16"); r.status != http.StatusPartialContent || !bytes.Equal(r.body, body2[4080:]) {
+		t.Errorf("suffix Range on shard 2 = %d", r.status)
+	}
+}
+
+func TestProxyHF_ShardedSafetensorsDownloadConcurrentlyThroughTheVirtualRepository(t *testing.T) {
+	f := newFixture(t, fixtureOptions{})
+	indexBody, body1, body2 := shardedBodies()
+	f.hub.add(model.HFModels, "acme/sharded",
+		hubFile{path: index, body: indexBody},
+		hubFile{path: shard1, body: body1, lfs: true},
+		hubFile{path: shard2, body: body2, lfs: true})
+	f.hub.delay = 200 * time.Millisecond
+
+	readSharded(t, f, "acme/sharded")
+
+	for _, s := range []struct {
+		name string
+		body []byte
+	}{{shard1, body1}, {shard2, body2}} {
+		// One fetch for the whole file; the ranges after it were served from the cache.
+		if n := f.hub.count("cdn GET /xet-bridge-us/" + sha256Hex(s.body)); n != 1 {
+			t.Errorf("upstream fetches of %s = %d, want 1", s.name, n)
+		}
+	}
+}
+
+func TestHostedHF_ShardedSafetensorsDownloadConcurrentlyThroughTheVirtualRepository(t *testing.T) {
+	f := newFixture(t, fixtureOptions{})
+	indexBody, body1, body2 := shardedBodies()
+	f.commit(hostedRepo, "acme/sharded", map[string]string{index: string(indexBody), shard1: string(body1), shard2: string(body2)}, shard1, shard2)
+
+	readSharded(t, f, "acme/sharded")
+}
