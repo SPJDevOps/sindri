@@ -85,7 +85,9 @@ cleanup() {
   docker network rm "${NET}" >/dev/null 2>&1
   docker volume rm "${VOLUME}" >/dev/null 2>&1
   rm -f "${CONFIG}"
-  # vLLM wrote the volume and the seeded cache as root; the volume went above.
+  # vLLM runs as root and wrote into the bind-mounted seeded cache, so those files
+  # are not ours to delete: remove them from a container, then the rest from here.
+  docker run --rm -v "${WORK}:/w" --entrypoint rm "${VLLM_IMAGE}" -rf /w/docrun >/dev/null 2>&1
   rm -rf "${WORK}"
 }
 trap cleanup EXIT
@@ -176,10 +178,13 @@ docker start "${RELAY_OUT}" >/dev/null
 
 echo "== the network is shut: a container on it reaches Sindri's relay and nothing else"
 docker run --rm -i --network "${NET}" --entrypoint python3 "${VLLM_IMAGE}" - <<'PY' || fail "the isolated network is not isolated"
-import socket, urllib.request
+import socket, urllib.error, urllib.request
 for url in ["https://huggingface.co", "https://stats.vllm.ai", "http://1.1.1.1"]:
     try:
         urllib.request.urlopen(url, timeout=6)
+    except urllib.error.HTTPError as e:
+        # An HTTP answer, even an error, means a server was reached.
+        raise SystemExit("reached " + url + " from the isolated network: HTTP " + str(e.code))
     except Exception as e:
         print("  unreachable:", url, type(e).__name__)
     else:
@@ -252,8 +257,8 @@ if [ "\${1:-}" = run ]; then
   args=()
   while [ \$# -gt 0 ]; do
     case "\$1" in
-      -p | --publish) shift ;;
-      -p=* | --publish=*) ;;
+      -p | --publish | --add-host) shift ;;
+      -p=* | --publish=* | --add-host=*) ;;
       *) args+=("\$1") ;;
     esac
     shift
@@ -281,13 +286,16 @@ run_block() { # run_block name [env assignments...]; output to ${DOCRUN}/name.ou
   shift
   local runner=bash
   [ "${name}" = preseed ] && runner="${PY}"
+  # perl's alarm is the portable timeout: macOS has no timeout(1), and the alarm
+  # survives exec. A block that outlives BLOCK_TIMEOUT is killed and fails.
   ( cd "${DOCRUN}" &&
+    perl -e 'alarm shift; exec @ARGV' "${BLOCK_TIMEOUT:-900}" \
     env -i HOME="${WORK}/home" PATH="${WORK}/shim:${VENV_BIN}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
       SINDRI_TOKEN="${SINDRI_TOKEN}" VLLM_IMAGE="${VLLM_IMAGE}" "$@" \
       ${runner} "${DOCRUN}/${name}.txt" > "${DOCRUN}/${name}.out" 2>&1 ) || {
     cat "${DOCRUN}/${name}.out" >&2
     docker logs --tail 60 vllm >&2 2>&1 || true
-    fail "the ${name} block of the page failed"
+    fail "the ${name} block of the page failed or ran past ${BLOCK_TIMEOUT:-900} s"
   }
 }
 mkdir -p "${WORK}/home"
@@ -382,6 +390,7 @@ import sys, yaml
 deployment = list(yaml.safe_load_all(open(sys.argv[1])))
 kinds = [d["kind"] for d in deployment]
 assert kinds == ["ConfigMap", "Secret", "PersistentVolumeClaim", "Deployment"], kinds
+assert deployment[3]["spec"]["strategy"] == {"type": "Recreate"}, "a ReadWriteOnce volume needs the Recreate strategy"
 pod = deployment[3]["spec"]["template"]["spec"]
 init, main = pod["initContainers"][0], pod["containers"][0]
 assert any("secretKeyRef" in e.get("valueFrom", {}) for e in init["env"]), "the init container reads the token from a Secret"

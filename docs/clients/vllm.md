@@ -58,9 +58,12 @@ MODEL="${MODEL:-HuggingFaceTB/SmolLM2-135M-Instruct}"
 VLLM_IMAGE="${VLLM_IMAGE:-vllm/vllm-openai-cpu:v0.34.0}"
 SINDRI_TOKEN="${SINDRI_TOKEN:?set SINDRI_TOKEN to a Sindri token with read access}"
 
+# On Linux, Sindri must listen on an address the Docker bridge can reach, not only on
+# 127.0.0.1, for host.docker.internal to work. Docker Desktop reaches a loopback Sindri.
 docker rm -f vllm >/dev/null 2>&1 || true
 docker run -d --name vllm \
   --security-opt seccomp=unconfined --cap-add SYS_NICE --shm-size=2g \
+  --add-host host.docker.internal:host-gateway \
   -p 8000:8000 \
   -v vllm-models:/root/.cache/huggingface \
   -e HF_ENDPOINT=http://host.docker.internal:8080/huggingface/models \
@@ -70,7 +73,12 @@ docker run -d --name vllm \
   "$VLLM_IMAGE" "$MODEL" --dtype float32 --max-model-len 512 --enforce-eager
 
 # The first start downloads the model through Sindri, which takes about a minute.
-until curl -sf http://localhost:8000/health >/dev/null; do sleep 5; done
+for _ in $(seq 1 120); do
+  curl -sf http://localhost:8000/health >/dev/null && break
+  docker inspect -f '{{.State.Running}}' vllm | grep -q true || { docker logs --tail 50 vllm; exit 1; }
+  sleep 5
+done
+curl -sf http://localhost:8000/health >/dev/null || { echo "vLLM was not healthy after 10 minutes" >&2; docker logs --tail 50 vllm; exit 1; }
 
 curl -sf http://localhost:8000/v1/completions -H 'Content-Type: application/json' \
   -d "{\"model\": \"$MODEL\", \"prompt\": \"The capital of France is\", \"max_tokens\": 8, \"temperature\": 0}"
@@ -153,9 +161,10 @@ from huggingface_hub import HfApi, snapshot_download
 
 model = "HuggingFaceTB/SmolLM2-135M-Instruct"
 commit = HfApi().model_info(model).sha
-# The files vLLM loads: configuration, tokenizer and weights. Nothing else is needed.
+# The files vLLM loads for most models: configuration, tokenizer, chat template, weights.
 print(snapshot_download(model, revision=commit,
-                        allow_patterns=["*.json", "*.txt", "*.safetensors"]))
+                        allow_patterns=["*.json", "*.txt", "*.jinja", "*.model", "*.tiktoken",
+                                        "*.py", "*.safetensors"]))
 print("pin vLLM to --revision", commit)
 ```
 <!-- /vllm:preseed -->
@@ -164,7 +173,8 @@ The same script seeds a volume that vLLM mounts, which is what the init containe
 A cache seeded by commit id is found by vLLM only when it is started with that id as
 `--revision`: without it vLLM looks for the branch `main` in the cache, which a download by
 commit id does not write.
-It asks for the files vLLM loads. A proxy holds only what was fetched through it, and vLLM
+It asks for the files vLLM loads for most models. A model with other file types, such as `.bin` weights, needs
+its patterns added. A proxy holds only what was fetched through it, and vLLM
 fetches the weights as `.safetensors` and never the `onnx/` copies, so a request for every file of a
 model can fail with `502` against a proxy that is cut off. After the proxy's `ttl`, Sindri re-checks a branch name against the Hub, and serves its cached
 answer if the Hub is unreachable. A commit id is never re-checked.
@@ -187,7 +197,12 @@ docker run -d --name vllm \
   -e VLLM_CPU_KVCACHE_SPACE=1 \
   "$VLLM_IMAGE" "$MODEL" --dtype float32 --max-model-len 512 --enforce-eager
 
-until curl -sf http://localhost:8000/health >/dev/null; do sleep 5; done
+for _ in $(seq 1 120); do
+  curl -sf http://localhost:8000/health >/dev/null && break
+  docker inspect -f '{{.State.Running}}' vllm | grep -q true || { docker logs --tail 50 vllm; exit 1; }
+  sleep 5
+done
+curl -sf http://localhost:8000/health >/dev/null || { echo "vLLM was not healthy after 10 minutes" >&2; docker logs --tail 50 vllm; exit 1; }
 
 curl -sf http://localhost:8000/v1/completions -H 'Content-Type: application/json' \
   -d "{\"model\": \"$MODEL\", \"prompt\": \"The capital of France is\", \"max_tokens\": 8, \"temperature\": 0}"
@@ -240,6 +255,8 @@ metadata:
   name: vllm
 spec:
   replicas: 1
+  strategy:
+    type: Recreate   # a ReadWriteOnce volume can be mounted by one Pod at a time
   selector:
     matchLabels:
       app: vllm
@@ -252,7 +269,9 @@ spec:
         - name: seed-cache
           image: vllm/vllm-openai:v0.34.0
           command: ["hf", "download", "acme/smollm2", "--revision", "0123456789abcdef0123456789abcdef01234567",
-                    "--include", "*.json", "--include", "*.txt", "--include", "*.safetensors"]
+                    "--include", "*.json", "--include", "*.txt", "--include", "*.jinja",
+                    "--include", "*.model", "--include", "*.tiktoken", "--include", "*.py",
+                    "--include", "*.safetensors"]
           envFrom:
             - configMapRef:
                 name: vllm-config
@@ -349,7 +368,11 @@ spec:
 ```
 <!-- /vllm:k8s-networkpolicy -->
 
-Adjust the namespace and labels to where your Sindri runs. If you also filter egress at a
+Adjust the namespace and labels to where your Sindri runs. A cluster with NodeLocal DNSCache
+sends DNS to `169.254.20.10` on the node, which the `kube-dns` rule above does not match: add
+`- to: [{ipBlock: {cidr: 169.254.20.10/32}}]` with the same two DNS ports. A Sindri outside the
+cluster, or behind an Ingress, is not a Pod the selectors can name: replace its rule with an
+`ipBlock` for the address clients reach it at, and port 8080 or the Ingress's own port. If you also filter egress at a
 firewall or proxy, these are the hosts a vLLM process may try to reach, from the requests
 observed in vLLM 0.34:
 
