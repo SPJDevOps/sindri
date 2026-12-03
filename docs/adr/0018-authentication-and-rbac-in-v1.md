@@ -53,7 +53,12 @@ default logs a warning.
 holding credentials is never anonymously readable. A configuration that grants
 `anonymous` or `*` is refused at write time. `authenticated` is the widest
 grant. Amended by [ADR 24](0024-npm-packument-and-dist-tags.md): npm's two login
-routes also answer without a credential header.
+routes also answer without a credential header. Amended by
+[ADR 37](0037-hugging-face-protocol.md): the Hugging Face upload byte routes (the LFS
+file and part `PUT`s and the multipart completion, and the Xet CAS routes) do not go
+through the OIDC or machine-token verifier. They are authorized by a Sindri-signed
+URL or token minted after `auth.Authorize` allowed the batch or token request, and
+they only stage hash-checked bytes and place nothing.
 
 **One authorization function.** `auth.Authorize(principal, repository, role)`
 is pure and reads only the repository row, which now carries its access lists.

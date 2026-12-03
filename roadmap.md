@@ -840,9 +840,10 @@ publish is scanned, and promotion is refused above a severity.
 | 13, Nov 16–22 | Pre-announcement hardening ✅ | SIN-116, 73, 75, 81, 82, 84, 85 | v1.5.1 ✅ |
 | 14, Nov 16–22 | Notifications ✅ | SIN-117, 112 | v1.6.0 ✅ |
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
-| 16, Dec 2–13 | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
-| 17, Dec 14–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111 | v1.10.0 |
-| 18, Dec 21–27 | M13 high availability | SIN-71, 133, 134, 113 | v1.11.0 |
+| 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
+| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111 | v1.10.0 |
+| 18–20, Dec 21–Jan 10 | M15 Xet upload | (ticket to file) | v1.11.0 |
+| 21, Jan 11–17 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
 week. Sprint 7 closed early on Nov 6, so Sprint 8 started on Nov 9 and Sprints 9 and 10
@@ -850,7 +851,8 @@ moved up two weeks. Sprint 9 started early on Nov 10, and Sprint 10 on Nov 11. S
 started and closed on Nov 12. Its work shipped as v1.4.0, a minor release because it adds a
 setting, a route, and a metric, so the referrers API moved to v1.5.0. Sprint 12 started
 early on Nov 13 and took two hardening tickets with it, SIN-83 and SIN-86. It shipped as
-v1.5.0 on Nov 13, which completes M11b.
+v1.5.0 on Nov 13, which completes M11b. Sprint 16 started and closed early on Dec 2, so it does
+not overlap Sprint 17, which started on Dec 3.
 
 Sprints 13 to 17 were planned on 2026-11-14. Sprint 13 takes every hardening ticket a
 stranger could hit in the first week: credentials in a proxy's upstream URL shown by the API
@@ -1632,8 +1634,11 @@ to be enough. Notifications were planned here and moved to Sprint 14 (SIN-117), 
 the hardening list to Sprint 13, so that the window holds only what strangers report. Gate: every issue opened by an outside adopter in the window is answered, and the
 ones that block adoption are fixed.
 
-**Order since 2026-12-02:** M15, then M13, then the rest of M14, decided after the
-announcement. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
+**Order since 2026-12-03:** M15 (with Xet upload), then M13, then the rest of M14, decided after the
+announcement. Sprint 17 started early on Dec 3. ADR 37's client spike found that
+`huggingface_hub` 2.x with `hf_xet` installed uploads only through Xet, so v1.10.0 ships
+downloads and LFS upload (with `HF_HUB_DISABLE_XET=1`), and Xet upload, about three weeks
+of work, ships as v1.11.0 in Sprints 18–20, before high availability, which moves to v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
 admission webhook (SIN-40) follows M13.
 
 **M15, Hugging Face as the fourth protocol.** Committed on 2026-11-16: the Hub download
