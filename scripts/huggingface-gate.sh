@@ -350,4 +350,32 @@ curl -fsS -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/cl
   fail "${MODEL} is not served through the virtual repository after the claim was released"
 echo "  the id was deleted, the claim released, and the proxy's model is served again"
 
+echo "== 15. the Python scripts on docs/clients/huggingface.md run as written"
+# Taken from the page between its markers and run unchanged, in an environment
+# without the gate's HF_ variables, so each script must set its own endpoint,
+# token and Xet switch. It runs after step 14 because the download script reads
+# hf-internal-testing/tiny-random-bert through the proxy. The scripts get an
+# unreachable HTTPS proxy, so one that forgot its endpoint cannot quietly reach
+# huggingface.co instead: only Sindri, on localhost, is exempt.
+DOC="${ROOT}/docs/clients/huggingface.md"
+doc_block() {
+  awk -v begin="<!-- hf:$1 -->" -v end="<!-- /hf:$1 -->" \
+    '$0==begin{f=1;next}$0==end{f=0}f' "${DOC}" | sed '1d;$d'
+}
+DOCRUN="${WORK}/docrun"
+mkdir -p "${DOCRUN}/model-dir"
+for name in python-download python-upload; do
+  doc_block "${name}" > "${DOCRUN}/${name}.py"
+  [ -s "${DOCRUN}/${name}.py" ] || fail "docs/clients/huggingface.md has no ${name} block"
+done
+printf '{"model_type": "bert"}\n' > "${DOCRUN}/model-dir/config.json"
+head -c 4096 /dev/urandom > "${DOCRUN}/weights.bin"
+for name in python-download python-upload; do
+  ( cd "${DOCRUN}" &&
+    env -u HF_ENDPOINT -u HF_TOKEN -u HF_HUB_DISABLE_XET HF_HOME="${WORK}/hf-home-docs" \
+      HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=localhost,127.0.0.1 \
+      "${PY}" "${name}.py" > "${name}.out" 2>&1 ) || { cat "${DOCRUN}/${name}.out" >&2; fail "the ${name} script on the docs page failed"; }
+  echo "  ${name}: ok ($(tail -1 "${DOCRUN}/${name}.out"))"
+done
+
 echo "PASS: huggingface gate"

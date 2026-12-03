@@ -1,6 +1,6 @@
 # Using Sindri for Hugging Face models and datasets
 
-<!-- commands checked by: scripts/huggingface-gate.sh -->
+<!-- commands checked by: scripts/huggingface-gate.sh, which runs the two Python scripts below exactly as written -->
 
 Sindri serves the Hugging Face Hub's API at `/huggingface/{repo}/`, so that
 `huggingface_hub`, `transformers` and `datasets` download from it by setting one
@@ -45,17 +45,36 @@ Then use the clients as you would against the Hub:
 hf download hf-internal-testing/tiny-random-bert
 ```
 
+The same from Python, as a script that runs on its own. `huggingface_hub` reads
+`HF_ENDPOINT` once, **when it is imported**, and `transformers` and `datasets` import it, so
+set the variables before the first import, or export them in the shell as above and drop
+those lines:
+
+<!-- hf:python-download -->
 ```python
+import os
+
+# Before any Hugging Face import: the endpoint is read once, at import time.
+os.environ["HF_ENDPOINT"] = "http://localhost:8080/huggingface/models"
+os.environ["HF_TOKEN"] = os.environ["SINDRI_TOKEN"]  # any token with read access
+
+from datasets import load_dataset
 from huggingface_hub import hf_hub_download, snapshot_download
 from transformers import AutoConfig, AutoTokenizer
-from datasets import load_dataset
 
-hf_hub_download("hf-internal-testing/tiny-random-bert", "config.json")
-snapshot_download("hf-internal-testing/tiny-random-bert")
-AutoConfig.from_pretrained("hf-internal-testing/tiny-random-bert")
-AutoTokenizer.from_pretrained("hf-internal-testing/tiny-random-bert")
-load_dataset("nyu-mll/glue", "cola")
+model = "hf-internal-testing/tiny-random-bert"
+print(hf_hub_download(model, "config.json"))
+print(snapshot_download(model))
+print(AutoConfig.from_pretrained(model).model_type)
+print(AutoTokenizer.from_pretrained(model).__class__.__name__)
+print(load_dataset("nyu-mll/glue", "cola")["train"].num_rows)
 ```
+<!-- /hf:python-download -->
+
+Code that only uses `huggingface_hub` can pass the endpoint per call instead of through the
+environment: `HfApi(endpoint=..., token=...)`, or `endpoint=` and `token=` on
+`hf_hub_download` and `snapshot_download`. `transformers` and `datasets` have no such
+argument, so they need the variable.
 
 Models and datasets are separate namespaces in one repository, as on the Hub. A
 revision is a branch, a tag, or a 40-character commit id. Sindri serves every file
@@ -77,15 +96,31 @@ export HF_HUB_DISABLE_XET=1            # required until Xet upload arrives in v1
 hf upload acme/widget ./model-dir
 ```
 
+From Python, as a script that runs on its own. `HF_HUB_DISABLE_XET` is read at import time
+like `HF_ENDPOINT`, so all three go before the import:
+
+<!-- hf:python-upload -->
 ```python
+import os
+
+# Before importing huggingface_hub: these are read once, at import time.
+os.environ["HF_ENDPOINT"] = "http://localhost:8080/huggingface/internal-models"
+os.environ["HF_TOKEN"] = os.environ["SINDRI_TOKEN"]  # a token with write access
+os.environ["HF_HUB_DISABLE_XET"] = "1"  # required until Xet upload arrives in v1.11.0
+
 from huggingface_hub import HfApi
 
 api = HfApi()
 api.create_repo("acme/widget", exist_ok=True)
 api.upload_folder(folder_path="./model-dir", repo_id="acme/widget")
-api.upload_file(path_or_fileobj="weights.bin", path_in_repo="weights.bin", repo_id="acme/widget",
-                parent_commit=api.repo_info("acme/widget").sha)
+
+# Commit on top of the commit you read, or fail with 412 if someone committed since.
+head = api.repo_info("acme/widget").sha
+api.upload_file(path_or_fileobj="weights.bin", path_in_repo="weights.bin",
+                repo_id="acme/widget", parent_commit=head)
+print(api.repo_info("acme/widget").sha)
 ```
+<!-- /hf:python-upload -->
 
 A repository id always has a namespace, `acme/widget`: Sindri answers `400` to a bare name.
 `create_repo` is idempotent, and claims the id and its whole `acme/` organisation, so a proxy
