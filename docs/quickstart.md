@@ -214,7 +214,7 @@ docker compose down -v     # deletes them too
   every key is in the [configuration reference](configuration.md).
 - **Your identity provider.** Point `auth.oidc` at it and set `auth.admins`
   to a group of yours. Then people use their ID token as the password for
-  docker, pip, twine, and npm. See
+  docker, pip, twine, npm, and the Hugging Face client. See
   [ADR 18](adr/0018-authentication-and-rbac-in-v1.md).
 - **More repositories.** Add a proxy of registry.npmjs.org and a virtual
   repository in front of `js`, as

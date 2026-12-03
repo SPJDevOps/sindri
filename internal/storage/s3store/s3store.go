@@ -24,6 +24,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/storage"
 )
@@ -36,6 +38,55 @@ const MinPartSize = 5 << 20
 // part. Parts are held in memory, so this trades memory per concurrent upload
 // against the number of round trips.
 const DefaultPartSize = 8 << 20
+
+// DefaultCopyThreshold is the size above which a staged upload is moved to its
+// content addressed key by a multipart copy. A single CopyObject takes a source
+// of at most 5 GiB, so a larger object, which the Hub's multi gigabyte files are,
+// fails at the very last step of a committed upload. The default stays under the
+// limit with room to spare.
+const DefaultCopyThreshold = 4 << 30
+
+// MaxParts is S3's limit on the parts of one multipart upload. Sizing aims a
+// little under it, so a rounding error or a hint that is a few bytes short never
+// reaches it.
+const (
+	MaxParts    = 10000
+	targetParts = 9000
+	// growEvery is how many parts an upload with no size hint flushes before its
+	// part size doubles, so an unknown size still fits: 8 MiB parts alone stop at
+	// 80 GB, and doubling every 2,000 parts reaches about 480 GB.
+	growEvery = 2000
+)
+
+// partSizeFor is the part size for an upload of hint bytes: the configured size,
+// or larger when that would take more than targetParts parts, in whole MiB. A
+// hint of zero or below keeps the configured size, which is also what an upload
+// of unknown size starts at.
+func partSizeFor(configured int, hint int64) int {
+	if hint <= 0 {
+		return configured
+	}
+	need := (hint + targetParts - 1) / targetParts
+	const mib = 1 << 20
+	need = (need + mib - 1) / mib * mib
+	if need > int64(configured) {
+		// A part is at most 5 GiB, which a 5 TiB object needs only 1,000 of.
+		return int(min(need, 5<<30))
+	}
+	return configured
+}
+
+// DefaultMaxBufferBytes bounds the memory that uploads with large parts may hold
+// at once. A part is buffered whole before it is sent, and a size hint for a huge
+// object makes parts of hundreds of mebibytes, so an upload that sized its parts
+// above largePart takes its part size from this budget, and waits for it when
+// other large uploads hold it. Ordinary uploads never wait.
+const (
+	DefaultMaxBufferBytes = 1 << 30
+	largePart             = 64 << 20
+	// maxPart is S3's largest part.
+	maxPart = 5 << 30
+)
 
 // Config describes how to reach a bucket. Credentials are read from the
 // ambient AWS chain (environment, profile, instance role) unless AccessKeyID
@@ -50,6 +101,13 @@ type Config struct {
 	SecretAccessKey string
 	SessionToken    string
 	PartSize        int
+	// CopyThreshold is the object size above which the commit of a staged upload
+	// copies it in parts of this size. Zero is DefaultCopyThreshold. A test sets
+	// it small to exercise the path with a small object.
+	CopyThreshold int64
+	// MaxBufferBytes is the budget for uploads with parts above 64 MiB. Zero is
+	// DefaultMaxBufferBytes.
+	MaxBufferBytes int64
 }
 
 // Store is an S3 backed BlobStore.
@@ -58,6 +116,11 @@ type Store struct {
 	bucket   string
 	prefix   string
 	partSize int
+	// copyThreshold is Config.CopyThreshold with its default applied.
+	copyThreshold int64
+	// buffers admits uploads with large parts against the memory budget.
+	buffers *semaphore.Weighted
+	budget  int64
 
 	mu      sync.Mutex
 	uploads map[storage.UploadID]*upload
@@ -109,12 +172,29 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("s3store: part size %d is below the %d byte minimum S3 accepts", partSize, MinPartSize)
 	}
 
+	copyThreshold := cfg.CopyThreshold
+	if copyThreshold <= 0 {
+		copyThreshold = DefaultCopyThreshold
+	}
+	if copyThreshold < MinPartSize {
+		return nil, fmt.Errorf("s3store: copy threshold %d is below the %d byte minimum S3 accepts for a part", copyThreshold, MinPartSize)
+	}
+
+	maxBuffer := cfg.MaxBufferBytes
+	if maxBuffer <= 0 {
+		maxBuffer = DefaultMaxBufferBytes
+	}
+
 	return &Store{
 		client:   client,
 		bucket:   cfg.Bucket,
 		prefix:   strings.Trim(cfg.Prefix, "/"),
 		partSize: partSize,
 		uploads:  make(map[storage.UploadID]*upload),
+
+		copyThreshold: copyThreshold,
+		buffers:       semaphore.NewWeighted(maxBuffer),
+		budget:        maxBuffer,
 	}, nil
 }
 

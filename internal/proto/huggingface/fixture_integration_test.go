@@ -47,6 +47,11 @@ const (
 	adminToken    = "admin"
 	readerToken   = "reader"
 	outsiderToken = "outsider"
+	// writerToken may write hostedRepo and read nothing else; otherToken writes
+	// otherRepo, which is another tenant's.
+	writerToken = "writer"
+	otherToken  = "other"
+	otherRepo   = "hf-tenant-b"
 
 	// hubToken is the credential the proxy sends to the stub Hub.
 	hubToken = "hub-secret-token"
@@ -80,14 +85,24 @@ type fixture struct {
 }
 
 type fakeClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu    sync.Mutex
+	t     time.Time
+	calls int
 }
 
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.calls++
 	return c.t
+}
+
+// Calls is how many times the clock has been read, which is how a test knows a
+// request has reached the code that checks a URL's expiry.
+func (c *fakeClock) Calls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
 }
 
 func (c *fakeClock) Advance(d time.Duration) {
@@ -104,6 +119,14 @@ type fixtureOptions struct {
 	tracer pgx.QueryTracer
 	// followerWait is how long a follower waits for another request's fill.
 	followerWait time.Duration
+	// chunkSize is the part size of a multipart upload.
+	chunkSize int64
+	// blobs replaces the in-memory store, for the tests that need a real backend.
+	blobs storage.BlobStore
+	// logs, when set, receives everything the server and the adapter log.
+	logs io.Writer
+	// noPublicURL leaves publicUrl unset.
+	noPublicURL bool
 }
 
 // countingStore counts the whole-blob reads of a store, by digest.
@@ -149,7 +172,11 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 	} else {
 		database = testsupport.MigratedDB(t)
 	}
-	blobs := &countingStore{BlobStore: memstore.New(), gets: map[string]int{}}
+	var backend storage.BlobStore = memstore.New()
+	if opts.blobs != nil {
+		backend = opts.blobs
+	}
+	blobs := &countingStore{BlobStore: backend, gets: map[string]int{}}
 	store := cas.New(blobs, cas.WithReserver(db.NewBlobReserver(database, "memory")))
 	reg := registry.New(database, store, "memory")
 	clock := &fakeClock{t: time.Now()}
@@ -170,27 +197,45 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 		adminToken:    {Subject: "bootstrap", Kind: auth.KindBootstrap, Admin: true},
 		readerToken:   {Subject: "token:reader", Kind: auth.KindMachine, Token: &auth.TokenScope{Repository: hostedRepo, Role: auth.RoleRead}},
 		outsiderToken: {Subject: "token:outsider", Kind: auth.KindMachine, Token: &auth.TokenScope{Repository: "elsewhere", Role: auth.RoleWrite}},
+		writerToken:   {Subject: "token:writer", Kind: auth.KindMachine, Token: &auth.TokenScope{Repository: hostedRepo, Role: auth.RoleWrite}},
+		otherToken:    {Subject: "token:other", Kind: auth.KindMachine, Token: &auth.TokenScope{Repository: otherRepo, Role: auth.RoleWrite}},
+	}
+	// The server's address is known before it starts, so the handler can be given
+	// the publicUrl a deployment sets.
+	ts := httptest.NewUnstartedServer(nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if opts.logs != nil {
+		logger = slog.New(slog.NewTextHandler(opts.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	publicURL := "http://" + ts.Listener.Addr().String()
+	if opts.noPublicURL {
+		publicURL = ""
 	}
 	srv, err := server.New(server.Options{
-		Address:     "127.0.0.1:0",
-		Database:    database,
-		Blobs:       blobs,
-		HuggingFace: Handler(Options{Resolver: resolver, Auth: principals}),
-		OCI:         oci.Handler(oci.Options{Resolver: resolver, CAS: store, Auth: principals}),
+		Address:  "127.0.0.1:0",
+		Database: database,
+		Blobs:    blobs,
+		HuggingFace: Handler(Options{
+			Resolver: resolver, Auth: principals, PublicURL: publicURL,
+			Now: clock.Now, ChunkSize: opts.chunkSize, Logger: logger, RequestID: server.RequestIDFromContext,
+		}),
+		OCI: oci.Handler(oci.Options{Resolver: resolver, CAS: store, Auth: principals}),
 		API: api.Handler(api.Options{
 			Registry: reg, Auth: principals, Lifecycle: lc, Evidence: ev,
 		}),
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
-	ts := httptest.NewServer(srv.Handler())
+	ts.Config.Handler = srv.Handler()
+	ts.Start()
 	t.Cleanup(ts.Close)
 	t.Cleanup(rem.Drain)
 
 	f := &fixture{t: t, ts: ts, reg: reg, data: database, cas: store, lc: lc, ev: ev, blobs: blobs, hub: hub, clock: clock, now: clock.Now}
 	f.create(registry.CreateRepositoryParams{Name: hostedRepo, Type: model.RepoTypeHosted})
+	f.create(registry.CreateRepositoryParams{Name: otherRepo, Type: model.RepoTypeHosted})
 	f.create(registry.CreateRepositoryParams{
 		Name: proxyRepo, Type: model.RepoTypeProxy, UpstreamURL: hub.hub.URL, CredentialsRef: "hub-cred",
 		TTLSeconds: 3600, NegativeTTL: 300,

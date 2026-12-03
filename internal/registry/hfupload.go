@@ -1,0 +1,760 @@
+package registry
+
+// Hosted Hugging Face upload, the registry half (ADR 37 decisions 7 and 9): the
+// keys that sign upload URLs, the staging of verified bytes, and creating or
+// removing a repository id. The adapter decides who may do what; this file
+// stores bytes and rows the way the invariants need.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/spj/sindri/internal/cas"
+	"github.com/spj/sindri/internal/db"
+	"github.com/spj/sindri/internal/model"
+	"github.com/spj/sindri/internal/storage"
+)
+
+const (
+	// HFMaxURLLifetime is the longest a signed upload URL can live. The adapter
+	// scales a URL's life with the object's size and never past this.
+	HFMaxURLLifetime = 7 * 24 * time.Hour
+	// HFKeyOverlap is how long a superseded signing key stays valid: longer than
+	// any URL signed with it can live, so rotating never fails an upload in
+	// flight.
+	HFKeyOverlap = HFMaxURLLifetime + 24*time.Hour
+	// HFKeyRotateEvery is the interval of the worker's rotation schedule.
+	HFKeyRotateEvery = 30 * 24 * time.Hour
+	// HFKeyRotateAfter is the age a key must reach before a scheduled run replaces
+	// it. It is a little under the interval, so a run that comes a moment early is
+	// not skipped for a whole interval.
+	HFKeyRotateAfter = 25 * 24 * time.Hour
+	// HFStagedBlobTTL is how long a verified upload waits for its commit.
+	HFStagedBlobTTL = 24 * time.Hour
+
+	hfSigningKeyBytes = 32
+)
+
+var (
+	// ErrHFNotStaged means a commit or completion needs bytes that this actor did
+	// not stage for this repository, or whose staging expired or whose blob the
+	// collector took. The client uploads them again.
+	ErrHFNotStaged = errors.New("upload is not staged for this repository")
+
+	// ErrHFPartsMismatch means a completion named parts that are not the ones
+	// stored: a missing part, an extra one, or an etag that is not the part's.
+	ErrHFPartsMismatch = errors.New("parts do not match the stored parts")
+)
+
+// HFSigningKey is one key that signs or verifies upload URLs.
+type HFSigningKey struct {
+	ID        string
+	Secret    []byte
+	CreatedAt time.Time
+}
+
+// HFSigningKeys returns every key verification accepts, the one that signs
+// first. It creates the first key when there is none, under a lock, so replicas
+// starting together agree on it.
+func (r *Registry) HFSigningKeys(ctx context.Context) ([]HFSigningKey, error) {
+	keys, err := r.listHFSigningKeys(ctx, r.q)
+	if err != nil || len(keys) > 0 {
+		return keys, err
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("beginning signing key creation: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	if err := q.LockHFSigningKeys(ctx); err != nil {
+		return nil, fmt.Errorf("locking the signing keys: %w", err)
+	}
+	// Another replica may have created it while this one waited for the lock.
+	if keys, err = r.listHFSigningKeys(ctx, q); err != nil || len(keys) > 0 {
+		return keys, err
+	}
+	if err := insertHFSigningKey(ctx, q); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing the first signing key: %w", err)
+	}
+	return r.listHFSigningKeys(ctx, r.q)
+}
+
+func (r *Registry) listHFSigningKeys(ctx context.Context, q *db.Queries) ([]HFSigningKey, error) {
+	rows, err := q.ListHFSigningKeys(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing signing keys: %w", err)
+	}
+	out := make([]HFSigningKey, len(rows))
+	for i, row := range rows {
+		out[i] = HFSigningKey{ID: row.ID, Secret: row.Secret, CreatedAt: row.CreatedAt}
+	}
+	return out, nil
+}
+
+func insertHFSigningKey(ctx context.Context, q *db.Queries) error {
+	secret := make([]byte, hfSigningKeyBytes)
+	id := make([]byte, 6)
+	if _, err := rand.Read(secret); err != nil {
+		return fmt.Errorf("generating a signing key: %w", err)
+	}
+	if _, err := rand.Read(id); err != nil {
+		return fmt.Errorf("generating a signing key id: %w", err)
+	}
+	if err := q.InsertHFSigningKey(ctx, db.InsertHFSigningKeyParams{ID: hex.EncodeToString(id), Secret: secret}); err != nil {
+		return fmt.Errorf("storing a signing key: %w", err)
+	}
+	return nil
+}
+
+// HFRotation is what a rotation did.
+type HFRotation struct {
+	// KeyID is the key that signs now.
+	KeyID string
+	// Rotated says a new key was made. A scheduled run that finds the current key
+	// young leaves it, and says so.
+	Rotated bool
+	// Removed counts the superseded keys whose overlap had passed.
+	Removed int64
+	// Keys is how many keys verification accepts afterwards.
+	Keys int
+}
+
+// RotateHFSigningKey adds a key and makes it current, and removes keys that were
+// superseded longer ago than HFKeyOverlap. With force false it does nothing
+// unless the current key is at least minAge old, which is how the worker's
+// schedule asks; an administrator forces. The overlap is what keeps a URL signed
+// with the previous key valid until it expires (ADR 37 decision 7).
+func (r *Registry) RotateHFSigningKey(ctx context.Context, force bool, minAge time.Duration) (HFRotation, error) {
+	return r.rotateHFSigningKey(ctx, force, minAge, false)
+}
+
+// RevokeAndRotateHFSigningKey is a forced rotation that also deletes every
+// earlier key at once, for a key that leaked: URLs signed with any of them stop
+// verifying, and the uploads that held them start again.
+func (r *Registry) RevokeAndRotateHFSigningKey(ctx context.Context) (HFRotation, error) {
+	return r.rotateHFSigningKey(ctx, true, 0, true)
+}
+
+func (r *Registry) rotateHFSigningKey(ctx context.Context, force bool, minAge time.Duration, revoke bool) (HFRotation, error) {
+	if _, err := r.HFSigningKeys(ctx); err != nil {
+		return HFRotation{}, err
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return HFRotation{}, fmt.Errorf("beginning rotation: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	if err := q.LockHFSigningKeys(ctx); err != nil {
+		return HFRotation{}, fmt.Errorf("locking the signing keys: %w", err)
+	}
+	keys, err := r.listHFSigningKeys(ctx, q)
+	if err != nil {
+		return HFRotation{}, err
+	}
+	rotated := force || len(keys) == 0 || time.Since(keys[0].CreatedAt) >= minAge
+	if rotated {
+		if err := insertHFSigningKey(ctx, q); err != nil {
+			return HFRotation{}, err
+		}
+	}
+	removed, err := q.DeleteSupersededHFSigningKeys(ctx, int64(HFKeyOverlap/time.Second))
+	if err != nil {
+		return HFRotation{}, fmt.Errorf("removing superseded signing keys: %w", err)
+	}
+	if revoke {
+		newest, err := r.listHFSigningKeys(ctx, q)
+		if err != nil {
+			return HFRotation{}, err
+		}
+		gone, err := q.DeleteOtherHFSigningKeys(ctx, newest[0].ID)
+		if err != nil {
+			return HFRotation{}, fmt.Errorf("revoking earlier signing keys: %w", err)
+		}
+		removed += gone
+	}
+	if keys, err = r.listHFSigningKeys(ctx, q); err != nil {
+		return HFRotation{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return HFRotation{}, fmt.Errorf("committing rotation: %w", err)
+	}
+	return HFRotation{KeyID: keys[0].ID, Rotated: rotated, Removed: removed, Keys: len(keys)}, nil
+}
+
+// hostedHFRepo returns a hosted Hugging Face repository, or ErrNotFound,
+// ErrWrongProtocol, or ErrReadOnly for a proxy or a virtual one.
+func (r *Registry) hostedHFRepo(ctx context.Context, name string) (db.Repository, error) {
+	repo, err := r.requireHFRepo(ctx, r.q, name)
+	if err != nil {
+		return db.Repository{}, err
+	}
+	if repo.Type != string(model.RepoTypeHosted) {
+		return db.Repository{}, fmt.Errorf("%w: %s is %s", ErrReadOnly, name, repo.Type)
+	}
+	return repo, nil
+}
+
+// StageHFBlobParams describes one object arriving by a single PUT.
+type StageHFBlobParams struct {
+	Repo  string
+	Actor string
+	// Oid and Size are what the signed URL was minted for. The bytes must hash to
+	// Oid and be Size long.
+	Oid  model.Digest
+	Size int64
+	Body io.Reader
+	// Expires is when the staging lapses if no commit consumes it.
+	Expires time.Time
+}
+
+// StageHFBlob streams the object through the CAS, hashing it, and records a
+// staged blob for (repository, actor). It never trusts the oid: the bytes are
+// hashed even when a blob of that digest already exists, because a caller who
+// only knew the oid must not get it staged by sending anything else. A mismatch
+// is cas.ErrDigestMismatch or cas.ErrSizeMismatch and stores nothing under the
+// claimed digest. Staging places nothing: only an authorized commit does (I2).
+func (r *Registry) StageHFBlob(ctx context.Context, p StageHFBlobParams) error {
+	repo, err := r.hostedHFRepo(ctx, p.Repo)
+	if err != nil {
+		return err
+	}
+	info, err := r.putVerified(ctx, p.Body, p.Oid, p.Size)
+	if err != nil {
+		return err
+	}
+	return r.stageHFRow(ctx, repo, p.Actor, info, p.Expires)
+}
+
+// putVerified appends body to a staged upload and commits it only if it is
+// size bytes hashing to expected (a zero expected is only a size check).
+func (r *Registry) putVerified(ctx context.Context, body io.Reader, expected model.Digest, size int64) (storage.BlobInfo, error) {
+	up, err := r.cas.NewUpload(storage.WithSizeHint(ctx, size))
+	if err != nil {
+		return storage.BlobInfo{}, fmt.Errorf("opening a staged upload: %w", err)
+	}
+	// One byte more than claimed, so a body that is too long fails the size check
+	// and not just a read that stops early.
+	if _, err := up.Append(ctx, io.LimitReader(body, size+1)); err != nil {
+		_ = up.Abort(context.WithoutCancel(ctx))
+		return storage.BlobInfo{}, fmt.Errorf("staging bytes: %w", err)
+	}
+	info, err := up.Commit(ctx, expected, size)
+	if err != nil {
+		return storage.BlobInfo{}, err
+	}
+	return info, nil
+}
+
+func (r *Registry) stageHFRow(ctx context.Context, repo db.Repository, actor string, info storage.BlobInfo, expires time.Time) error {
+	if err := r.q.UpsertHFStagedBlob(ctx, db.UpsertHFStagedBlobParams{
+		RepoID: repo.ID, BlobDigest: info.Digest.String(), Size: info.Size, Actor: actor, ExpiresAt: expires,
+	}); err != nil {
+		return fmt.Errorf("recording the staged blob %s: %w", info.Digest, err)
+	}
+	return nil
+}
+
+// StageHFPartParams describes one part of a multipart upload.
+type StageHFPartParams struct {
+	Repo   string
+	Actor  string
+	Oid    model.Digest
+	Number int
+	// Size is the length this part must have, which the adapter derives from the
+	// signed size and the chunk size.
+	Size    int64
+	Body    io.Reader
+	Expires time.Time
+}
+
+// StageHFPart stores one part as a blob of its own, recorded under the staging
+// scope (repository and actor), the oid and the part number, and returns the
+// part's digest, which is its etag. It is a separate object so a completion on
+// any replica finds it (ADR 37 decision 9). The row, not the blob, is what keeps
+// it from the collector until the upload completes or expires.
+func (r *Registry) StageHFPart(ctx context.Context, p StageHFPartParams) (model.Digest, error) {
+	repo, err := r.hostedHFRepo(ctx, p.Repo)
+	if err != nil {
+		return model.Digest{}, err
+	}
+	info, err := r.putVerified(ctx, p.Body, model.Digest{}, p.Size)
+	if err != nil {
+		return model.Digest{}, err
+	}
+	if err := r.q.UpsertHFStagedPart(ctx, db.UpsertHFStagedPartParams{
+		RepoID: repo.ID, Actor: p.Actor, Oid: p.Oid.String(), PartNumber: int32(p.Number), //nolint:gosec // G115: the adapter bounds the part number by the S3 limit of 10000
+		BlobDigest: info.Digest.String(), Size: info.Size, ExpiresAt: p.Expires,
+	}); err != nil {
+		return model.Digest{}, fmt.Errorf("recording part %d of %s: %w", p.Number, p.Oid, err)
+	}
+	return info.Digest, nil
+}
+
+// HFPartRef is a part as a completion names it.
+type HFPartRef struct {
+	Number int
+	ETag   string
+}
+
+// CompleteHFUploadParams describes a completion.
+type CompleteHFUploadParams struct {
+	Repo  string
+	Actor string
+	Oid   model.Digest
+	Size  int64
+	// Parts is what the client sent, and WantParts how many there must be.
+	Parts     []HFPartRef
+	WantParts int
+	// Expires is when the staged blob lapses if no commit consumes it.
+	Expires time.Time
+}
+
+// CompleteHFUpload checks the named parts against the stored ones, then reads
+// them in order through the CAS, hashing the whole, and refuses unless the
+// sha256 is the oid and the length the size. Only then is the object a blob and
+// a staged blob recorded. The parts' rows are deleted; their blobs are the
+// garbage collector's. It reads the data a second time, which is what lets a
+// part arrive on one replica and the completion on another.
+func (r *Registry) CompleteHFUpload(ctx context.Context, p CompleteHFUploadParams) error {
+	repo, err := r.hostedHFRepo(ctx, p.Repo)
+	if err != nil {
+		return err
+	}
+	// One completion of an object at a time. A client whose proxy gave up on the
+	// first retries, waits here for it, and then finds the object staged below.
+	unlock, err := r.lockCompletion(ctx, repo.ID.String()+"/"+p.Actor+"/"+p.Oid.String())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	stored, err := r.q.ListHFStagedParts(ctx, db.ListHFStagedPartsParams{RepoID: repo.ID, Actor: p.Actor, Oid: p.Oid.String()})
+	if err != nil {
+		return fmt.Errorf("listing the parts of %s: %w", p.Oid, err)
+	}
+	if len(stored) == 0 {
+		// A completion sent again after its answer was lost: the parts are gone
+		// because the first one finished, and the object is staged.
+		if size, err := r.q.GetHFStagedBlob(ctx, db.GetHFStagedBlobParams{RepoID: repo.ID, BlobDigest: p.Oid.String(), Actor: p.Actor}); err == nil && size == p.Size {
+			return nil
+		}
+	}
+	if len(p.Parts) != p.WantParts || len(stored) != p.WantParts {
+		return fmt.Errorf("%w: %d parts named, %d stored, %d expected", ErrHFPartsMismatch, len(p.Parts), len(stored), p.WantParts)
+	}
+	digests := make([]model.Digest, len(stored))
+	var total int64
+	for i, part := range stored {
+		if int(part.PartNumber) != i+1 || p.Parts[i].Number != i+1 {
+			return fmt.Errorf("%w: parts are not numbered 1 to %d", ErrHFPartsMismatch, p.WantParts)
+		}
+		d, err := model.ParseDigest(part.BlobDigest)
+		if err != nil {
+			return fmt.Errorf("stored part digest %q: %w", part.BlobDigest, err)
+		}
+		if got := strings.Trim(p.Parts[i].ETag, `"`); got != d.Hex() && got != d.String() {
+			return fmt.Errorf("%w: part %d has another etag than the one it was given", ErrHFPartsMismatch, i+1)
+		}
+		digests[i] = d
+		total += part.Size
+		// The write intent, before the bytes are relied on (ADR 19). A part whose
+		// blob row is gone was collected: the client uploads again.
+		n, err := r.q.TouchBlob(ctx, d.String())
+		if err != nil {
+			return fmt.Errorf("touching part %d: %w", i+1, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: part %d is gone", ErrHFNotStaged, i+1)
+		}
+	}
+	if total != p.Size {
+		return fmt.Errorf("%w: the parts hold %d bytes, not %d", cas.ErrSizeMismatch, total, p.Size)
+	}
+
+	reader := &partsReader{ctx: ctx, cas: r.cas, digests: digests}
+	defer reader.close()
+	info, err := r.putVerified(ctx, reader, p.Oid, p.Size)
+	if err != nil {
+		if errors.Is(err, cas.ErrDigestMismatch) || errors.Is(err, cas.ErrSizeMismatch) {
+			// The parts cannot make this object: drop them so the collector can
+			// reclaim their bytes, and the client starts again.
+			_ = r.q.DeleteHFStagedParts(context.WithoutCancel(ctx), db.DeleteHFStagedPartsParams{RepoID: repo.ID, Actor: p.Actor, Oid: p.Oid.String()})
+		}
+		if errors.Is(err, storage.ErrNotFound) {
+			return fmt.Errorf("%w: a part is gone", ErrHFNotStaged)
+		}
+		return err
+	}
+	if err := r.stageHFRow(ctx, repo, p.Actor, info, p.Expires); err != nil {
+		return err
+	}
+	if err := r.q.DeleteHFStagedParts(ctx, db.DeleteHFStagedPartsParams{RepoID: repo.ID, Actor: p.Actor, Oid: p.Oid.String()}); err != nil {
+		return fmt.Errorf("removing the parts of %s: %w", p.Oid, err)
+	}
+	return nil
+}
+
+// lockCompletion takes a session advisory lock for key, on a connection held
+// until the returned function runs.
+func (r *Registry) lockCompletion(ctx context.Context, key string) (func(), error) {
+	conn, err := r.pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquiring a connection for the completion lock: %w", err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, key); err != nil {
+		conn.Release()
+		return nil, fmt.Errorf("locking the completion: %w", err)
+	}
+	return func() {
+		// A cancelled context must not leave the lock held on a pooled connection.
+		if _, err := conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key); err != nil {
+			conn.Conn().Close(context.WithoutCancel(ctx)) //nolint:errcheck // the lock dies with the connection
+		}
+		conn.Release()
+	}, nil
+}
+
+// partsReader reads stored parts back to back.
+type partsReader struct {
+	ctx     context.Context //nolint:containedctx // an io.Reader has no context argument; this one lives for one completion
+	cas     *cas.Store
+	digests []model.Digest
+	cur     io.ReadCloser
+}
+
+func (p *partsReader) Read(b []byte) (int, error) {
+	for {
+		if p.cur == nil {
+			if len(p.digests) == 0 {
+				return 0, io.EOF
+			}
+			rc, err := p.cas.Get(p.ctx, p.digests[0])
+			if err != nil {
+				return 0, fmt.Errorf("reading part %s: %w", p.digests[0], err)
+			}
+			p.cur, p.digests = rc, p.digests[1:]
+		}
+		n, err := p.cur.Read(b)
+		if errors.Is(err, io.EOF) {
+			_ = p.cur.Close()
+			p.cur = nil
+			if n > 0 {
+				return n, nil
+			}
+			continue
+		}
+		return n, err
+	}
+}
+
+func (p *partsReader) close() {
+	if p.cur != nil {
+		_ = p.cur.Close()
+	}
+}
+
+// HFBlobStaged reports whether this actor staged the blob for this repository,
+// unexpired, and its size. It is half of the rule that lets a commit name an
+// lfsFile (ADR 37 decision 9): the other half is a placement the caller can read.
+func (r *Registry) HFBlobStaged(ctx context.Context, repoName, actor string, digest model.Digest) (size int64, staged bool, err error) {
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return 0, false, err
+	}
+	size, err = r.q.GetHFStagedBlob(ctx, db.GetHFStagedBlobParams{RepoID: repo.ID, BlobDigest: digest.String(), Actor: actor})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("reading the staged blob %s: %w", digest, err)
+	}
+	return size, true, nil
+}
+
+// HFBlobsStaged is HFBlobStaged for several digests in one query: the size of
+// each that this actor staged for this repository, unexpired.
+func (r *Registry) HFBlobsStaged(ctx context.Context, repoName, actor string, digests []model.Digest) (map[model.Digest]int64, error) {
+	out := map[model.Digest]int64{}
+	if len(digests) == 0 {
+		return out, nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return nil, err
+	}
+	ds := make([]string, len(digests))
+	for i, d := range digests {
+		ds[i] = d.String()
+	}
+	rows, err := r.q.ListHFStagedBlobs(ctx, db.ListHFStagedBlobsParams{RepoID: repo.ID, Actor: actor, Digests: ds})
+	if err != nil {
+		return nil, fmt.Errorf("reading staged blobs: %w", err)
+	}
+	for _, row := range rows {
+		d, err := model.ParseDigest(row.BlobDigest)
+		if err != nil {
+			return nil, fmt.Errorf("stored digest %q: %w", row.BlobDigest, err)
+		}
+		out[d] = row.Size
+	}
+	return out, nil
+}
+
+// BlobSize is the recorded size of a blob, and whether a row exists. It says
+// nothing about placement: a caller must already hold the right to use the blob.
+func (r *Registry) BlobSize(ctx context.Context, digest model.Digest) (int64, bool, error) {
+	size, err := r.q.GetBlobSize(ctx, digest.String())
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("reading the size of %s: %w", digest, err)
+	}
+	return size, true, nil
+}
+
+// ConsumeHFStaged removes the staging rows a commit has placed. The files rows
+// root the blobs now.
+func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, digests []model.Digest) error {
+	if len(digests) == 0 {
+		return nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return err
+	}
+	ds := make([]string, len(digests))
+	for i, d := range digests {
+		ds[i] = d.String()
+	}
+	if err := r.q.DeleteHFStagedBlobs(ctx, db.DeleteHFStagedBlobsParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
+		return fmt.Errorf("consuming staged blobs: %w", err)
+	}
+	return nil
+}
+
+// PurgeExpiredHFStaging deletes the rows of staging that expired, never bytes:
+// the garbage collector reclaims a blob no other root reaches (ADR 19).
+func (r *Registry) PurgeExpiredHFStaging(ctx context.Context) (int64, error) {
+	n, err := r.q.DeleteExpiredHFStaging(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("purging expired staging: %w", err)
+	}
+	return n, nil
+}
+
+// CreateHFRepoID claims a repository id in a hosted repository: it makes the
+// package row, so the name is held before the first commit and a virtual
+// repository stops answering for it from a proxy (ADR 37 decisions 2 and 6). It
+// is idempotent, and reports whether the id was new.
+func (r *Registry) CreateHFRepoID(ctx context.Context, repoName string, kind model.HFKind, id string) (created bool, err error) {
+	if !kind.Valid() {
+		return false, fmt.Errorf("%w: repository kind %q", ErrInvalidInput, kind)
+	}
+	if err := model.ValidHFRepoID(id, true); err != nil {
+		return false, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return false, err
+	}
+	name := NormalizeName(model.ProtocolHuggingFace, kind.Package(id))
+	if _, err := r.q.GetPackageByRepoAndName(ctx, db.GetPackageByRepoAndNameParams{RepoID: repo.ID, NormalizedName: name}); err == nil {
+		return false, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("looking up %s: %w", kind.Package(id), err)
+	}
+	if _, err := r.q.GetOrCreatePackage(ctx, db.GetOrCreatePackageParams{
+		RepoID: repo.ID, NormalizedName: name, DisplayName: kind.Package(id),
+	}); err != nil {
+		return false, fmt.Errorf("claiming %s: %w", kind.Package(id), err)
+	}
+	return true, nil
+}
+
+// DeleteHFRepoID removes every commit of a hosted repository id, with its
+// refs, and leaves the package row, which is the name claim: ReleaseClaim frees
+// it. It is the way to empty a repository id that was created by mistake, since
+// a commit is immutable and none of its files can be deleted one by one. Bytes
+// stay for the garbage collector (ADR 19), and the history of ref moves stays
+// with an event for each ref removed. It is ErrNotFound for an id with no
+// package.
+func (r *Registry) DeleteHFRepoID(ctx context.Context, repoName string, kind model.HFKind, id, actor string) (commits int, err error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("beginning delete: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	repo, pkg, err := r.hfPackage(ctx, q, repoName, kind, id)
+	if err != nil {
+		return 0, err
+	}
+	if repo.Type != string(model.RepoTypeHosted) {
+		return 0, fmt.Errorf("%w: %s is %s", ErrReadOnly, repoName, repo.Type)
+	}
+	if _, err := q.LockPackage(ctx, pkg.ID); err != nil {
+		return 0, fmt.Errorf("locking %s: %w", kind.Package(id), err)
+	}
+	// A promoted commit has ledger history, which is append only and names its
+	// manifest: removing the commit would leave the ledger describing bytes that
+	// the collector then reclaims, as DeleteRepository refuses to.
+	if has, err := q.HFPackageHasLedgerHistory(ctx, pkg.ID); err != nil {
+		return 0, fmt.Errorf("checking the ledger for %s: %w", kind.Package(id), err)
+	} else if has {
+		return 0, fmt.Errorf("%w: a commit of %s has been promoted", ErrHasHistory, kind.Package(id))
+	}
+	refs, err := q.ListHFRefs(ctx, pkg.ID)
+	if err != nil {
+		return 0, fmt.Errorf("listing refs of %s: %w", kind.Package(id), err)
+	}
+	for _, ref := range refs {
+		if err := q.InsertHFRefEvent(ctx, db.InsertHFRefEventParams{
+			Repository: repo.Name, Package: pkg.DisplayName, Ref: ref.Ref, Kind: ref.Kind,
+			FromCommit: textCursor(ref.Version), Actor: actor, Message: textCursor("repository removed"),
+		}); err != nil {
+			return 0, fmt.Errorf("recording the removal of %s: %w", ref.Ref, err)
+		}
+	}
+	ids, err := q.ListHFPackageVersionIDs(ctx, pkg.ID)
+	if err != nil {
+		return 0, fmt.Errorf("listing commits of %s: %w", kind.Package(id), err)
+	}
+	for _, vid := range ids {
+		if _, err := q.DeleteFilesByVersion(ctx, vid); err != nil {
+			return 0, fmt.Errorf("removing the files of a commit: %w", err)
+		}
+		if _, err := q.DeleteVersionIfEmpty(ctx, vid); err != nil {
+			return 0, fmt.Errorf("removing a commit: %w", err)
+		}
+	}
+	if err := q.InsertHFRepoDeletion(ctx, db.InsertHFRepoDeletionParams{
+		Repository: repo.Name, Package: pkg.DisplayName, Commits: int32(len(ids)), DeletedBy: actor, //nolint:gosec // G115: a package holds far fewer than 2^31 commits
+	}); err != nil {
+		return 0, fmt.Errorf("recording the removal of %s: %w", kind.Package(id), err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("committing delete: %w", err)
+	}
+	return len(ids), nil
+}
+
+// AddHFRef creates a branch or a tag at a commit or at another ref's commit.
+// It is ErrAlreadyExists when the name is taken, whatever its kind: a name is
+// one branch or one tag in a repository, and moving a ref is a commit's job.
+// start is a revision, a ref name or a 40-hex commit id.
+func (r *Registry) AddHFRef(ctx context.Context, repoName string, kind model.HFKind, id, name, refKind, start, actor, message string) error {
+	ref, err := model.ParseHFRef(name)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	if refKind != "branch" && refKind != "tag" || (ref.Kind != "" && ref.Kind != refKind) {
+		return fmt.Errorf("%w: ref kind %q for %s", ErrInvalidInput, refKind, name)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning ref transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	repo, pkg, err := r.hfPackage(ctx, q, repoName, kind, id)
+	if err != nil {
+		return err
+	}
+	if repo.Type != string(model.RepoTypeHosted) {
+		return fmt.Errorf("%w: %s is %s", ErrReadOnly, repoName, repo.Type)
+	}
+	if _, err := q.LockPackage(ctx, pkg.ID); err != nil {
+		return fmt.Errorf("locking %s: %w", id, err)
+	}
+	if _, err := q.GetHFRef(ctx, db.GetHFRefParams{PackageID: pkg.ID, Ref: ref.Name}); err == nil {
+		return fmt.Errorf("%w: ref %s", ErrAlreadyExists, ref.Name)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("reading ref %s: %w", ref.Name, err)
+	}
+	if start == "" {
+		start = "main"
+	}
+	rev, err := r.resolveHFRevision(ctx, q, pkg, start)
+	if err != nil {
+		return err
+	}
+	ver, err := q.GetVersion(ctx, db.GetVersionParams{PackageID: pkg.ID, Version: rev.Commit})
+	if err != nil {
+		return fmt.Errorf("looking up commit %s: %w", rev.Commit, err)
+	}
+	if err := moveHFRef(ctx, q, repo.Name, pkg, ref.Name, refKind, "", ver, actor, message); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing ref: %w", err)
+	}
+	return nil
+}
+
+// DeleteHFRef removes a branch or a tag and records the removal. The default
+// branch is refused, as the Hub does. It is ErrHFRevisionNotFound when there is
+// no such ref of that kind.
+func (r *Registry) DeleteHFRef(ctx context.Context, repoName string, kind model.HFKind, id, name, refKind, actor string) error {
+	ref, err := model.ParseHFRef(name)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	if refKind != "branch" && refKind != "tag" || (ref.Kind != "" && ref.Kind != refKind) {
+		return fmt.Errorf("%w: ref kind %q for %s", ErrInvalidInput, refKind, name)
+	}
+	if refKind == "branch" && ref.Name == "main" {
+		return fmt.Errorf("%w: the default branch cannot be deleted", ErrInvalidInput)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning ref transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	repo, pkg, err := r.hfPackage(ctx, q, repoName, kind, id)
+	if err != nil {
+		return err
+	}
+	if repo.Type != string(model.RepoTypeHosted) {
+		return fmt.Errorf("%w: %s is %s", ErrReadOnly, repoName, repo.Type)
+	}
+	if _, err := q.LockPackage(ctx, pkg.ID); err != nil {
+		return fmt.Errorf("locking %s: %w", id, err)
+	}
+	cur, err := q.GetHFRef(ctx, db.GetHFRefParams{PackageID: pkg.ID, Ref: ref.Name})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrHFRevisionNotFound
+		}
+		return fmt.Errorf("reading ref %s: %w", ref.Name, err)
+	}
+	if cur.Kind != refKind {
+		return ErrHFRevisionNotFound
+	}
+	if _, err := q.DeleteHFRef(ctx, db.DeleteHFRefParams{PackageID: pkg.ID, Ref: ref.Name, Kind: refKind}); err != nil {
+		return fmt.Errorf("deleting ref %s: %w", ref.Name, err)
+	}
+	if err := q.InsertHFRefEvent(ctx, db.InsertHFRefEventParams{
+		Repository: repo.Name, Package: pkg.DisplayName, Ref: ref.Name, Kind: refKind,
+		FromCommit: textCursor(cur.Version), Actor: actor, Message: textCursor("deleted"),
+	}); err != nil {
+		return fmt.Errorf("recording the deletion of %s: %w", ref.Name, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing ref: %w", err)
+	}
+	return nil
+}

@@ -57,3 +57,52 @@ func TestAPI_ReleaseClaim(t *testing.T) {
 		})
 	}
 }
+
+// TestAPI_ReleaseAHostedHuggingFaceClaim is the accident this route exists for:
+// a hosted openai/x that claims the whole openai/ organisation. Commits are
+// immutable, so the id is removed first, and then the claim is released.
+func TestAPI_ReleaseAHostedHuggingFaceClaim(t *testing.T) {
+	e := newAuditEnv(t)
+	const repo = "hf-hosted"
+	if _, err := e.reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: repo, Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatalf("CreateRepository: %v", err)
+	}
+	if _, err := e.reg.CommitHF(t.Context(), registry.CommitHFParams{
+		Repo: repo, Kind: model.HFModels, ID: "openai/x", Actor: "seed", Message: "oops",
+		Put: []registry.HFPut{{Path: "config.json", Body: strings.NewReader("{}"), Size: 2}},
+	}); err != nil {
+		t.Fatalf("CommitHF: %v", err)
+	}
+	remove := "/api/v1/repositories/" + repo + "/huggingface/"
+	claims := "/api/v1/repositories/" + repo + "/claims/"
+
+	cases := []struct {
+		name       string
+		token      string
+		method     string
+		path       string
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "AnOrganisationWithACommitIsRefused", token: "admin", method: http.MethodDelete, path: claims + "openai", wantStatus: http.StatusConflict, wantBody: "CLAIM_IN_USE"},
+		{name: "ANonAdminCannotDeleteAnID", token: "alice", method: http.MethodDelete, path: remove + "models%2Fopenai%2Fx", wantStatus: http.StatusForbidden},
+		{name: "ANameThatIsNotAPackageIs400", token: "admin", method: http.MethodDelete, path: remove + "openai%2Fx", wantStatus: http.StatusBadRequest},
+		{name: "AnUnknownIDIs404", token: "admin", method: http.MethodDelete, path: remove + "models%2Fopenai%2Fnope", wantStatus: http.StatusNotFound},
+		{name: "AnAdminDeletesTheID", token: "admin", method: http.MethodDelete, path: remove + "models%2FOpenAI%2Fx", wantStatus: http.StatusOK, wantBody: `"commits_removed":1`},
+		{name: "ANonAdminCannotRelease", token: "alice", method: http.MethodDelete, path: claims + "openai", wantStatus: http.StatusForbidden},
+		{name: "TheEmptiedOrganisationIsReleased", token: "admin", method: http.MethodDelete, path: claims + "openai", wantStatus: http.StatusOK, wantBody: `"released":["models/openai/x"]`},
+		{name: "ReleasingTwiceIs404", token: "admin", method: http.MethodDelete, path: claims + "openai", wantStatus: http.StatusNotFound},
+		{name: "ANonAdminCannotRotateTheKey", token: "alice", method: http.MethodPost, path: "/api/v1/huggingface/signing-key/rotate", wantStatus: http.StatusForbidden},
+		{name: "AnAdminRotatesTheKey", token: "admin", method: http.MethodPost, path: "/api/v1/huggingface/signing-key/rotate", wantStatus: http.StatusOK, wantBody: `"keys":2`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := e.do(t, tc.token, tc.method, tc.path)
+			if status != tc.wantStatus || !strings.Contains(body, tc.wantBody) {
+				t.Fatalf("%s %s as %s = %d %s, want %d containing %q", tc.method, tc.path, tc.token, status, body, tc.wantStatus, tc.wantBody)
+			}
+		})
+	}
+}

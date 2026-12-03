@@ -87,7 +87,7 @@ matter what version the upstream offers.
 ```
               +-----------------------------------------------+
               |             Protocol Adapters                 |
-              |   OCI  |  PyPI | npm | (Maven, Helm: post-v1) |
+              |  OCI | PyPI | npm | Hugging Face | (Maven: later) |
               +--------------------+--------------------------+
                                    |
               +--------------------v--------------------------+
@@ -142,7 +142,8 @@ internal/
     oci/                 OCI distribution spec handlers
     pypi/                PEP 503/691 index and upload
     npm/                 packument, tarball, publish, dist-tags, deprecate, login (ADR 24)
-  remote/                proxy upstream fetch and caching: OCI, PyPI, npm
+    huggingface/         Hub API, resolve, LFS upload, signed upload URLs (ADR 37)
+  remote/                proxy upstream fetch and caching: OCI, PyPI, npm, Hugging Face
   resolve/               virtual repository ordered resolution
   reconcile/             YAML to database convergence
   queue/                 the jobs table: enqueue, claim under a lease, complete
@@ -229,7 +230,7 @@ name.
 ### Identity layer
 
 ```sql
-subjects(digest PK FK, size, kind, created_at)  -- oci-manifest | oci-index | pypi-dist | file
+subjects(digest PK FK, size, kind, created_at)  -- oci-manifest | oci-index | pypi-dist | file | npm-tarball | hf-commit
 subject_owners(digest FK, owner_ref, PRIMARY KEY (digest, owner_ref))
 provenance(id PK, digest FK, source_type, source_ref, build_ref, recorded_at,
            UNIQUE NULLS NOT DISTINCT (digest, source_type, source_ref, build_ref))
@@ -274,7 +275,7 @@ blobs(digest PK, size, storage_backend, created_at,
 
 repositories(
   id PK, name UNIQUE, type,                -- hosted | proxy | virtual
-  protocol,                                -- oci | pypi | npm
+  protocol,                                -- oci | pypi | npm | huggingface
   config jsonb, locked bool, managed_by,   -- config | api
   created_at, last_published_at NULL       -- last time something was published here
 )  -- config: {namespace, source: file|apply, access: {read, write}, lifecycleStages}
@@ -380,8 +381,9 @@ repository (I2). Referrers are never evidence, and no gate reads this table (ADR
 
 ### Garbage collection
 
-The roots are tags, PyPI files, proxy cache hits, evidence, and every subject
-with ledger history. Anything they do not reach through `manifest_children`,
+The roots are tags, PyPI files, proxy cache hits, evidence, every subject
+with ledger history, a hosted Hugging Face commit's manifest, and unexpired staged
+uploads and upload parts (`hf_staged_blobs`, `hf_staged_parts`, ADR 37). Anything they do not reach through `manifest_children`,
 or as a referrer of something reached (`manifest_subjects`: a signature lives as
 long as the image it signs), and that was last seen before the grace period, is
 a candidate. That includes
@@ -472,6 +474,7 @@ such as manifests and evidence documents, where a staging round trip buys nothin
 | `/pypi/{repo}/packages/...` | PyPI file download |
 | `/pypi/{repo}/upload` | PyPI upload, twine's POST |
 | `/npm/{repo}/...` | npm registry: packument, tarball, publish, deprecate, dist-tags, whoami, login (ADR 24) |
+| `/huggingface/{repo}/...` | Hugging Face Hub: `api/`, `resolve`, the LFS batch and verify routes under `{id}.git/info/lfs/`, and the signed upload URLs under `lfs/` (ADR 37) |
 | `/api/v1/...` | management API |
 | `/api/v1/lifecycle/stages` | ordered stages and their gates |
 | `/api/v1/subjects/{digest}/...` | identity, evidence, promote, revoke, ledger |

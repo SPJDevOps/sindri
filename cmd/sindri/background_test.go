@@ -11,6 +11,7 @@ import (
 	"github.com/spj/sindri/internal/gc"
 	"github.com/spj/sindri/internal/notify"
 	"github.com/spj/sindri/internal/queue"
+	"github.com/spj/sindri/internal/registry"
 	"github.com/spj/sindri/internal/scanjob"
 	"github.com/spj/sindri/internal/worker"
 )
@@ -118,5 +119,17 @@ func TestWorkerLanes_AbsentKindsMakeNoEmptyLane(t *testing.T) {
 				t.Errorf("lanes owned by %v, want %v", owners, tt.wantOwners)
 			}
 		})
+	}
+}
+
+func TestSchedules_TheHuggingFaceSigningKeyIsRotatedMonthlyWithNoSetting(t *testing.T) {
+	var got time.Duration
+	for _, s := range schedules(config.Worker{}, config.Scanning{}) {
+		if s.Kind == jobRotateHFKey {
+			got = s.Interval
+		}
+	}
+	if got != registry.HFKeyRotateEvery || registry.HFKeyRotateEvery != 30*24*time.Hour {
+		t.Errorf("rotation interval = %v, want 30 days from the registry's constant", got)
 	}
 }

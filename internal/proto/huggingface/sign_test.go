@@ -1,0 +1,97 @@
+package huggingface
+
+import (
+	"context"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/spj/sindri/internal/registry"
+)
+
+// testKeyring is a keyring that never reads the database: its keys are set, and
+// stay fresh because its clock does not move unless a test moves it.
+func testKeyring(now *time.Time, keys ...registry.HFSigningKey) *keyring {
+	k := &keyring{now: func() time.Time { return *now }}
+	k.read = func(context.Context) ([]registry.HFSigningKey, error) { return keys, nil }
+	k.keys, k.loaded = keys, *now
+	return k
+}
+
+func TestSignedURL_VerifiesOnlyWhatWasMinted(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, key)
+	const oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	minted := signedFields{method: "PUT", action: actionPart, repo: "hosted", oid: oid, actor: "token:alice", size: 5 << 30, part: 3}
+	query, err := k.mint(t.Context(), minted)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	q := func(mutate func(url.Values)) url.Values {
+		v, err := url.ParseQuery(query)
+		if err != nil {
+			t.Fatalf("ParseQuery: %v", err)
+		}
+		mutate(v)
+		return v
+	}
+	same := func(url.Values) {}
+	tests := []struct {
+		name                      string
+		method, action, repo, oid string
+		part                      int
+		mutate                    func(url.Values)
+		advance                   time.Duration
+		ok                        bool
+	}{
+		{"AsMinted", "PUT", actionPart, "hosted", oid, 3, same, 0, true},
+		{"MissingSignature", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Del("g") }, 0, false},
+		{"MissingActor", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Del("a") }, 0, false},
+		{"TamperedSignature", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("g", v.Get("g")[:len(v.Get("g"))-2]+"AA") }, 0, false},
+		{"WrongActor", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("a", "token:mallory") }, 0, false},
+		{"WrongSize", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("s", "1") }, 0, false},
+		{"LongerExpiry", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("e", "9999999999") }, 0, false},
+		{"UnknownKey", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("k", "k2") }, 0, false},
+		{"WrongRepository", "PUT", actionPart, "other", oid, 3, same, 0, false},
+		{"WrongOID", "PUT", actionPart, "hosted", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 3, same, 0, false},
+		{"WrongPart", "PUT", actionPart, "hosted", oid, 4, same, 0, false},
+		{"WrongAction", "PUT", actionSingle, "hosted", oid, 3, same, 0, false},
+		{"WrongMethod", "POST", actionPart, "hosted", oid, 3, same, 0, false},
+		{"JustBeforeExpiry", "PUT", actionPart, "hosted", oid, 3, same, urlLifetime(5<<30) - time.Second, true},
+		{"AfterExpiry", "PUT", actionPart, "hosted", oid, 3, same, urlLifetime(5<<30) + time.Second, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			at := now
+			kk := testKeyring(&at, key)
+			at = now.Add(tc.advance)
+			kk.loaded = at
+			_, err := kk.verify(t.Context(), tc.method, tc.action, tc.repo, tc.oid, tc.part, q(tc.mutate))
+			if (err == nil) != tc.ok {
+				t.Fatalf("verify = %v, want ok=%v", err, tc.ok)
+			}
+		})
+	}
+}
+
+func TestSignedFields_LengthPrefixingKeepsFieldsApart(t *testing.T) {
+	a := signedFields{method: "PUT", action: "single", repo: "ab", oid: "c", actor: "d"}
+	b := signedFields{method: "PUT", action: "single", repo: "a", oid: "bc", actor: "d"}
+	if string(a.message()) == string(b.message()) {
+		t.Fatal("two different field splits give one message")
+	}
+}
+
+func TestURLLifetime_GrowsWithTheSizeAndStopsAtTheCeiling(t *testing.T) {
+	small, big, huge := urlLifetime(1<<20), urlLifetime(5<<30), urlLifetime(50<<40)
+	if small < baseURLLife || big <= small {
+		t.Errorf("lifetimes %v and %v: want an hour or more, growing with size", small, big)
+	}
+	if huge != registry.HFMaxURLLifetime {
+		t.Errorf("a 50 TiB object's lifetime = %v, want the ceiling %v", huge, registry.HFMaxURLLifetime)
+	}
+	if registry.HFKeyOverlap <= registry.HFMaxURLLifetime {
+		t.Errorf("key overlap %v must exceed the longest URL lifetime %v", registry.HFKeyOverlap, registry.HFMaxURLLifetime)
+	}
+}

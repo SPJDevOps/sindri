@@ -73,6 +73,7 @@ func RunSuite(t *testing.T, newStore NewStoreFunc, opts ...Option) {
 		{"UnknownUploadIsErrUploadNotFound", testUnknownUpload},
 		{"ConcurrentPutsOfOneDigestAllSucceed", testConcurrentPut},
 		{"LargeBlobRoundTripsThroughStaging", testLargeStagedBlob},
+		{"SizeHintsChangeOnlyHowBytesAreCutUp", testSizeHint},
 		{"PurgeUploadsRemovesIdleSessions", testPurgeRemovesIdle},
 		{"PurgeUploadsKeepsRecentSessions", testPurgeKeepsRecent},
 		{"PurgeUploadsNeverTouchesCommittedBlobs", testPurgeKeepsBlobs},
@@ -445,6 +446,43 @@ func testLargeStagedBlob(t *testing.T, s storage.BlobStore) {
 	got := mustGetRange(t, ctx, s, digest, int64(split), -1)
 	if !bytes.Equal(got, payload[split:]) {
 		t.Fatalf("tail range is not byte identical: %d bytes", len(got))
+	}
+}
+
+// testSizeHint stages the same payload with a correct hint, one far too small,
+// one far too large (which makes the S3 backend cut parts of several MiB), and
+// none. The hint is advisory: every one of them stores the same bytes.
+func testSizeHint(t *testing.T, s storage.BlobStore) {
+	payload := pseudoRandom(partSizeCrossing*2 + 12345)
+	digest := digestOf(payload)
+	for _, tc := range []struct {
+		name string
+		hint int64
+	}{
+		{"Exact", int64(len(payload))},
+		{"FarTooSmall", 1},
+		{"FarTooLarge", 100 << 30},
+		{"None", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := storage.WithSizeHint(t.Context(), tc.hint)
+			id, err := s.CreateUpload(ctx)
+			if err != nil {
+				t.Fatalf("CreateUpload: %v", err)
+			}
+			if _, err := s.Append(ctx, id, bytes.NewReader(payload)); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			if err := s.CommitUpload(ctx, id, digest); err != nil {
+				t.Fatalf("CommitUpload: %v", err)
+			}
+			if got := mustGet(t, ctx, s, digest); !bytes.Equal(got, payload) {
+				t.Fatalf("stored %d bytes that differ from the %d staged", len(got), len(payload))
+			}
+			if err := s.Delete(ctx, digest); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+		})
 	}
 }
 

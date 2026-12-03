@@ -133,6 +133,7 @@ This is a registry. Supply-chain security is the product, so these are not style
    and machine-token verifier and are authorized by a Sindri-signed URL or token
    minted after `auth.Authorize`. They only stage hash-checked bytes and place
    nothing; only the authorized commit places (ADR 37).
+   `TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth` guards the list.
 8. **The UI is read-only and shows only what the caller may read.** Every page
    authorizes like the API and answers 404 for a repository the caller cannot
    read. Artifact pages check placement first. Templates carry no inline

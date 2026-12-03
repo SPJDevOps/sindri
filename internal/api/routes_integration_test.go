@@ -73,6 +73,9 @@ func TestAPI_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 
 		"DELETE /repositories/{repo}/claims/{name}": {path: "/repositories/repo-a/claims/%40acme%2Fui", as: "alice", status: http.StatusForbidden},
 
+		"DELETE /repositories/{repo}/huggingface/{name}": {path: "/repositories/repo-a/huggingface/models%2Facme%2Fx", as: "alice", status: http.StatusForbidden},
+		"POST /huggingface/signing-key/rotate":           {path: "/huggingface/signing-key/rotate", as: "alice", status: http.StatusForbidden},
+
 		"GET /repositories/{repo}/blocked":             {path: "/repositories/repo-a/blocked", as: "alice", status: http.StatusForbidden},
 		"PUT /repositories/{repo}/blocked/{digest}":    {path: "/repositories/repo-a/blocked/" + d, body: `{}`, as: "alice", status: http.StatusForbidden},
 		"DELETE /repositories/{repo}/blocked/{digest}": {path: "/repositories/repo-a/blocked/" + d, as: "alice", status: http.StatusForbidden},

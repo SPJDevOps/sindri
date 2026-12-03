@@ -84,3 +84,113 @@ WHERE rc.repo_id = sqlc.arg('repo_id')
   AND rc.blob_digest IS NOT NULL
 ORDER BY rc.fetched_at DESC
 LIMIT 1;
+
+-- name: ListHFSigningKeys :many
+-- Every key verification accepts, newest first. The first row signs.
+SELECT id, secret, created_at FROM hf_signing_keys ORDER BY seq DESC;
+
+-- name: LockHFSigningKeys :exec
+-- Serialises key creation and rotation across replicas for one transaction.
+SELECT pg_advisory_xact_lock(hashtext('sindri.hf_signing_keys'));
+
+-- name: InsertHFSigningKey :exec
+INSERT INTO hf_signing_keys (id, secret) VALUES ($1, $2);
+
+-- name: DeleteSupersededHFSigningKeys :execrows
+-- A key goes once the next newer key has been current for longer than the
+-- overlap, which the caller sets above the longest URL lifetime: a URL signed
+-- with it has expired by then. The newest key has no successor and stays.
+DELETE FROM hf_signing_keys k
+WHERE (SELECT min(n.created_at) FROM hf_signing_keys n WHERE n.seq > k.seq)
+      < now() - (sqlc.arg('overlap_seconds')::bigint * interval '1 second');
+
+-- name: UpsertHFStagedBlob :exec
+-- A verified upload waiting for the commit that places it. The blob row exists:
+-- the CAS reserved it before the bytes landed.
+INSERT INTO hf_staged_blobs (repo_id, blob_digest, size, actor, expires_at)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (repo_id, blob_digest, actor)
+DO UPDATE SET size = EXCLUDED.size, expires_at = EXCLUDED.expires_at;
+
+-- name: GetHFStagedBlob :one
+-- The unexpired staging this actor made for this repository, or no row.
+SELECT size FROM hf_staged_blobs
+WHERE repo_id = $1 AND blob_digest = $2 AND actor = $3 AND expires_at > now();
+
+-- name: DeleteHFStagedBlobs :exec
+-- The commit consumed these: they are placed now.
+DELETE FROM hf_staged_blobs
+WHERE repo_id = $1 AND actor = $2 AND blob_digest = ANY(sqlc.arg('digests')::text[]);
+
+-- name: UpsertHFStagedPart :exec
+INSERT INTO hf_staged_parts (repo_id, actor, oid, part_number, blob_digest, size, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (repo_id, actor, oid, part_number)
+DO UPDATE SET blob_digest = EXCLUDED.blob_digest, size = EXCLUDED.size, expires_at = EXCLUDED.expires_at;
+
+-- name: ListHFStagedParts :many
+SELECT part_number, blob_digest, size FROM hf_staged_parts
+WHERE repo_id = $1 AND actor = $2 AND oid = $3 AND expires_at > now()
+ORDER BY part_number;
+
+-- name: DeleteHFStagedParts :exec
+DELETE FROM hf_staged_parts WHERE repo_id = $1 AND actor = $2 AND oid = $3;
+
+-- name: DeleteExpiredHFStaging :one
+-- Rows only, never bytes: an expired row stops being a root, and the garbage
+-- collector reclaims the blob when nothing else reaches it. The sweep deletes
+-- the rows of a blob it collects; this deletes the rows of a blob that lives on
+-- for another reason, so they do not pile up.
+WITH blobs_gone AS (
+    DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
+), parts_gone AS (
+    DELETE FROM hf_staged_parts WHERE expires_at <= now() RETURNING 1
+)
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone))::bigint AS removed;
+
+-- name: GetBlobSize :one
+SELECT size FROM blobs WHERE digest = $1;
+
+-- name: LockHFClaimRows :many
+-- The package rows of a Hugging Face organisation claim: the exact names
+-- ("models/acme", "datasets/acme") and the prefixes ("models/acme/"). They are
+-- locked, so a commit that would reuse a row waits for the release.
+SELECT p.id, p.normalized_name,
+       EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id)::bool AS has_versions
+FROM packages p
+WHERE p.repo_id = sqlc.arg('repo_id')
+  AND (p.normalized_name = ANY(sqlc.arg('names')::text[])
+       OR EXISTS (
+           SELECT 1 FROM unnest(sqlc.arg('prefixes')::text[]) AS pre
+           WHERE starts_with(p.normalized_name, pre)))
+ORDER BY p.normalized_name
+FOR UPDATE OF p;
+
+-- name: ListHFPackageVersionIDs :many
+SELECT id FROM versions WHERE package_id = $1;
+
+-- name: DeleteHFRef :execrows
+DELETE FROM hf_refs WHERE package_id = $1 AND ref = $2 AND kind = $3;
+
+-- name: ListHFStagedBlobs :many
+-- The unexpired staging this actor made for this repository, for several digests.
+SELECT blob_digest, size FROM hf_staged_blobs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND blob_digest = ANY(sqlc.arg('digests')::text[]);
+
+-- name: DeleteOtherHFSigningKeys :execrows
+-- Revokes every key but the one named: a leaked key stops verifying at once, and
+-- so does every URL signed with an older one.
+DELETE FROM hf_signing_keys WHERE id <> $1;
+
+-- name: HFPackageHasLedgerHistory :one
+-- Whether any commit of a package has a manifest the lifecycle ledger refers to.
+SELECT EXISTS (
+    SELECT 1 FROM versions v
+    JOIN lifecycle_events e ON e.subject_digest = v.manifest_digest
+    WHERE v.package_id = $1
+)::bool AS has_history;
+
+-- name: InsertHFRepoDeletion :exec
+INSERT INTO hf_repo_deletions (repository, package, commits, deleted_by)
+VALUES ($1, $2, $3, $4);

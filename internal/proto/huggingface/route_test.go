@@ -1,10 +1,13 @@
 package huggingface
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/spj/sindri/internal/model"
 )
+
+const oidA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestParseRoute_ReadsEveryHubPathAndRefusesTheRest(t *testing.T) {
 	tests := []struct {
@@ -38,12 +41,22 @@ func TestParseRoute_ReadsEveryHubPathAndRefusesTheRest(t *testing.T) {
 		{"Create", "hf/api/repos/create", route{kind: routeCreate, repo: "hf"}, true},
 		{"Preupload", "hf/api/models/acme/w/preupload/main", route{kind: routePreupload, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
 		{"Commit", "hf/api/models/acme/w/commit/main", route{kind: routeCommit, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
-		{"Branch", "hf/api/models/acme/w/branch/dev", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "dev"}, true},
-		{"Tag", "hf/api/models/acme/w/tag/v1", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "v1"}, true},
+		{"Branch", "hf/api/models/acme/w/branch/dev", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "dev", word: "branch"}, true},
+		{"Tag", "hf/api/models/acme/w/tag/v1", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "v1", word: "tag"}, true},
 		{"XetWriteToken", "hf/api/models/acme/w/xet-write-token/main", route{kind: routeXetToken, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
 		{"LFSBatch", "hf/acme/w.git/info/lfs/objects/batch", route{kind: routeLFSBatch, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
 		{"LFSBatchOfADataset", "hf/datasets/acme/d.git/info/lfs/objects/batch", route{kind: routeLFSBatch, repo: "hf", hfKind: model.HFDatasets, id: "acme/d"}, true},
-		{"SignedUploadURLsAreNotServedYet", "hf/lfs/objects/abc", route{}, false},
+		{"LFSVerify", "hf/acme/w.git/info/lfs/verify", route{kind: routeLFSVerify, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
+		{"LFSVerifyOfADataset", "hf/datasets/acme/d.git/info/lfs/verify", route{kind: routeLFSVerify, repo: "hf", hfKind: model.HFDatasets, id: "acme/d"}, true},
+		{"SignedSinglePut", "hf/lfs/objects/" + oidA, route{kind: routeLFSPut, repo: "hf", oid: oidA}, true},
+		{"SignedPart", "hf/lfs/objects/" + oidA + "/parts/7", route{kind: routeLFSPart, repo: "hf", oid: oidA, part: 7}, true},
+		{"SignedCompletion", "hf/lfs/objects/" + oidA + "/complete", route{kind: routeLFSComplete, repo: "hf", oid: oidA}, true},
+		{"PartNumberZeroIsRefused", "hf/lfs/objects/" + oidA + "/parts/0", route{}, false},
+		{"PartNumberPastTheS3LimitIsRefused", "hf/lfs/objects/" + oidA + "/parts/10001", route{}, false},
+		{"PartNumberWithALeadingZeroIsRefused", "hf/lfs/objects/" + oidA + "/parts/07", route{}, false},
+		{"OIDInUppercaseIsRefused", "hf/lfs/objects/" + strings.ToUpper(oidA), route{}, false},
+		{"ShortOIDIsRefused", "hf/lfs/objects/abc", route{}, false},
+		{"UnknownLFSPathIsRefused", "hf/lfs/objects/" + oidA + "/other", route{}, false},
 		{"CasIsNotServedYet", "hf/cas/v1/xorbs/default/abc", route{}, false},
 		{"UnknownAPI", "hf/api/agent-harnesses", route{}, false},
 		{"Spaces", "hf/api/spaces/acme/w", route{}, false},

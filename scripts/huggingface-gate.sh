@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# M15 gate, download half: huggingface_hub, transformers and datasets against a
-# virtual Hugging Face repository that proxies huggingface.co, and a hosted
-# organisation that shadows the proxy. Upload is not part of this gate: it is
-# served in a later release (SIN-130).
+# M15 gate: huggingface_hub, transformers and datasets against a virtual Hugging
+# Face repository that proxies huggingface.co, upload into a hosted repository
+# over LFS, and a hosted organisation that shadows the proxy.
 #
 #   make up && make build && ./scripts/huggingface-gate.sh
+#
+# HF_GATE_LARGE_GIB=3 adds a step that uploads and downloads a file of that many
+# gibibytes through the real binary, and reports the server's peak resident set.
+# It needs that much disk three times over and is off by default.
 #
 # Serves deploy/compose/sindri.yaml, the file `make run` serves, on a fresh
 # database and data directory on :8080. Needs network access to huggingface.co:
@@ -12,8 +15,9 @@
 # huggingface_hub, transformers and datasets: set HF_VENV to one, or this script
 # makes one in a temp directory, which takes a while.
 #
-# Nothing sets HF_HUB_DISABLE_XET: Sindri speaks no Xet, and the clients must
-# download without it (ADR 37 decision 4).
+# Downloads run without HF_HUB_DISABLE_XET: Sindri speaks no Xet, and the clients
+# must download without it (ADR 37 decision 4). Uploads set it, as the docs say:
+# Xet upload is served from v1.11.0 (SIN-136).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -51,10 +55,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-# Built before HOME is redirected below: go would otherwise fill the temp
-# directory with a read-only module cache.
-go build -o "${WORK}/hfseed" ./scripts/hfseed
 
 echo "== python clients"
 if [ -n "${HF_VENV:-}" ]; then
@@ -157,19 +157,129 @@ status "${BASE}/huggingface/models/api/models/${MODEL}/revision/main" | grep -qx
 curl -fsS "${AUTH[@]}" "${BASE}/huggingface/models/api/models/${MODEL}/tree/main?recursive=true" | grep -q xet && fail "the tree carries xetHash"
 echo "  ok"
 
-echo "== 6. a hosted organisation shadows the proxy through the virtual repository"
-"${WORK}/hfseed" -dev -database "${DB_URL}" -data "${SINDRI_DATA_DIR}" -repo internal-models -id "hf-internal-testing/hosted-only" >"${WORK}/commit.txt"
-COMMIT="$(cat "${WORK}/commit.txt")"
-[ "${#COMMIT}" -eq 40 ] || fail "hfseed printed ${COMMIT}"
-[ "$(status "${BASE}/huggingface/models/api/models/hf-internal-testing/hosted-only/revision/main")" = 200 ] || fail "the hosted model is not served"
-[ "$(status "${BASE}/huggingface/models/api/models/${MODEL}/revision/main")" = 404 ] ||
+# ---- upload ----
+#
+# Uploads go to the hosted repository itself, never to the virtual one, and turn
+# Xet off. Downloads keep using the virtual repository.
+HOSTED="${BASE}/huggingface/internal-models"
+VIRTUAL="${BASE}/huggingface/models"
+up() { env HF_ENDPOINT="${HOSTED}" HF_HUB_DISABLE_XET=1 "$@"; }
+count() { docker exec "${PG_CONTAINER}" psql -tA -U sindri -d "${DBNAME}" -c "$1"; }
+UPID="hf-internal-testing/hosted-only"
+
+echo "== 6. create_repo and upload_folder into the hosted repository (a small model and a file on the LFS path)"
+SRC="${WORK}/src"
+mkdir -p "${SRC}/onnx"
+printf '{"hosted": true}' > "${SRC}/config.json"
+printf 'tokens\n' > "${SRC}/vocab.txt"
+"${PY}" - <<PY
+import os
+# 12 MiB, past the 10 MiB threshold, so preupload answers lfs; random, so it is not a single repeated block.
+open("${SRC}/model.bin", "wb").write(os.urandom(12 << 20))
+open("${SRC}/onnx/model.onnx", "wb").write(os.urandom(2 << 20))
+PY
+up "${PY}" - <<PY
+import json
+from huggingface_hub import HfApi
+api = HfApi()
+url = api.create_repo("${UPID}", exist_ok=True)
+assert str(url).endswith("/huggingface/internal-models/models/${UPID}"), url
+api.create_repo("${UPID}", exist_ok=True)   # idempotent
+info = api.upload_folder(folder_path="${SRC}", repo_id="${UPID}", commit_message="first")
+assert len(info.oid) == 40, info
+open("${WORK}/c1.txt", "w").write(info.oid)
+tree = {e.path: e for e in api.list_repo_tree("${UPID}", recursive=True) if hasattr(e, "size")}
+assert set(tree) == {"config.json", "vocab.txt", "model.bin", "onnx/model.onnx"}, tree
+assert tree["model.bin"].lfs is not None and tree["config.json"].lfs is None, tree
+print("  create_repo twice, upload_folder:", info.oid[:12], "model.bin is LFS, config.json is not")
+PY
+C1="$(cat "${WORK}/c1.txt")"
+[ "${#C1}" -eq 40 ] || fail "upload_folder returned ${C1}"
+[ "$(count "SELECT count(*) FROM hf_staged_blobs")" = 0 ] || fail "staged blobs remain after the commit"
+
+echo "== 7. upload_file with parent_commit: the head moves, a stale parent is a 412"
+up "${PY}" - <<PY
+from huggingface_hub import HfApi
+from huggingface_hub.errors import HfHubHTTPError
+api = HfApi()
+c1 = open("${WORK}/c1.txt").read()
+info = api.upload_file(path_or_fileobj=b"second file", path_in_repo="notes.txt", repo_id="${UPID}", parent_commit=c1)
+assert info.oid != c1
+open("${WORK}/c2.txt", "w").write(info.oid)
+try:
+    api.upload_file(path_or_fileobj=b"third file", path_in_repo="more.txt", repo_id="${UPID}", parent_commit=c1)
+except HfHubHTTPError as e:
+    assert e.response.status_code == 412, e
+    print("  parent_commit at the head: ok; at an old commit:", e.response.status_code)
+else:
+    raise SystemExit("FAIL: a stale parent_commit was accepted")
+assert api.repo_info("${UPID}").sha == info.oid, "the refused commit moved the branch"
+PY
+
+echo "== 8. a download through the virtual repository is byte for byte what was uploaded"
+HF_HOME="${WORK}/hf-home-3" HF_ENDPOINT="${VIRTUAL}" "${PY}" - <<PY
+import hashlib, os
+from huggingface_hub import snapshot_download
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+d = snapshot_download("${UPID}")
+for rel in ["config.json", "vocab.txt", "model.bin", "onnx/model.onnx"]:
+    assert sha(os.path.join(d, rel)) == sha(os.path.join("${SRC}", rel)), rel
+assert open(os.path.join(d, "notes.txt"), "rb").read() == b"second file"
+print("  snapshot_download of the hosted model through the virtual repository: 5 files equal")
+PY
+
+echo "== 9. the same bytes again are the same commit, and nothing is stored twice"
+BLOBS="$(count "SELECT count(*) FROM blobs")"
+up "${PY}" - <<PY
+from huggingface_hub import HfApi
+api = HfApi()
+api.create_repo("hf-internal-testing/hosted-copy", exist_ok=True)
+info = api.upload_folder(folder_path="${SRC}", repo_id="hf-internal-testing/hosted-copy")
+c1 = open("${WORK}/c1.txt").read()
+assert info.oid == c1, f"the same tree is commit {info.oid}, want {c1}"
+print("  the same tree uploaded to another id is the same commit", info.oid[:12])
+PY
+AFTER="$(count "SELECT count(*) FROM blobs")"
+# Only the manifest of the copy's own commit can be new; it is the same manifest, so none is.
+[ "${AFTER}" = "${BLOBS}" ] || fail "a second upload of identical bytes stored ${BLOBS} -> ${AFTER} blobs"
+echo "  blobs: ${BLOBS} before, ${AFTER} after"
+
+echo "== 10. a rotation of the signing key does not stop the next upload"
+"${BIN}" huggingface rotate-signing-key --server "${BASE}" | grep -q "signing key .* is current; 2 keys verify" || fail "rotate-signing-key did not report two keys"
+up "${PY}" - <<PY
+from huggingface_hub import HfApi
+info = HfApi().upload_file(path_or_fileobj=b"after the rotation", path_in_repo="rotated.txt", repo_id="${UPID}")
+print("  upload after a rotation:", info.oid[:12])
+PY
+
+echo "== 11. the hf command uploads too, and a proxy or virtual repository refuses an upload"
+mkdir -p "${WORK}/cli"
+printf 'from the cli' > "${WORK}/cli/readme.txt"
+up "$(dirname "${PY}")/hf" upload "hf-internal-testing/hosted-cli" "${WORK}/cli" --quiet >/dev/null 2>"${WORK}/hf-cli.err" || { cat "${WORK}/hf-cli.err" >&2; fail "hf upload failed"; }
+for repo in hf models; do
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${AUTH[@]}" "${BASE}/huggingface/${repo}/api/repos/create" -d '{"name":"x","organization":"acme"}')"
+  [ "${code}" = 405 ] || fail "POST api/repos/create on ${repo} = ${code}, want 405"
+done
+# Without HF_HUB_DISABLE_XET a client with hf_xet is told what to set.
+code="$(curl -s -o "${WORK}/xet.txt" -w '%{http_code}' "${AUTH[@]}" "${HOSTED}/api/models/${UPID}/xet-write-token/main")"
+[ "${code}" = 405 ] && grep -q "HF_HUB_DISABLE_XET=1" "${WORK}/xet.txt" || fail "xet-write-token = ${code}: $(cat "${WORK}/xet.txt")"
+echo "  hf upload ok; proxy and virtual answer 405; the Xet token names HF_HUB_DISABLE_XET=1"
+
+echo "== 12. a hosted organisation shadows the proxy through the virtual repository"
+[ "$(status "${VIRTUAL}/api/models/${UPID}/revision/main")" = 200 ] || fail "the hosted model is not served"
+[ "$(status "${VIRTUAL}/api/models/${MODEL}/revision/main")" = 404 ] ||
   fail "${MODEL} is served through the virtual repository although its organisation is hosted here"
 [ "$(status "${BASE}/huggingface/hf/api/models/${MODEL}/revision/main")" = 200 ] || fail "the proxy itself stopped serving ${MODEL}"
 HF_HOME="${WORK}/hf-home-2" "${PY}" - <<PY
 import json
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import RepositoryNotFoundError
-p = hf_hub_download("hf-internal-testing/hosted-only", "config.json")
+p = hf_hub_download("${UPID}", "config.json")
 assert json.load(open(p)) == {"hosted": True}, p
 try:
     hf_hub_download("${MODEL}", "config.json")
@@ -179,8 +289,65 @@ else:
     raise SystemExit("FAIL: a proxied model of a hosted organisation was served")
 PY
 
-echo "== 7. uploads are refused with the Hub's shape until they exist"
-code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${AUTH[@]}" "${BASE}/huggingface/models/api/repos/create" -d '{}')"
-[ "${code}" = 405 ] || fail "POST api/repos/create = ${code}, want 405"
+if [ -n "${HF_GATE_LARGE_GIB:-}" ]; then
+  echo "== 13. a ${HF_GATE_LARGE_GIB} GiB file through the real binary"
+  BIGSRC="${WORK}/big"
+  mkdir -p "${BIGSRC}"
+  "${PY}" - <<PY
+import os
+# A random mebibyte with a counter over its start, so no two blocks are equal and the file is quick to make.
+block = bytearray(os.urandom(1 << 20))
+with open("${BIGSRC}/big.bin", "wb") as f:
+    for i in range(${HF_GATE_LARGE_GIB} * 1024):
+        block[:8] = i.to_bytes(8, "big")
+        f.write(block)
+PY
+  SERVER_PID="${PIDS[0]}"
+  : > "${WORK}/rss.txt"
+  ( while kill -0 "${SERVER_PID}" 2>/dev/null; do ps -o rss= -p "${SERVER_PID}" >> "${WORK}/rss.txt"; sleep 0.2; done ) &
+  SAMPLER=$!
+  PIDS+=("${SAMPLER}")
+  start="$(date +%s)"
+  up "${PY}" - <<PY
+from huggingface_hub import HfApi
+api = HfApi()
+api.create_repo("hf-internal-testing/hosted-big", exist_ok=True)
+info = api.upload_folder(folder_path="${BIGSRC}", repo_id="hf-internal-testing/hosted-big")
+print("  uploaded", info.oid[:12])
+PY
+  echo "  upload took $(( $(date +%s) - start )) s"
+  grep "hugging face upload completed" "${WORK}/sindri.log" | tail -1 | sed 's/^/  server log: /'
+  grep -q "hugging face upload completed" "${WORK}/sindri.log" || fail "the server logged no completion of the multipart upload"
+  start="$(date +%s)"
+  HF_HOME="${WORK}/hf-home-big" HF_ENDPOINT="${VIRTUAL}" "${PY}" - <<PY
+import hashlib
+from huggingface_hub import hf_hub_download
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(8 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+p = hf_hub_download("hf-internal-testing/hosted-big", "big.bin")
+assert sha(p) == sha("${BIGSRC}/big.bin"), "the downloaded file differs from the uploaded one"
+print("  downloaded through the virtual repository, sha256 equal")
+PY
+  echo "  download took $(( $(date +%s) - start )) s"
+  kill "${SAMPLER}" 2>/dev/null || true
+  echo "  server peak RSS during upload and download: $(( $(sort -n "${WORK}/rss.txt" | tail -1) / 1024 )) MiB (baseline $(( $(head -1 "${WORK}/rss.txt") / 1024 )) MiB) for a ${HF_GATE_LARGE_GIB} GiB file"
+  rm -rf "${BIGSRC}" "${WORK}/hf-home-big"
+fi
+
+echo "== 14. an administrator removes a repository id and releases the organisation's claim"
+curl -fsS -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/huggingface/models%2Fhf-internal-testing%2Fhosted-copy" | grep -q '"commits_removed":1' || fail "deleting hosted-copy"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/claims/hf-internal-testing")" = 409 ] ||
+  fail "released an organisation that still holds commits"
+for id in hosted-only hosted-cli hosted-big; do
+  curl -s -o /dev/null -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/huggingface/models%2Fhf-internal-testing%2F${id}"
+done
+curl -fsS -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/claims/hf-internal-testing" | grep -q '"released"' || fail "releasing the organisation"
+[ "$(status "${VIRTUAL}/api/models/${MODEL}/revision/main")" = 200 ] ||
+  fail "${MODEL} is not served through the virtual repository after the claim was released"
+echo "  the id was deleted, the claim released, and the proxy's model is served again"
 
 echo "PASS: huggingface gate"

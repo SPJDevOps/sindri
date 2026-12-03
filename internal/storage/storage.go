@@ -81,6 +81,26 @@ type BlobStore interface {
 	PurgeUploads(ctx context.Context, olderThan time.Time) (int, error)
 }
 
+type sizeHintKey struct{}
+
+// WithSizeHint tells CreateUpload how many bytes the caller expects to append, so
+// a backend that stages in parts can size them: S3 allows ten thousand parts, so
+// a fixed part size caps the object. The hint is advisory. A wrong hint, or
+// none, changes how the bytes are cut up and never which bytes are stored. A
+// size below zero is no hint.
+func WithSizeHint(ctx context.Context, size int64) context.Context {
+	if size < 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, sizeHintKey{}, size)
+}
+
+// SizeHint returns the size WithSizeHint recorded.
+func SizeHint(ctx context.Context) (int64, bool) {
+	size, ok := ctx.Value(sizeHintKey{}).(int64)
+	return size, ok
+}
+
 // Prober is implemented by stores that can cheaply check they are reachable.
 // It is optional: the readiness endpoint probes a store only when it is
 // implemented, so a backend without a cheap check is simply not probed.

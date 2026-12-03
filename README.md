@@ -75,7 +75,7 @@ publishes an npm package.
 ## What you get
 
 - **Protocols:** OCI (Docker images and Helm charts), PyPI, npm, and Hugging Face (models
-  and datasets; download today, upload in a later release).
+  and datasets: download, and upload over LFS; Xet upload follows in 1.11).
 - **Repositories:** hosted, proxy, and virtual, kept deliberately separate. A proxy can
   never serve a name you publish, which is the defence against dependency confusion.
 - **Lifecycle:** stages and promotion that change an artifact's trust status without
@@ -139,8 +139,9 @@ What comes next, in order. The full plan and the reasons for the order are in
 
 1. **npm provenance verification.** Signature verification for OCI images shipped in 1.9
    ([Signatures](docs/signatures.md)); the same check for npm provenance is next.
-2. **Hugging Face models and datasets** as the fourth protocol: hosted, proxy, and virtual
-   behind `HF_ENDPOINT`, air-gapped deployments included.
+2. **Xet upload for Hugging Face.** Models and datasets are served, hosted, proxied and
+   virtual, and uploaded over LFS; clients with `hf_xet` set `HF_HUB_DISABLE_XET=1` until Xet
+   upload follows.
 3. **High availability.** Several replicas behind a load balancer, with upload sessions
    shared between them, and separate `--api-only` and `--worker-only` modes. Today Sindri
    runs as one replica, because upload sessions live in memory.
