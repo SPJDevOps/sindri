@@ -773,11 +773,19 @@ func applyHFOps(base, puts []HFFile, deleteFiles, deleteFolders []string) []HFFi
 	for _, p := range deleteFiles {
 		delete(tree, p)
 	}
-	for _, dir := range deleteFolders {
-		prefix := strings.TrimSuffix(dir, "/") + "/"
+	if len(deleteFolders) > 0 {
+		// One pass over the tree, asking of each path whether any directory above it
+		// is deleted, so the cost is paths times depth and not paths times folders.
+		dirs := make(map[string]bool, len(deleteFolders))
+		for _, dir := range deleteFolders {
+			dirs[strings.TrimSuffix(dir, "/")] = true
+		}
 		for path := range tree {
-			if strings.HasPrefix(path, prefix) {
-				delete(tree, path)
+			for i := 0; i < len(path); i++ {
+				if path[i] == '/' && dirs[path[:i]] {
+					delete(tree, path)
+					break
+				}
 			}
 		}
 	}

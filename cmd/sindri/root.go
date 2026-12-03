@@ -11,6 +11,6 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	cmd.AddCommand(newVersionCmd(), newServeCmd(), newConfigCmd(), newApplyCmd(), newDiffCmd(), newGCCmd(), newProbeCmd())
+	cmd.AddCommand(newVersionCmd(), newServeCmd(), newConfigCmd(), newApplyCmd(), newDiffCmd(), newGCCmd(), newProbeCmd(), newHuggingFaceCmd())
 	return cmd
 }

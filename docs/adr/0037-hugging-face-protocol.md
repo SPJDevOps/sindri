@@ -751,9 +751,47 @@ that variable. Nothing in v1.10.0 depends on Xet.
       download is left to the implementation, which must also work with several replicas
       (HA): a waiter on another replica may fall back to its own fill.
     - **The S3 part size must suit multi-gigabyte files** (the fixed 8 MiB part caps an object
-      far below the Hub's largest). The formula is left to the large-files work, with the
-      measurements: a multi-gigabyte push, a pull through a proxy, GC with large blobs. This ADR
-      sets no numeric target.
+     at about 84 GB, which is 10,000 parts). The upload built in PR 4 sizes it, and the numbers
+     are below.
+     - *Part size.* `storage.WithSizeHint(ctx, size)` carries the size an upload expects, and
+       `s3store` starts the upload at the configured part size or, when the object would need
+       more than 9,000 parts, at the smallest whole number of MiB that fits it in 9,000. `cas.Put`
+       passes its `size` argument and the LFS PUT, whose `Content-Length` is signed, passes the
+       signed size. With no hint, or a wrong one, the part size doubles every 2,000 parts, which
+       reaches about 480 GB from 8 MiB. A hint is advice: the storage conformance suite stores the
+       same bytes with an exact, a far-too-small, a far-too-large and no hint on every backend.
+     - *The commit of a staged object.* A single `CopyObject` takes a source of 5 GiB at most, so
+       a staged object over that size, which the Hub's multi-gigabyte files are, failed at the
+       last step of its upload. `s3store` now copies an object over `Config.CopyThreshold`
+       (default 4 GiB) with `UploadPartCopy` in parts of that size. The conformance suite runs a
+       third time against MinIO with the threshold at 6 MiB, so the path runs on every
+       `make test-integration` without a 5 GiB blob.
+     - *Measured*, 2026-12-03, Apple M-series, Go 1.27.4, MinIO from the pinned image in Docker
+       Desktop, on the integration test `TestHFUpload_ALargeFileStreamsThroughOneLFSPutIntoMinIOInBoundedMemory`
+       (`SINDRI_HF_LARGE_GIB=5`; it moves ten GiB through Docker and is off by default). A
+       synthetic 5 GiB file through the single LFS PUT, server and client in one process, the
+       client streaming: hashing the file 1.9 s; the PUT 35.9 s, 143 MiB/s; **peak heap in
+       use 31 MiB** (5 MiB before), peak `Sys` 42 MiB, **peak RSS 65 MiB** (39 MiB before the
+       PUT). The object committed (it is over the old copy limit, so it took the multipart copy),
+       and a streamed download of 3.2 s hashed equal. The test fails above a 512 MiB budget.
+     - *Measured through the real binary*, `scripts/huggingface-gate.sh` with
+       `HF_GATE_LARGE_GIB=3`, `huggingface_hub` 2.5.0 with `HF_HUB_DISABLE_XET=1`, filesystem
+       storage: a 3 GiB file went up
+       by `upload_folder` as 48 multipart parts of 64 MiB, with the second pass of the completion, in
+       10 s, and came back through the virtual repository in 9 s with a sha256 equal to the source's.
+       The server's resident set, sampled every 0.2 s with `ps`, was 50 MiB when the step began and 50
+       MiB at its peak. Run again after the review fixes: upload 9 s, of which the completion, the
+       second pass over 48 parts, took 4.1 s (the server logs `hugging face upload completed` with
+       `elapsed`); download 12 s; resident set 35 MiB at the start of the step and 42 MiB at its peak.
+       The completion reads at about 750 MiB/s from the filesystem backend; on S3 it is bounded by the
+       network, so a proxy in front with a timeout under a minute can still cut a very large one, which
+       the detached run and the lock are for.
+     - *GC.* A collection run while a single PUT was half its body in, while a multipart upload
+       had two of three parts in, and while an upload was staged and not yet committed, collected
+       nothing of it and the upload then committed
+       (`TestHFGC_*`). Expired staging, rows and bytes, is collected by the collector alone.
+     - Not measured here, for a later PR: a pull of a large file through a proxy, and GC of a
+       large blob on S3.
 
 14. **Error shape.** The adapter answers in the Hub's shapes: API errors as JSON
     `{"error": "<message>"}`, `resolve` errors as `text/plain`, both with `X-Error-Code`
@@ -802,6 +840,96 @@ Made while building the read path (PR 3 of M15, 2026-12-03).
 - **Retention.** A tree entry evicted by the SIN-73 pass takes the cached files of its commit with it,
   so a cached file is evictable like an npm or PyPI one. An administrator purges a cached file, a
   nested path included, with the file DELETE of the management API.
+
+Made while building hosted upload (PR 4 of M15, 2026-12-03).
+
+- **Decision 9, a part is a blob, not a staged upload.** `BlobStore` staging uploads cannot do what
+  the decision needs: a session is an in-process object that no other replica can find, and
+  there is no read of its bytes before `CommitUpload`. So a part is committed through `cas` as a
+  blob of its own, and migration 00024 adds `hf_staged_parts(repo_id, actor, oid, part_number,
+  blob_digest, size, expires_at)`, the staging scope the decision names, keyed as it says. Its
+  unexpired rows are a GC root, and the garbage collector deletes expired rows with their
+  blobs (`internal/gc`, the same sweep as `hf_staged_blobs`). The completion reads the parts in
+  order through `cas`, hashes the whole, refuses unless sha256 and length are the signed ones,
+  records the staged blob and deletes the part rows. It does not call `AbortUpload` or
+  `PurgeUploads`, and the bytes of the parts are reclaimed only by the collector after the
+  grace period, which is what "delete bytes only in `internal/gc`" asks. A part's etag is its
+  own sha256 and the completion refuses an etag that is not the stored part's. The cost is the
+  second pass the decision already accepts, and the parts' bytes held until the collector runs.
+  `PurgeExpiredHFStaging` deletes expired rows only, in the daily purge job, so staging rows of
+  a blob that lives on do not pile up; a commit deletes the rows it consumed.
+- **Decision 7, the signed URL.** The three routes are `PUT /huggingface/{repo}/lfs/objects/{oid}`,
+  `PUT .../objects/{oid}/parts/{n}` and `POST .../objects/{oid}/complete`. The credential is five
+  query parameters: `k` (key id), `e` (expiry, unix seconds), `a` (actor), `s` (size) and `g`
+  (HMAC-SHA256, base64url) over the domain, method, action, repository, oid, actor, size, part
+  number and expiry, each length-prefixed. Any failure is one `403` with no detail. The lifetime
+  is an hour plus the object's size at 1 MiB/s, at most seven days, and expiry is checked when a
+  request starts. The key table is `hf_signing_keys` (migration 00024): the highest `seq` signs,
+  every row verifies, and a key is deleted only once its successor has been current for eight
+  days (`HFKeyOverlap`, the longest lifetime plus a day), so rotating twice in a row does not
+  shorten the overlap. Rotation is `sindri huggingface rotate-signing-key`, which calls
+  `POST /api/v1/huggingface/signing-key/rotate` (admin), and a worker job that runs every 30 days
+  and replaces a key only when it is at least 25 days old. The "default monthly" is not a setting:
+  there is none, because an operator who wants a different moment runs the command.
+  `TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth` is the named guard, and walks every
+  route kind, so a new one is bearer-protected unless it says it is signed.
+- **Decision 7, verify.** The verify action's `href` is `{id}.git/info/lfs/verify`, an ordinary
+  route authorized as a write, which answers `200` when the object is staged by the caller for the
+  repository or placed where they can read it, and `404` otherwise.
+- **Decision 9, bounds and ids.** An inline `file` of 10 MiB or more is refused, not only one above
+  it, so the commit refuses exactly what preupload sends through LFS. Preupload's `oid` for a path in
+  the branch's head is the file's sha256 when it is LFS and its git blob id otherwise, which is
+  what the client compares with its own `_local_oid`. `preupload`, the batch call, verify, commit
+  and the ref routes need the repository id to exist, as the Hub does, and answer `RepoNotFound`
+  before `create_repo`. `create_repo` of an id that exists answers `200` and not `409`. A caller
+  who staged a blob is not told it is present in a batch answer, as the decision says: a retry of
+  an interrupted upload sends the file again.
+- **Decision 9, multipart.** A multipart upload is offered when the client lists `multipart` and the
+  object is over one chunk. The chunk is 64 MiB, or larger for an object that would otherwise need
+  more than 10,000 parts. Without `multipart`, every object is one PUT.
+- **Decision 9, the URLs Sindri answers with.** `create_repo` answers `{"url": "<endpoint>/models/<id>"}`
+  and a commit answers `commitUrl` as `<endpoint>/models/<id>/commit/<oid>`, with `datasets/` for a
+  dataset, not the bare `<endpoint>/<id>` the decision writes. Both parse in `huggingface_hub` 2.5.0 and
+  0.36.0 on an endpoint with a path; the bare form fails in 0.36.0. Tried against both on 2026-12-03:
+  2.5.0 uploads with `HF_HUB_DISABLE_XET=1`; 0.36.0 uploads with or without it, because it offers
+  `xet` among its transfers and takes the `basic` or `multipart` Sindri answers; 0.36.0 fails
+  locally on a commit that changes nothing, because it builds that URL itself from the endpoint.
+- **Decision 7, review fixes (PR 4).**
+  - *A batch is bounded.* The part URLs one batch answer mints are counted from the declared sizes
+    before any is minted, and above 10,000 the answer is `413`. The largest object a batch accepts is
+    now 1 TiB, down from 5 TiB, since the Hub stops at 50 GB a file; a bigger one gets a per-object
+    error in the LFS shape.
+  - *A key lives about two months.* A key signs for 25 to 30 days until a rotation replaces it, and is
+    deleted by the first rotation after its successor has been current for 8 days, 25 to 30 days
+    later: up to about 60 days from creation. `--revoke-previous` (CLI, and `?revoke_previous=true` on
+    the admin route) deletes every earlier key at once, for a key that leaked. Replicas cache the
+    key set for 30 seconds, so a signature that verifies against the cache is accepted only after
+    its key is read again from the database: a revocation stops its URLs on the next request on
+    every replica. Only a valid signature costs that query, so forged URLs cannot drive one per
+    request.
+  - *The completion survives a proxy timeout.* `huggingface_hub` 2.5.0 sets no read timeout on the
+    completion call (`timeout=None` in its client), so only a proxy in front can cut it. The
+    completion now runs detached from the request, under a per-(repository, actor, oid) advisory
+    lock, with a six hour bound; a retry waits on the lock, finds the object staged and answers `200`.
+    The chained-hash-state and server-side assembly design was not built: it changes the storage
+    interface and the part format, and the detached run is correct today. The second pass stays, and
+    its cost is measured below. A completion that fails the hash drops the part rows.
+  - *Part buffers are bounded.* An S3 upload whose size hint makes parts over 64 MiB takes its part
+    size from a 1 GiB budget (`Config.MaxBufferBytes`) shared by such uploads, and waits for it;
+    ordinary uploads never wait. A part is never larger than S3's 5 GiB.
+  - *Removing an id* is refused with `409` when any commit of it has ledger history, and writes a row
+    to `hf_repo_deletions`. A multipart copy abandoned on a content addressed key is aborted by the
+    staging purge.
+- **Decision 4, the Xet token** still answers `405`, and the message now says to set
+  `HF_HUB_DISABLE_XET=1`.
+- **Decision 6, releasing a claim.** `ReleaseClaim` and `DELETE .../claims/{name}` serve hosted
+  Hugging Face repositories. A name with no slash is an organisation and releases every package it
+  claims across models and datasets, root-level names included; a name such as `models/acme/x`
+  releases that package. A claim is "emptied" when its package has no commit, and a commit is
+  immutable, so `DELETE /api/v1/repositories/{repo}/huggingface/{name}` (admin) removes every
+  commit and ref of one id, records a removal event for each ref in `hf_ref_events`, and keeps the
+  package row, which is the claim. Bytes stay for the collector. After the release the id can be
+  created again.
 
 ## Consequences
 

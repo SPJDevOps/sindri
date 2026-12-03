@@ -56,12 +56,12 @@ Das beantwortet Kubernetes und CI/CD nicht mehr „Existiert dieses Image?", son
 
 ### 3.2 Ein Kern, viele Protokolle
 
-Multi-Protokoll (OCI, npm, PyPI, Maven, Helm) ist Pflicht — aber nicht als lose Sammlung von Einzel-Features, sondern über einen gemeinsamen content-addressable Kern:
+Multi-Protokoll (OCI, npm, PyPI, Hugging Face, Maven, Helm) ist Pflicht — aber nicht als lose Sammlung von Einzel-Features, sondern über einen gemeinsamen content-addressable Kern:
 
 ```
 ┌───────────────────────────────────────────┐
 │           Protocol Adapters                │
-│  OCI │ npm │ PyPI │ Maven │ Helm            │
+│  OCI │ npm │ PyPI │ HF │ Maven │ Helm      │
 └──────┬──────┬───────┬───────┬───────┬──────┘
        └──────┴───────┴───────┴───────┘
                      │

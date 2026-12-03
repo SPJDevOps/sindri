@@ -7,10 +7,123 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const deleteExpiredHFStaging = `-- name: DeleteExpiredHFStaging :one
+WITH blobs_gone AS (
+    DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
+), parts_gone AS (
+    DELETE FROM hf_staged_parts WHERE expires_at <= now() RETURNING 1
+)
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone))::bigint AS removed
+`
+
+// Rows only, never bytes: an expired row stops being a root, and the garbage
+// collector reclaims the blob when nothing else reaches it. The sweep deletes
+// the rows of a blob it collects; this deletes the rows of a blob that lives on
+// for another reason, so they do not pile up.
+func (q *Queries) DeleteExpiredHFStaging(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, deleteExpiredHFStaging)
+	var removed int64
+	err := row.Scan(&removed)
+	return removed, err
+}
+
+const deleteHFRef = `-- name: DeleteHFRef :execrows
+DELETE FROM hf_refs WHERE package_id = $1 AND ref = $2 AND kind = $3
+`
+
+type DeleteHFRefParams struct {
+	PackageID uuid.UUID `json:"package_id"`
+	Ref       string    `json:"ref"`
+	Kind      string    `json:"kind"`
+}
+
+func (q *Queries) DeleteHFRef(ctx context.Context, arg DeleteHFRefParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteHFRef, arg.PackageID, arg.Ref, arg.Kind)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteHFStagedBlobs = `-- name: DeleteHFStagedBlobs :exec
+DELETE FROM hf_staged_blobs
+WHERE repo_id = $1 AND actor = $2 AND blob_digest = ANY($3::text[])
+`
+
+type DeleteHFStagedBlobsParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	Digests []string  `json:"digests"`
+}
+
+// The commit consumed these: they are placed now.
+func (q *Queries) DeleteHFStagedBlobs(ctx context.Context, arg DeleteHFStagedBlobsParams) error {
+	_, err := q.db.Exec(ctx, deleteHFStagedBlobs, arg.RepoID, arg.Actor, arg.Digests)
+	return err
+}
+
+const deleteHFStagedParts = `-- name: DeleteHFStagedParts :exec
+DELETE FROM hf_staged_parts WHERE repo_id = $1 AND actor = $2 AND oid = $3
+`
+
+type DeleteHFStagedPartsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Oid    string    `json:"oid"`
+}
+
+func (q *Queries) DeleteHFStagedParts(ctx context.Context, arg DeleteHFStagedPartsParams) error {
+	_, err := q.db.Exec(ctx, deleteHFStagedParts, arg.RepoID, arg.Actor, arg.Oid)
+	return err
+}
+
+const deleteOtherHFSigningKeys = `-- name: DeleteOtherHFSigningKeys :execrows
+DELETE FROM hf_signing_keys WHERE id <> $1
+`
+
+// Revokes every key but the one named: a leaked key stops verifying at once, and
+// so does every URL signed with an older one.
+func (q *Queries) DeleteOtherHFSigningKeys(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOtherHFSigningKeys, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteSupersededHFSigningKeys = `-- name: DeleteSupersededHFSigningKeys :execrows
+DELETE FROM hf_signing_keys k
+WHERE (SELECT min(n.created_at) FROM hf_signing_keys n WHERE n.seq > k.seq)
+      < now() - ($1::bigint * interval '1 second')
+`
+
+// A key goes once the next newer key has been current for longer than the
+// overlap, which the caller sets above the longest URL lifetime: a URL signed
+// with it has expired by then. The newest key has no successor and stays.
+func (q *Queries) DeleteSupersededHFSigningKeys(ctx context.Context, overlapSeconds int64) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteSupersededHFSigningKeys, overlapSeconds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getBlobSize = `-- name: GetBlobSize :one
+SELECT size FROM blobs WHERE digest = $1
+`
+
+func (q *Queries) GetBlobSize(ctx context.Context, digest string) (int64, error) {
+	row := q.db.QueryRow(ctx, getBlobSize, digest)
+	var size int64
+	err := row.Scan(&size)
+	return size, err
+}
 
 const getHFFile = `-- name: GetHFFile :one
 SELECT f.id, f.version_id, f.blob_digest, f.filename, f.media_type, f.metadata, f.upstream_gone_at, f.yanked_at, f.yank_reason, f.yanked_by, v.version, b.size AS blob_size FROM files f
@@ -99,6 +212,25 @@ func (q *Queries) GetHFRef(ctx context.Context, arg GetHFRefParams) (GetHFRefRow
 	return i, err
 }
 
+const getHFStagedBlob = `-- name: GetHFStagedBlob :one
+SELECT size FROM hf_staged_blobs
+WHERE repo_id = $1 AND blob_digest = $2 AND actor = $3 AND expires_at > now()
+`
+
+type GetHFStagedBlobParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	BlobDigest string    `json:"blob_digest"`
+	Actor      string    `json:"actor"`
+}
+
+// The unexpired staging this actor made for this repository, or no row.
+func (q *Queries) GetHFStagedBlob(ctx context.Context, arg GetHFStagedBlobParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getHFStagedBlob, arg.RepoID, arg.BlobDigest, arg.Actor)
+	var size int64
+	err := row.Scan(&size)
+	return size, err
+}
+
 const hFOrgClaimedInRepo = `-- name: HFOrgClaimedInRepo :one
 SELECT EXISTS (
     SELECT 1 FROM packages
@@ -125,6 +257,22 @@ func (q *Queries) HFOrgClaimedInRepo(ctx context.Context, arg HFOrgClaimedInRepo
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const hFPackageHasLedgerHistory = `-- name: HFPackageHasLedgerHistory :one
+SELECT EXISTS (
+    SELECT 1 FROM versions v
+    JOIN lifecycle_events e ON e.subject_digest = v.manifest_digest
+    WHERE v.package_id = $1
+)::bool AS has_history
+`
+
+// Whether any commit of a package has a manifest the lifecycle ledger refers to.
+func (q *Queries) HFPackageHasLedgerHistory(ctx context.Context, packageID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hFPackageHasLedgerHistory, packageID)
+	var has_history bool
+	err := row.Scan(&has_history)
+	return has_history, err
 }
 
 const insertHFRefEvent = `-- name: InsertHFRefEvent :exec
@@ -154,6 +302,42 @@ func (q *Queries) InsertHFRefEvent(ctx context.Context, arg InsertHFRefEventPara
 		arg.Actor,
 		arg.Message,
 	)
+	return err
+}
+
+const insertHFRepoDeletion = `-- name: InsertHFRepoDeletion :exec
+INSERT INTO hf_repo_deletions (repository, package, commits, deleted_by)
+VALUES ($1, $2, $3, $4)
+`
+
+type InsertHFRepoDeletionParams struct {
+	Repository string `json:"repository"`
+	Package    string `json:"package"`
+	Commits    int32  `json:"commits"`
+	DeletedBy  string `json:"deleted_by"`
+}
+
+func (q *Queries) InsertHFRepoDeletion(ctx context.Context, arg InsertHFRepoDeletionParams) error {
+	_, err := q.db.Exec(ctx, insertHFRepoDeletion,
+		arg.Repository,
+		arg.Package,
+		arg.Commits,
+		arg.DeletedBy,
+	)
+	return err
+}
+
+const insertHFSigningKey = `-- name: InsertHFSigningKey :exec
+INSERT INTO hf_signing_keys (id, secret) VALUES ($1, $2)
+`
+
+type InsertHFSigningKeyParams struct {
+	ID     string `json:"id"`
+	Secret []byte `json:"secret"`
+}
+
+func (q *Queries) InsertHFSigningKey(ctx context.Context, arg InsertHFSigningKeyParams) error {
+	_, err := q.db.Exec(ctx, insertHFSigningKey, arg.ID, arg.Secret)
 	return err
 }
 
@@ -271,6 +455,30 @@ func (q *Queries) ListHFCommits(ctx context.Context, packageID uuid.UUID) ([]Lis
 	return items, nil
 }
 
+const listHFPackageVersionIDs = `-- name: ListHFPackageVersionIDs :many
+SELECT id FROM versions WHERE package_id = $1
+`
+
+func (q *Queries) ListHFPackageVersionIDs(ctx context.Context, packageID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listHFPackageVersionIDs, packageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHFRefs = `-- name: ListHFRefs :many
 SELECT hr.ref, hr.kind, v.version
 FROM hf_refs hr
@@ -303,6 +511,171 @@ func (q *Queries) ListHFRefs(ctx context.Context, packageID uuid.UUID) ([]ListHF
 		return nil, err
 	}
 	return items, nil
+}
+
+const listHFSigningKeys = `-- name: ListHFSigningKeys :many
+SELECT id, secret, created_at FROM hf_signing_keys ORDER BY seq DESC
+`
+
+type ListHFSigningKeysRow struct {
+	ID        string    `json:"id"`
+	Secret    []byte    `json:"secret"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Every key verification accepts, newest first. The first row signs.
+func (q *Queries) ListHFSigningKeys(ctx context.Context) ([]ListHFSigningKeysRow, error) {
+	rows, err := q.db.Query(ctx, listHFSigningKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFSigningKeysRow{}
+	for rows.Next() {
+		var i ListHFSigningKeysRow
+		if err := rows.Scan(&i.ID, &i.Secret, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHFStagedBlobs = `-- name: ListHFStagedBlobs :many
+SELECT blob_digest, size FROM hf_staged_blobs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND blob_digest = ANY($3::text[])
+`
+
+type ListHFStagedBlobsParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	Digests []string  `json:"digests"`
+}
+
+type ListHFStagedBlobsRow struct {
+	BlobDigest string `json:"blob_digest"`
+	Size       int64  `json:"size"`
+}
+
+// The unexpired staging this actor made for this repository, for several digests.
+func (q *Queries) ListHFStagedBlobs(ctx context.Context, arg ListHFStagedBlobsParams) ([]ListHFStagedBlobsRow, error) {
+	rows, err := q.db.Query(ctx, listHFStagedBlobs, arg.RepoID, arg.Actor, arg.Digests)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFStagedBlobsRow{}
+	for rows.Next() {
+		var i ListHFStagedBlobsRow
+		if err := rows.Scan(&i.BlobDigest, &i.Size); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHFStagedParts = `-- name: ListHFStagedParts :many
+SELECT part_number, blob_digest, size FROM hf_staged_parts
+WHERE repo_id = $1 AND actor = $2 AND oid = $3 AND expires_at > now()
+ORDER BY part_number
+`
+
+type ListHFStagedPartsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Oid    string    `json:"oid"`
+}
+
+type ListHFStagedPartsRow struct {
+	PartNumber int32  `json:"part_number"`
+	BlobDigest string `json:"blob_digest"`
+	Size       int64  `json:"size"`
+}
+
+func (q *Queries) ListHFStagedParts(ctx context.Context, arg ListHFStagedPartsParams) ([]ListHFStagedPartsRow, error) {
+	rows, err := q.db.Query(ctx, listHFStagedParts, arg.RepoID, arg.Actor, arg.Oid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFStagedPartsRow{}
+	for rows.Next() {
+		var i ListHFStagedPartsRow
+		if err := rows.Scan(&i.PartNumber, &i.BlobDigest, &i.Size); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockHFClaimRows = `-- name: LockHFClaimRows :many
+SELECT p.id, p.normalized_name,
+       EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id)::bool AS has_versions
+FROM packages p
+WHERE p.repo_id = $1
+  AND (p.normalized_name = ANY($2::text[])
+       OR EXISTS (
+           SELECT 1 FROM unnest($3::text[]) AS pre
+           WHERE starts_with(p.normalized_name, pre)))
+ORDER BY p.normalized_name
+FOR UPDATE OF p
+`
+
+type LockHFClaimRowsParams struct {
+	RepoID   uuid.UUID `json:"repo_id"`
+	Names    []string  `json:"names"`
+	Prefixes []string  `json:"prefixes"`
+}
+
+type LockHFClaimRowsRow struct {
+	ID             uuid.UUID `json:"id"`
+	NormalizedName string    `json:"normalized_name"`
+	HasVersions    bool      `json:"has_versions"`
+}
+
+// The package rows of a Hugging Face organisation claim: the exact names
+// ("models/acme", "datasets/acme") and the prefixes ("models/acme/"). They are
+// locked, so a commit that would reuse a row waits for the release.
+func (q *Queries) LockHFClaimRows(ctx context.Context, arg LockHFClaimRowsParams) ([]LockHFClaimRowsRow, error) {
+	rows, err := q.db.Query(ctx, lockHFClaimRows, arg.RepoID, arg.Names, arg.Prefixes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LockHFClaimRowsRow{}
+	for rows.Next() {
+		var i LockHFClaimRowsRow
+		if err := rows.Scan(&i.ID, &i.NormalizedName, &i.HasVersions); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockHFSigningKeys = `-- name: LockHFSigningKeys :exec
+SELECT pg_advisory_xact_lock(hashtext('sindri.hf_signing_keys'))
+`
+
+// Serialises key creation and rotation across replicas for one transaction.
+func (q *Queries) LockHFSigningKeys(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, lockHFSigningKeys)
+	return err
 }
 
 const setVersionManifest = `-- name: SetVersionManifest :exec
@@ -339,6 +712,64 @@ func (q *Queries) UpsertHFRef(ctx context.Context, arg UpsertHFRefParams) error 
 		arg.Ref,
 		arg.Kind,
 		arg.VersionID,
+	)
+	return err
+}
+
+const upsertHFStagedBlob = `-- name: UpsertHFStagedBlob :exec
+INSERT INTO hf_staged_blobs (repo_id, blob_digest, size, actor, expires_at)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (repo_id, blob_digest, actor)
+DO UPDATE SET size = EXCLUDED.size, expires_at = EXCLUDED.expires_at
+`
+
+type UpsertHFStagedBlobParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	BlobDigest string    `json:"blob_digest"`
+	Size       int64     `json:"size"`
+	Actor      string    `json:"actor"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// A verified upload waiting for the commit that places it. The blob row exists:
+// the CAS reserved it before the bytes landed.
+func (q *Queries) UpsertHFStagedBlob(ctx context.Context, arg UpsertHFStagedBlobParams) error {
+	_, err := q.db.Exec(ctx, upsertHFStagedBlob,
+		arg.RepoID,
+		arg.BlobDigest,
+		arg.Size,
+		arg.Actor,
+		arg.ExpiresAt,
+	)
+	return err
+}
+
+const upsertHFStagedPart = `-- name: UpsertHFStagedPart :exec
+INSERT INTO hf_staged_parts (repo_id, actor, oid, part_number, blob_digest, size, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (repo_id, actor, oid, part_number)
+DO UPDATE SET blob_digest = EXCLUDED.blob_digest, size = EXCLUDED.size, expires_at = EXCLUDED.expires_at
+`
+
+type UpsertHFStagedPartParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Actor      string    `json:"actor"`
+	Oid        string    `json:"oid"`
+	PartNumber int32     `json:"part_number"`
+	BlobDigest string    `json:"blob_digest"`
+	Size       int64     `json:"size"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+func (q *Queries) UpsertHFStagedPart(ctx context.Context, arg UpsertHFStagedPartParams) error {
+	_, err := q.db.Exec(ctx, upsertHFStagedPart,
+		arg.RepoID,
+		arg.Actor,
+		arg.Oid,
+		arg.PartNumber,
+		arg.BlobDigest,
+		arg.Size,
+		arg.ExpiresAt,
 	)
 	return err
 }

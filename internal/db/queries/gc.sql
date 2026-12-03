@@ -33,6 +33,9 @@ WITH RECURSIVE roots (digest) AS (
     UNION
     -- An upload waiting for the commit that places it (ADR 37 decision 9).
     SELECT blob_digest FROM hf_staged_blobs WHERE expires_at > now()
+    UNION
+    -- A part of an upload in flight, until its completion or its expiry.
+    SELECT blob_digest FROM hf_staged_parts WHERE expires_at > now()
 ),
 edges (from_digest, to_digest) AS (
     SELECT parent_digest, child_digest FROM manifest_children
@@ -103,6 +106,7 @@ SELECT (
     OR EXISTS (SELECT 1 FROM lifecycle_events WHERE subject_digest = sqlc.arg('digest'))
     OR EXISTS (SELECT 1 FROM versions WHERE manifest_digest = sqlc.arg('digest'))
     OR EXISTS (SELECT 1 FROM hf_staged_blobs WHERE blob_digest = sqlc.arg('digest') AND expires_at > now())
+    OR EXISTS (SELECT 1 FROM hf_staged_parts WHERE blob_digest = sqlc.arg('digest') AND expires_at > now())
     OR EXISTS (
         SELECT 1
         FROM manifest_subjects ms
@@ -125,6 +129,10 @@ DELETE FROM repository_blobs WHERE digest = $1;
 -- and the re-check both treat an unexpired row as a root, so only an expired row
 -- can reach here with the blob (ADR 37 decision 9).
 DELETE FROM hf_staged_blobs WHERE blob_digest = $1 AND expires_at <= now();
+
+-- name: GCDeleteExpiredStagedParts :exec
+-- The same for a part of an upload that never completed.
+DELETE FROM hf_staged_parts WHERE blob_digest = $1 AND expires_at <= now();
 
 -- name: GCDeleteSubjectOwners :exec
 DELETE FROM subject_owners WHERE digest = $1;

@@ -134,7 +134,8 @@ func (s *Store) Put(ctx context.Context, r io.Reader, expected model.Digest, siz
 		}
 	}
 
-	upload, err := s.NewUpload(ctx)
+	// A known size lets a backend that stages in parts size them to the object.
+	upload, err := s.NewUpload(storage.WithSizeHint(ctx, size))
 	if err != nil {
 		return storage.BlobInfo{}, err
 	}

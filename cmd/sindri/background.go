@@ -14,6 +14,7 @@ import (
 	"github.com/spj/sindri/internal/gc"
 	"github.com/spj/sindri/internal/notify"
 	"github.com/spj/sindri/internal/queue"
+	"github.com/spj/sindri/internal/registry"
 	"github.com/spj/sindri/internal/scan"
 	"github.com/spj/sindri/internal/scanjob"
 	"github.com/spj/sindri/internal/worker"
@@ -23,6 +24,10 @@ import (
 const (
 	jobEvictProxyCache = "evict_proxy_cache"
 	jobPurgeUploads    = "purge_uploads"
+	// jobRotateHFKey replaces the key that signs Hugging Face upload URLs when it
+	// is old enough (ADR 37 decision 7). Monthly, with no setting: an operator
+	// who wants one now runs `sindri huggingface rotate-signing-key`.
+	jobRotateHFKey = "rotate_hf_signing_key"
 )
 
 // finishedJobRetention is how long a finished job stays readable through
@@ -61,7 +66,19 @@ func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 			if err != nil {
 				return nil, err
 			}
-			return json.Marshal(map[string]int64{"uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries})
+			// Rows only; the collector reclaims what no other root reaches.
+			staging, err := a.reg.PurgeExpiredHFStaging(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(map[string]int64{"uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging})
+		},
+		jobRotateHFKey: func(ctx context.Context, _ queue.Job) (json.RawMessage, error) {
+			rot, err := a.reg.RotateHFSigningKey(ctx, false, registry.HFKeyRotateAfter)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(rot)
 		},
 	}
 	// Webhook deliveries have a lane of their own (workerLanes): a slow
@@ -85,6 +102,7 @@ func schedules(cfg config.Worker, scanning config.Scanning) []worker.Schedule {
 	s := []worker.Schedule{
 		{Kind: jobEvictProxyCache, Interval: cfg.Retention.Interval.Duration()},
 		{Kind: jobPurgeUploads, Interval: cfg.Retention.Interval.Duration()},
+		{Kind: jobRotateHFKey, Interval: registry.HFKeyRotateEvery},
 	}
 	if cfg.GC.Interval > 0 {
 		s = append(s, worker.Schedule{Kind: gc.JobKind, Interval: cfg.GC.Interval.Duration()})

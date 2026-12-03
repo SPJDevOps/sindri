@@ -297,6 +297,35 @@ differently:
   loader rejects the `signatures:` section. Remove both before rolling back. A bare gate
   rolls back without a change.
 
+## Behaviour changes in 1.10
+
+- **Hugging Face is a fourth protocol**, and `publicUrl` is required for a repository that
+  uses it. Migrations 00023 and 00024 are additive: the protocol list, the refs and staging
+  tables, the signing keys. See [Hugging Face](clients/huggingface.md).
+- **Upload works over LFS, and needs `HF_HUB_DISABLE_XET=1`** for `huggingface_hub` 2.x with
+  `hf_xet`, until Xet upload arrives in 1.11. Without it the client fails with a message
+  that names the variable. Downloads need no client setting.
+- **Three routes answer without a bearer token**: the single PUT, a part PUT and the
+  completion of an LFS upload, under `/huggingface/<repo>/lfs/`. The Hugging Face client sends
+  none to them. Each carries a signature in its query string, bound to the object, the
+  caller and an expiry, and only stages bytes the signature was minted for. If a proxy in
+  front of Sindri logs query strings, exclude that path. If your ingress lists Sindri's
+  paths (the Helm chart does), `/huggingface` is now one of them.
+- **A signing key is created in the database on first use** and replaced monthly by the
+  worker; no setting. `sindri huggingface rotate-signing-key` replaces it at once, and the
+  old one keeps verifying for eight days. For a key that leaked, add `--revoke-previous`: every
+  earlier key is deleted at once, and uploads in flight start again.
+- **The administrator can delete a hosted Hugging Face repository id and release its
+  organisation's claim**, for an id created by mistake. See
+  [Removing a repository id made by mistake](clients/huggingface.md#removing-a-repository-id-made-by-mistake).
+- **S3 uploads of large files**: staging parts grow with the file, and a committed object over
+  4 GiB is copied in parts, so the 80 GB ceiling and the 5 GiB copy failure are gone. Nothing to
+  configure.
+- **Rolling back to 1.9** needs the Hugging Face repositories removed from the configuration
+  first: 1.9 does not know the protocol. The staging and key tables stay, unused, and their
+  rows are never read by 1.9. Its garbage collector logs a foreign-key error for each staged
+  part and blob it would collect until you upgrade again, and loses nothing.
+
 ## Rolling back
 
 Every migration stays backward compatible for one release, so the previous

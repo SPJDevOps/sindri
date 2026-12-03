@@ -276,8 +276,11 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 	})
 
 	hfHandler := huggingface.Handler(huggingface.Options{
-		Resolver: resolver,
-		Auth:     chain,
+		Resolver:  resolver,
+		Auth:      chain,
+		PublicURL: cfg.PublicURL,
+		Logger:    logger,
+		RequestID: server.RequestIDFromContext,
 	})
 
 	var approvedFindings func(context.Context) (map[string]int64, error)

@@ -1,12 +1,19 @@
 # Using Sindri for Hugging Face models and datasets
 
 <!-- commands checked by: scripts/huggingface-gate.sh -->
+<!-- The gate also runs the two Python scripts below exactly as written (step 15). -->
 
 Sindri serves the Hugging Face Hub's API at `/huggingface/{repo}/`, so that
 `huggingface_hub`, `transformers` and `datasets` download from it by setting one
-environment variable. This release serves **downloads** from hosted, proxy and virtual
-repositories. **Uploads come in a later release**; until then a hosted repository can only
-be filled by the server's own tooling.
+environment variable. It serves **downloads** from hosted, proxy and virtual repositories,
+and **uploads** to hosted ones over LFS.
+
+> **Upload with `HF_HUB_DISABLE_XET=1`.** `huggingface_hub` 2.x uses the Xet transfer
+> protocol for upload whenever `hf_xet` is installed, which is its default, and asks the
+> server for a Xet write token first. Sindri serves Xet upload from v1.11.0 and not
+> before, so until then a client without this variable fails with the server's message
+> naming it. Set it for every upload. It changes nothing for downloads, and Sindri
+> speaks no Xet on download.
 
 Hub paths carry a repository id with a slash in it, so each Sindri repository is one
 path segment, and the client is pointed at that segment. Declare the repositories in the
@@ -39,23 +46,161 @@ Then use the clients as you would against the Hub:
 hf download hf-internal-testing/tiny-random-bert
 ```
 
+The same from Python, as a script that runs on its own. `huggingface_hub` reads
+`HF_ENDPOINT` once, **when it is imported**, and `transformers` and `datasets` import it, so
+set the variables before the first import, or export them in the shell as above and drop
+those lines:
+
+<!-- hf:python-download -->
 ```python
+import os
+
+# Before any Hugging Face import: the endpoint is read once, at import time.
+os.environ["HF_ENDPOINT"] = "http://localhost:8080/huggingface/models"
+os.environ["HF_TOKEN"] = os.environ["SINDRI_TOKEN"]  # any token with read access
+
+from datasets import load_dataset
 from huggingface_hub import hf_hub_download, snapshot_download
 from transformers import AutoConfig, AutoTokenizer
-from datasets import load_dataset
 
-hf_hub_download("hf-internal-testing/tiny-random-bert", "config.json")
-snapshot_download("hf-internal-testing/tiny-random-bert")
-AutoConfig.from_pretrained("hf-internal-testing/tiny-random-bert")
-AutoTokenizer.from_pretrained("hf-internal-testing/tiny-random-bert")
-load_dataset("nyu-mll/glue", "cola")
+model = "hf-internal-testing/tiny-random-bert"
+print(hf_hub_download(model, "config.json"))
+print(snapshot_download(model))
+print(AutoConfig.from_pretrained(model).model_type)
+print(AutoTokenizer.from_pretrained(model).__class__.__name__)
+print(load_dataset("nyu-mll/glue", "cola")["train"].num_rows)
 ```
+<!-- /hf:python-download -->
+
+Code that only uses `huggingface_hub` can pass the endpoint per call instead of through the
+environment: `HfApi(endpoint=..., token=...)`, or `endpoint=` and `token=` on
+`hf_hub_download` and `snapshot_download`. `transformers` and `datasets` have no such
+argument, so they need the variable.
 
 Models and datasets are separate namespaces in one repository, as on the Hub. A
 revision is a branch, a tag, or a 40-character commit id. Sindri serves every file
 itself, from `resolve`, over plain HTTP, and never redirects a client to a storage URL.
 It speaks no Xet: downloads need no client setting, and `huggingface_hub` falls back to
 ordinary HTTP on its own. Range requests are served, so an interrupted download resumes.
+
+## Uploading
+
+Upload goes to a **hosted** repository. A proxy and a virtual repository refuse it with
+`405`. Point the client at the hosted repository itself, not at a virtual one that has it as
+a member, and turn Xet off:
+
+```bash
+export HF_ENDPOINT=http://localhost:8080/huggingface/internal-models
+export HF_TOKEN="$SINDRI_TOKEN"        # a token with write access to that repository
+export HF_HUB_DISABLE_XET=1            # required until Xet upload arrives in v1.11.0
+
+hf upload acme/widget ./model-dir
+```
+
+From Python, as a script that runs on its own. `HF_HUB_DISABLE_XET` is read at import time
+like `HF_ENDPOINT`, so all three go before the import:
+
+<!-- hf:python-upload -->
+```python
+import os
+
+# Before importing huggingface_hub: these are read once, at import time.
+os.environ["HF_ENDPOINT"] = "http://localhost:8080/huggingface/internal-models"
+os.environ["HF_TOKEN"] = os.environ["SINDRI_TOKEN"]  # a token with write access
+os.environ["HF_HUB_DISABLE_XET"] = "1"  # required until Xet upload arrives in v1.11.0
+
+from huggingface_hub import HfApi
+
+api = HfApi()
+api.create_repo("acme/widget", exist_ok=True)
+api.upload_folder(folder_path="./model-dir", repo_id="acme/widget")
+
+# Commit on top of the commit you read, or fail with 412 if someone committed since.
+head = api.repo_info("acme/widget").sha
+api.upload_file(path_or_fileobj="weights.bin", path_in_repo="weights.bin",
+                repo_id="acme/widget", parent_commit=head)
+print(api.repo_info("acme/widget").sha)
+```
+<!-- /hf:python-upload -->
+
+A repository id always has a namespace, `acme/widget`: Sindri answers `400` to a bare name.
+`create_repo` is idempotent, and claims the id and its whole `acme/` organisation, so a proxy
+member of a virtual repository never answers for `acme/anything` from then on (see below).
+A model is the default; `repo_type="dataset"` makes a dataset. Spaces are not served.
+
+`huggingface_hub` 0.36 uploads too, and negotiates Xet down to LFS by itself, so it needs no
+variable. One thing fails there: an upload that changes nothing ("No files have been modified
+since last commit") raises a `ValueError` about an unknown `repo_type` on the client, because that
+version cannot read a repository URL on an endpoint with a path. Use 2.x for upload.
+
+What happens on the wire, so you can read a failure:
+
+1. `create_repo` and `preupload` decide, per file, whether it goes **inline** in the commit
+   (under 10 MiB) or through **LFS** (10 MiB and up). Sindri decides by size alone and
+   ignores `.gitattributes`; a commit enforces it again.
+2. For each LFS file the client asks the batch endpoint for upload URLs. They are absolute
+   URLs on `publicUrl`, signed for that one object, part and caller, and they carry no
+   bearer token: the client does not send one to them. A file over 64 MiB is cut into
+   parts when the client offers `multipart`, and parts may arrive in parallel.
+3. Sindri hashes every byte as it arrives and refuses a body that is not the object the URL
+   was signed for. Nothing is placed in the repository yet: the bytes are *staged* for you
+   and this repository, for 24 hours.
+4. The commit places them, and only if you uploaded them here or they are already placed in a
+   repository you can read. A `parent_commit` that is not the branch's head is a `412`.
+
+A file already placed in a repository you can read is not uploaded again: a second upload of the
+same bytes, to this id or another, sends none of them. The same bytes in a repository you cannot
+read are uploaded again, so an answer never tells you who else holds a file.
+
+A commit's id is a hash of its tree, so uploading the same files again gives the same commit
+and only moves the branch. Branches and tags (`create_branch`, `create_tag`, `delete_branch`,
+`delete_tag`) work, and a name that looks like a commit id (40 or 64 hex characters) is refused.
+Bounds: a commit body of 128 MiB, 100,000 operations, and inline files under 10 MiB.
+
+### Large files
+
+A file is streamed: Sindri holds a part, never the file, and an upload of several gibibytes
+runs in constant memory. On S3 the staging parts are sized from the file, so there is no 80 GB
+ceiling, and a committed object over 5 GiB is copied in parts. Signed URLs live an hour plus
+the time to move the object at 1 MiB/s, up to a week, and expiry is checked when a request
+starts, so a slow upload that began in time finishes. The measurements are in
+[ADR 37](../adr/0037-hugging-face-protocol.md).
+
+If the server is behind a proxy or load balancer, **exclude the query string of
+`/huggingface/*/lfs/` from its access log**: a signed URL is a credential for as long as it
+lives. Sindri never logs one.
+
+### The signing key
+
+Upload URLs are signed with a key kept in Postgres, so replicas share it, and nothing is
+configured. The worker replaces it monthly. To replace it now, for example after a leak:
+
+```bash
+sindri huggingface rotate-signing-key --server http://localhost:8080
+```
+
+The old key keeps verifying for eight days, longer than any URL it signed can live, so no
+upload in flight fails. Rotating twice quickly does not shorten that. If the key itself leaked,
+that overlap is the problem: `--revoke-previous` deletes every earlier key at once, so the leaked
+one stops verifying, and uploads in flight start again.
+
+### Removing a repository id made by mistake
+
+A commit is immutable, so none of its files can be deleted one at a time. A hosted
+`openai/x` created by accident holds the whole `openai/` organisation, which blocks a proxy
+from serving it. An administrator removes the id and then releases the claim:
+
+```bash
+curl -X DELETE -H "Authorization: Bearer $SINDRI_TOKEN" \
+  "http://localhost:8080/api/v1/repositories/internal-models/huggingface/models%2Fopenai%2Fx"
+curl -X DELETE -H "Authorization: Bearer $SINDRI_TOKEN" \
+  "http://localhost:8080/api/v1/repositories/internal-models/claims/openai"
+```
+
+The first deletes the id's commits and refs and keeps the name; the history of ref moves stays.
+The second releases the claim, here the organisation `openai`, and fails with `409` while
+any id of it still holds a commit. A name with a slash, such as `models/openai/x`, releases
+one package. The bytes are reclaimed by the garbage collector, like any other.
 
 ## A proxy of huggingface.co
 
@@ -154,7 +299,6 @@ such a repository enters can never pass, and `sindri config check` refuses it; u
 
 ## What is not served yet
 
-Uploads (`hf upload`, `create_repo`, `create_commit`, branches and tags), the Xet
-transfer protocol, spaces, and pull-request refs. These answer `405` or `404` in the Hub's
-error shape. Hosted upload is next; `huggingface_hub` 2.x with `hf_xet` will then need
-`HF_HUB_DISABLE_XET=1` until Xet upload follows.
+The Xet transfer protocol (v1.11.0), spaces, and pull-request refs (`create_pr`). They
+answer `405`, `400` or `404` in the Hub's error shape. Until Xet upload follows,
+`huggingface_hub` 2.x with `hf_xet` needs `HF_HUB_DISABLE_XET=1` to upload.

@@ -34,6 +34,7 @@ SELECT (
     OR EXISTS (SELECT 1 FROM lifecycle_events WHERE subject_digest = $1)
     OR EXISTS (SELECT 1 FROM versions WHERE manifest_digest = $1)
     OR EXISTS (SELECT 1 FROM hf_staged_blobs WHERE blob_digest = $1 AND expires_at > now())
+    OR EXISTS (SELECT 1 FROM hf_staged_parts WHERE blob_digest = $1 AND expires_at > now())
     OR EXISTS (
         SELECT 1
         FROM manifest_subjects ms
@@ -78,6 +79,9 @@ WITH RECURSIVE roots (digest) AS (
     UNION
     -- An upload waiting for the commit that places it (ADR 37 decision 9).
     SELECT blob_digest FROM hf_staged_blobs WHERE expires_at > now()
+    UNION
+    -- A part of an upload in flight, until its completion or its expiry.
+    SELECT blob_digest FROM hf_staged_parts WHERE expires_at > now()
 ),
 edges (from_digest, to_digest) AS (
     SELECT parent_digest, child_digest FROM manifest_children
@@ -186,6 +190,16 @@ DELETE FROM hf_staged_blobs WHERE blob_digest = $1 AND expires_at <= now()
 // can reach here with the blob (ADR 37 decision 9).
 func (q *Queries) GCDeleteExpiredStagedBlobs(ctx context.Context, blobDigest string) error {
 	_, err := q.db.Exec(ctx, gCDeleteExpiredStagedBlobs, blobDigest)
+	return err
+}
+
+const gCDeleteExpiredStagedParts = `-- name: GCDeleteExpiredStagedParts :exec
+DELETE FROM hf_staged_parts WHERE blob_digest = $1 AND expires_at <= now()
+`
+
+// The same for a part of an upload that never completed.
+func (q *Queries) GCDeleteExpiredStagedParts(ctx context.Context, blobDigest string) error {
+	_, err := q.db.Exec(ctx, gCDeleteExpiredStagedParts, blobDigest)
 	return err
 }
 

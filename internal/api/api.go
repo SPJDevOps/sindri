@@ -144,11 +144,14 @@ func Handler(opts Options) http.Handler {
 		r.Delete("/{repo}/pypi/{name}/{version}/yank", a.unyankVersion)
 
 		r.Delete("/{repo}/claims/{name}", a.releaseClaim)
+		r.Delete("/{repo}/huggingface/{name}", a.deleteHFRepoID)
 
 		r.Get("/{repo}/blocked", a.listBlocked)
 		r.Put("/{repo}/blocked/{digest}", a.blockDigest)
 		r.Delete("/{repo}/blocked/{digest}", a.unblockDigest)
 	})
+
+	r.Post("/huggingface/signing-key/rotate", a.rotateHFSigningKey)
 
 	if a.lifecycle != nil {
 		a.mountIdentity(r)

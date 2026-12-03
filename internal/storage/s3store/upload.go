@@ -32,6 +32,12 @@ type upload struct {
 	parts       []types.CompletedPart
 	buf         []byte
 	size        int64
+	// partSize is the part size this upload starts at, chosen from the size hint.
+	// hint is that hint, or zero.
+	partSize int
+	hint     int64
+	// held is the memory budget this upload holds, released when it ends.
+	held int64
 	// lastActive is when the upload was created or last appended to, for
 	// PurgeUploads. Guarded by the store's mu, not the upload's, so that a
 	// purge can read it without waiting behind a slow Append.
@@ -40,15 +46,28 @@ type upload struct {
 
 // CreateUpload registers a staging area. No object exists until the first part
 // is flushed, so an abandoned upload that never grew costs nothing.
-func (s *Store) CreateUpload(_ context.Context) (storage.UploadID, error) {
+func (s *Store) CreateUpload(ctx context.Context) (storage.UploadID, error) {
 	id, err := newUploadID()
 	if err != nil {
 		return "", err
 	}
 
+	hint, _ := storage.SizeHint(ctx)
+	u := &upload{
+		key: s.stagingKey(id), lastActive: time.Now(),
+		partSize: partSizeFor(s.partSize, hint), hint: max(hint, 0),
+	}
+	if u.partSize > largePart {
+		// Waits, outside the store's lock, while other large uploads hold the
+		// budget. An upload needing more than the whole budget takes all of it.
+		u.held = min(int64(u.partSize), s.budget)
+		if err := s.buffers.Acquire(ctx, u.held); err != nil {
+			return "", fmt.Errorf("waiting for buffer memory for a large upload: %w", err)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.uploads[id] = &upload{key: s.stagingKey(id), lastActive: time.Now()}
+	s.uploads[id] = u
 
 	return id, nil
 }
@@ -71,8 +90,8 @@ func (s *Store) Append(ctx context.Context, id storage.UploadID, r io.Reader) (i
 		if n > 0 {
 			u.buf = append(u.buf, chunk[:n]...)
 			u.size += int64(n)
-			for len(u.buf) >= s.partSize {
-				if err := s.flushPart(ctx, u, s.partSize); err != nil {
+			for len(u.buf) >= u.threshold() {
+				if err := s.flushPart(ctx, u, u.threshold()); err != nil {
 					return 0, err
 				}
 			}
@@ -86,6 +105,17 @@ func (s *Store) Append(ctx context.Context, id storage.UploadID, r io.Reader) (i
 	}
 
 	return u.size, nil
+}
+
+// threshold is the size of the next part. It doubles every growEvery parts, so
+// that an object of unknown size never runs out of parts, unless a size hint
+// said how much was coming and the object is still within it: that part size
+// already fits it.
+func (u *upload) threshold() int {
+	if u.hint > 0 && u.size <= u.hint {
+		return u.partSize
+	}
+	return int(min(int64(u.partSize)<<min(len(u.parts)/growEvery, 6), maxPart))
 }
 
 // flushPart uploads the first n buffered bytes as the next multipart part.
@@ -102,7 +132,10 @@ func (s *Store) flushPart(ctx context.Context, u *upload, n int) error {
 		u.multipartID = aws.ToString(out.UploadId)
 	}
 
-	number := int32(len(u.parts) + 1) //nolint:gosec // part numbers are capped at 10000 by S3 and by the part size
+	if len(u.parts) >= MaxParts {
+		return fmt.Errorf("uploading to %s: the object needs more than the %d parts S3 allows", u.key, MaxParts)
+	}
+	number := int32(len(u.parts) + 1) //nolint:gosec // checked against MaxParts above
 	out, err := s.client.UploadPart(ctx, &s3.UploadPartInput{
 		Bucket:        aws.String(s.bucket),
 		Key:           aws.String(u.key),
@@ -168,12 +201,9 @@ func (s *Store) CommitUpload(ctx context.Context, id storage.UploadID, digest mo
 	}
 
 	// A server side copy, so committing a multi gigabyte layer moves no bytes
-	// through this process.
-	if _, err := s.client.CopyObject(ctx, &s3.CopyObjectInput{
-		Bucket:     aws.String(s.bucket),
-		Key:        aws.String(final),
-		CopySource: aws.String(s.bucket + "/" + u.key),
-	}); err != nil {
+	// through this process. CopyObject takes a source of 5 GiB at most, so a
+	// larger object is copied in parts.
+	if err := s.copyStaged(ctx, u.key, final, u.size); err != nil {
 		return fmt.Errorf("committing upload %s as blob %s: %w", id, digest, err)
 	}
 
@@ -185,6 +215,54 @@ func (s *Store) CommitUpload(ctx context.Context, id storage.UploadID, digest mo
 	}
 
 	s.forget(id)
+	return nil
+}
+
+// copyStaged copies the staging object to its content addressed key, in one
+// request when S3 allows it and by UploadPartCopy over byte ranges when the
+// object is above the copy threshold.
+func (s *Store) copyStaged(ctx context.Context, from, to string, size int64) error {
+	source := s.bucket + "/" + from
+	if size <= s.copyThreshold {
+		_, err := s.client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket: aws.String(s.bucket), Key: aws.String(to), CopySource: aws.String(source),
+		})
+		return err
+	}
+	// Parts of the threshold's size, grown if the object would need more than the
+	// S3 limit of them. The threshold is at least MinPartSize and below 5 GiB, so
+	// every part but the last is a size S3 accepts.
+	partSize := max(s.copyThreshold, (size+targetParts-1)/targetParts)
+	out, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(s.bucket), Key: aws.String(to),
+	})
+	if err != nil {
+		return fmt.Errorf("starting a multipart copy to %s: %w", to, err)
+	}
+	copyID := aws.ToString(out.UploadId)
+	abort := func() { _ = s.abortMultipart(context.WithoutCancel(ctx), to, copyID) }
+
+	var parts []types.CompletedPart
+	for off, n := int64(0), int32(1); off < size; off, n = off+partSize, n+1 {
+		last := min(off+partSize, size) - 1
+		res, err := s.client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket: aws.String(s.bucket), Key: aws.String(to), UploadId: aws.String(copyID),
+			PartNumber: aws.Int32(n), CopySource: aws.String(source),
+			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, last)),
+		})
+		if err != nil {
+			abort()
+			return fmt.Errorf("copying part %d to %s: %w", n, to, err)
+		}
+		parts = append(parts, types.CompletedPart{ETag: res.CopyPartResult.ETag, PartNumber: aws.Int32(n)})
+	}
+	if _, err := s.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket: aws.String(s.bucket), Key: aws.String(to), UploadId: aws.String(copyID),
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+	}); err != nil {
+		abort()
+		return fmt.Errorf("completing the multipart copy to %s: %w", to, err)
+	}
 	return nil
 }
 
@@ -233,6 +311,10 @@ func (s *Store) touch(u *upload) {
 func (s *Store) forget(id storage.UploadID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if u, ok := s.uploads[id]; ok && u.held > 0 {
+		s.buffers.Release(u.held)
+		u.held = 0
+	}
 	delete(s.uploads, id)
 }
 
@@ -310,7 +392,11 @@ func (s *Store) stagingPrefix() string { return s.key("staging") + "/" }
 
 func (s *Store) purgeOrphanMultiparts(ctx context.Context, olderThan time.Time, live map[string]bool) (int, error) {
 	n := 0
-	prefix := s.stagingPrefix()
+	// Staging keys, and the content addressed keys a multipart copy writes to: a
+	// copy that failed half way, or whose process died, leaves its parts there.
+	// Committed blobs are objects, never open multipart uploads, so anything open
+	// under blobs/ is an abandoned copy.
+	prefixes := []string{s.stagingPrefix(), s.key("blobs") + "/"}
 	// No Prefix on the request: MinIO answers ListMultipartUploads with a
 	// prefix only when the prefix is a whole object key, and returns nothing
 	// for a directory-like one, which would leave every orphan in place. The
@@ -323,7 +409,7 @@ func (s *Store) purgeOrphanMultiparts(ctx context.Context, olderThan time.Time, 
 		}
 		for _, mu := range out.Uploads {
 			key := aws.ToString(mu.Key)
-			if !strings.HasPrefix(key, prefix) || live[key] || mu.Initiated == nil || !mu.Initiated.Before(olderThan) {
+			if !hasAnyPrefix(key, prefixes) || live[key] || mu.Initiated == nil || !mu.Initiated.Before(olderThan) {
 				continue
 			}
 			if err := s.abortMultipart(ctx, key, aws.ToString(mu.UploadId)); err != nil {
@@ -337,6 +423,15 @@ func (s *Store) purgeOrphanMultiparts(ctx context.Context, olderThan time.Time, 
 		in.KeyMarker = out.NextKeyMarker
 		in.UploadIdMarker = out.NextUploadIdMarker
 	}
+}
+
+func hasAnyPrefix(key string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) purgeOrphanObjects(ctx context.Context, olderThan time.Time, live map[string]bool) (int, error) {

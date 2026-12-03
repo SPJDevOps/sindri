@@ -261,29 +261,6 @@ func TestHuggingFace_WhoamiNamesTheCallerWithNoOrgs(t *testing.T) {
 	}
 }
 
-func TestHuggingFace_UploadRoutesAreRefusedUntilTheyExist(t *testing.T) {
-	f := newFixture(t, fixtureOptions{})
-	seedHosted(f)
-	for _, tc := range []struct{ method, path string }{
-		{http.MethodPost, "/api/repos/create"},
-		{http.MethodPost, "/api/models/acme/widget/preupload/main"},
-		{http.MethodPost, "/api/models/acme/widget/commit/main"},
-		{http.MethodPost, "/acme/widget.git/info/lfs/objects/batch"},
-		{http.MethodPost, "/api/models/acme/widget/branch/dev"},
-		{http.MethodGet, "/api/models/acme/widget/xet-write-token/main"},
-	} {
-		r := f.do(adminToken, tc.method, hostedPath(tc.path), []byte("{}"))
-		if r.status != http.StatusMethodNotAllowed || !strings.Contains(string(r.body), `"error"`) {
-			t.Errorf("%s %s = %d %s, want 405 in the Hub's shape", tc.method, tc.path, r.status, r.body)
-		}
-	}
-	for _, path := range []string{"/lfs/objects/abc", "/cas/v1/xorbs/default/abc", "/api/agent-harnesses", "/api/spaces/acme/x"} {
-		if r := f.get(hostedPath(path)); r.status != http.StatusNotFound || r.header.Get("X-Error-Code") != "EntryNotFound" {
-			t.Errorf("GET %s = %d %q, want 404 EntryNotFound", path, r.status, r.header.Get("X-Error-Code"))
-		}
-	}
-}
-
 // authCase is what one route answers to three callers: none, one who may only
 // read, and one who may not read the repository.
 type authCase struct {
@@ -295,8 +272,9 @@ type authCase struct {
 
 // TestHuggingFace_EveryRouteHasAnAuthorizationCase fails when a route kind is
 // added without a case saying how it answers a caller with no credential, one
-// who may only read, and one who may not read the repository. There is no route
-// that answers without a credential in this release (ADR 37 decision 7).
+// who may only read, and one who may not read the repository. The three signed
+// byte routes are the exception, covered by the route-walk test for rule 7
+// (ADR 37 decision 7).
 func TestHuggingFace_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	seedHosted(f)
@@ -323,10 +301,16 @@ func TestHuggingFace_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 		routePreupload: writeCase(http.MethodPost, "/api/models/acme/widget/preupload/main"),
 		routeCommit:    writeCase(http.MethodPost, "/api/models/acme/widget/commit/main"),
 		routeLFSBatch:  writeCase(http.MethodPost, "/acme/widget.git/info/lfs/objects/batch"),
+		routeLFSVerify: writeCase(http.MethodPost, "/acme/widget.git/info/lfs/verify"),
 		routeRefWrite:  writeCase(http.MethodPost, "/api/models/acme/widget/branch/dev"),
 		routeXetToken:  writeCase(http.MethodGet, "/api/models/acme/widget/xet-write-token/main"),
 	}
 	for kind := range routeKindCount {
+		if kind.signed() {
+			// The signed byte routes have no bearer case: they answer to a signature,
+			// and TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth walks them.
+			continue
+		}
 		tc, found := cases[kind]
 		if !found {
 			t.Errorf("route kind %d has no authorization case: add one here", kind)

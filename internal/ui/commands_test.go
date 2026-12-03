@@ -258,7 +258,12 @@ func TestPublishCommands_ShowTheFirstPublishOfAHostedRepositoryOnly(t *testing.T
 			[]string{"python -m twine upload \\\n  --repository-url https://sindri.example.com/pypi/team/app/upload \\\n  -u token -p \"$SINDRI_TOKEN\" dist/*"}},
 		{"NPM", in(model.ProtocolNPM, model.RepoTypeHosted),
 			[]string{"npm publish --registry https://sindri.example.com/npm/team/app/"}},
-		{"HuggingFaceHasNoneUntilUploadsExist", in(model.ProtocolHuggingFace, model.RepoTypeHosted), nil},
+		{"HuggingFace", in(model.ProtocolHuggingFace, model.RepoTypeHosted), []string{
+			"HF_HUB_DISABLE_XET=1 HF_ENDPOINT=https://sindri.example.com/huggingface/team/app hf upload ORG/NAME ./dir",
+			"import os\nos.environ[\"HF_HUB_DISABLE_XET\"] = \"1\"\nos.environ[\"HF_ENDPOINT\"] = \"https://sindri.example.com/huggingface/team/app\"\n" +
+				"from huggingface_hub import HfApi\n\napi = HfApi()\napi.create_repo(\"ORG/NAME\", exist_ok=True)\n" +
+				"api.upload_folder(folder_path=\"./dir\", repo_id=\"ORG/NAME\")",
+		}},
 		{"ProxyHasNone", in(model.ProtocolOCI, model.RepoTypeProxy), nil},
 		{"VirtualHasNone", in(model.ProtocolNPM, model.RepoTypeVirtual), nil},
 		{"AnUnsafeNameHasNone", cmdInput{Base: "https://sindri.example.com", Repo: "team/app; rm -rf", Protocol: model.ProtocolOCI, Kind: model.RepoTypeHosted}, nil},
@@ -269,5 +274,21 @@ func TestPublishCommands_ShowTheFirstPublishOfAHostedRepositoryOnly(t *testing.T
 				t.Errorf("PublishCommands = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPublishCommands_HuggingFaceNamesTheXetVariableAndWhenItGoes(t *testing.T) {
+	in := cmdInput{Base: "https://sindri.example.com", Repo: "team/app", Protocol: model.ProtocolHuggingFace, Kind: model.RepoTypeHosted}
+	steps := PublishCommands(in)
+	if len(steps) != 2 {
+		t.Fatalf("PublishCommands = %d steps, want the hf command and the Python snippet", len(steps))
+	}
+	for _, s := range steps {
+		if !strings.Contains(s.Caption, "v1.11.0") || !strings.Contains(s.Caption, "HF_HUB_DISABLE_XET=1") || !strings.Contains(s.Text, "HF_HUB_DISABLE_XET") {
+			t.Errorf("step %q carries caption %q: want the variable in the text and the release in the caption", s.Text, s.Caption)
+		}
+	}
+	if !strings.Contains(steps[1].Text, "upload_folder") {
+		t.Errorf("the Python step = %q, want upload_folder", steps[1].Text)
 	}
 }

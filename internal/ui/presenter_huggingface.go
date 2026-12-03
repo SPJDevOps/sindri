@@ -87,9 +87,28 @@ func (huggingFacePresenter) setup(in cmdInput) []cmdStep {
 }
 func (huggingFacePresenter) setupNotes(cmdInput) []string { return nil }
 
-// publish is empty: uploads come in a later release, so there is no first
-// command to show an empty hosted repository.
-func (huggingFacePresenter) publish(cmdInput) []cmdStep { return nil }
+// xetNote is on every upload command: the client picks Xet when hf_xet is
+// installed, and Sindri serves Xet upload from v1.11.0 (ADR 37 decision 4).
+const xetNote = "HF_HUB_DISABLE_XET=1 is needed until Xet upload arrives in v1.11.0"
+
+// publish shows the first upload to a hosted repository: the hf command and the
+// same through Python. Both turn Xet off, because a client with hf_xet installed
+// would otherwise try the Xet protocol, which this release does not serve.
+func (huggingFacePresenter) publish(in cmdInput) []cmdStep {
+	endpoint := in.hfEndpoint()
+	return []cmdStep{
+		{
+			Caption: "Upload a directory as a model; " + xetNote,
+			Text:    "HF_HUB_DISABLE_XET=1 HF_ENDPOINT=" + endpoint + " hf upload ORG/NAME ./dir",
+		},
+		{
+			Caption: "The same from Python; " + xetNote,
+			Text: "import os\nos.environ[\"HF_HUB_DISABLE_XET\"] = \"1\"\nos.environ[\"HF_ENDPOINT\"] = \"" + endpoint + "\"\n" +
+				"from huggingface_hub import HfApi\n\napi = HfApi()\napi.create_repo(\"ORG/NAME\", exist_ok=True)\n" +
+				"api.upload_folder(folder_path=\"./dir\", repo_id=\"ORG/NAME\")",
+		},
+	}
+}
 
 // loadPackage lists the commits of a repository id, newest first, with the refs
 // that point at each. The newest commit also lists its files, up to a bound. A

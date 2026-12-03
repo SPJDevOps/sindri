@@ -81,11 +81,37 @@ type HfRefEvent struct {
 	At         time.Time   `json:"at"`
 }
 
+type HfRepoDeletion struct {
+	ID         int64     `json:"id"`
+	Repository string    `json:"repository"`
+	Package    string    `json:"package"`
+	Commits    int32     `json:"commits"`
+	DeletedBy  string    `json:"deleted_by"`
+	DeletedAt  time.Time `json:"deleted_at"`
+}
+
+type HfSigningKey struct {
+	Seq       int64     `json:"seq"`
+	ID        string    `json:"id"`
+	Secret    []byte    `json:"secret"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type HfStagedBlob struct {
 	RepoID     uuid.UUID `json:"repo_id"`
 	BlobDigest string    `json:"blob_digest"`
 	Size       int64     `json:"size"`
 	Actor      string    `json:"actor"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+type HfStagedPart struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Actor      string    `json:"actor"`
+	Oid        string    `json:"oid"`
+	PartNumber int32     `json:"part_number"`
+	BlobDigest string    `json:"blob_digest"`
+	Size       int64     `json:"size"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 

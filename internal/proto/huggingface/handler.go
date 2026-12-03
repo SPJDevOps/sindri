@@ -2,13 +2,18 @@ package huggingface
 
 // The Hugging Face adapter. Every route authorizes through auth.Authorize, and a
 // caller who may not read a repository is told it does not exist (ADR 37 decision
-// 7). Unlike npm there is no route that answers without a credential in this
-// release; the signed upload URLs that will be one come with the upload routes
-// (SIN-130).
+// 7). Three routes answer without a bearer credential: the single PUT, a part PUT
+// and the completion of an upload, because huggingface_hub sends none on them.
+// They are the second sanctioned exception to rule 7 and are guarded by a signed
+// URL (sign.go); a route-walk test keeps the list at three.
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/spj/sindri/internal/auth"
 	"github.com/spj/sindri/internal/model"
@@ -21,6 +26,21 @@ type Options struct {
 	Resolver *resolve.Resolver
 	// Auth authenticates every request.
 	Auth auth.Authenticator
+	// PublicURL is the origin clients reach this server at. The LFS batch answer
+	// and the commit answer carry absolute URLs built from it; nothing is derived
+	// from the request's Host (ADR 37 decision 12). Without it uploads answer 500.
+	PublicURL string
+	// Now is the clock signed URLs are minted and checked against. Nil is
+	// time.Now.
+	Now func() time.Time
+	// ChunkSize is the part size of a multipart upload. Zero is 64 MiB; a test
+	// sets it small to make an object several parts.
+	ChunkSize int64
+	// Logger receives the errors of the upload routes. Nil discards them.
+	Logger *slog.Logger
+	// RequestID names a request in those logs, as the other adapters' do. Nil logs
+	// none.
+	RequestID func(context.Context) string
 }
 
 // Handler returns the /huggingface handler. Mount it with
@@ -32,7 +52,23 @@ func Handler(opts Options) http.Handler {
 	if opts.Auth == nil {
 		panic("huggingface.Handler: nil authenticator")
 	}
-	h := &handler{res: opts.Resolver, reg: opts.Resolver.Registry()}
+	h := &handler{
+		res: opts.Resolver, reg: opts.Resolver.Registry(),
+		publicURL: strings.TrimRight(opts.PublicURL, "/"), now: opts.Now, chunk: opts.ChunkSize, log: opts.Logger, requestID: opts.RequestID,
+	}
+	if h.now == nil {
+		h.now = time.Now
+	}
+	if h.chunk <= 0 {
+		h.chunk = defaultChunkSize
+	}
+	if h.requestID == nil {
+		h.requestID = func(context.Context) string { return "" }
+	}
+	if h.log == nil {
+		h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	h.keys = newKeyring(h.reg, h.now)
 	h.authenticate = auth.Middleware(opts.Auth, denyUnauthenticated)
 	return http.HandlerFunc(h.serve)
 }
@@ -41,6 +77,13 @@ type handler struct {
 	res          *resolve.Resolver
 	reg          *registry.Registry
 	authenticate func(http.Handler) http.Handler
+
+	publicURL string
+	now       func() time.Time
+	chunk     int64
+	log       *slog.Logger
+	keys      *keyring
+	requestID func(context.Context) string
 }
 
 // denyUnauthenticated answers a missing or bad credential. The client reads the
@@ -55,6 +98,12 @@ func denyUnauthenticated(w http.ResponseWriter, _ *http.Request, _ error) {
 func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.EscapedPath(), "/huggingface/")
 	rt, ok := parseRoute(path)
+	if ok && rt.kind.signed() {
+		// No bearer credential: the signature in the query is the credential, and
+		// serveSigned checks it before it does anything else.
+		h.serveSigned(w, r, rt)
+		return
+	}
 	h.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			writeAPIError(w, errNoRoute)
@@ -121,11 +170,36 @@ func (h *handler) serveRoute(w http.ResponseWriter, r *http.Request, rt route) {
 			return
 		}
 		h.handlePathsInfo(w, r, rt)
-	case routeCreate, routePreupload, routeCommit, routeLFSBatch, routeRefWrite, routeXetToken:
-		h.handleUpload(w, r, rt)
+	case routeCreate:
+		h.postOnly(w, r, rt, h.handleCreate)
+	case routePreupload:
+		h.postOnly(w, r, rt, h.handlePreupload)
+	case routeCommit:
+		h.postOnly(w, r, rt, h.handleCommit)
+	case routeLFSBatch:
+		h.postOnly(w, r, rt, h.handleLFSBatch)
+	case routeLFSVerify:
+		h.postOnly(w, r, rt, h.handleLFSVerify)
+	case routeRefWrite:
+		h.handleRefWrite(w, r, rt)
+	case routeXetToken:
+		h.handleXetToken(w, r, rt)
 	default:
 		writeAPIError(w, errNoRoute)
 	}
+}
+
+// postOnly serves a route that takes POST. Authorization comes first inside the
+// handler, so the method is checked there only for a caller allowed to know.
+func (h *handler) postOnly(w http.ResponseWriter, r *http.Request, rt route, next func(http.ResponseWriter, *http.Request, route)) {
+	if r.Method != http.MethodPost {
+		if _, ok := h.authorize(w, r, rt, auth.RoleWrite, false); !ok {
+			return
+		}
+		writeAPIError(w, hubError{http.StatusMethodNotAllowed, "", "method not allowed"})
+		return
+	}
+	next(w, r, rt)
 }
 
 func (h *handler) readOnly(w http.ResponseWriter, r *http.Request, rt route, read bool, next func(http.ResponseWriter, *http.Request, route)) {

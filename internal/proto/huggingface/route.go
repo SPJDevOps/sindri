@@ -10,6 +10,7 @@ package huggingface
 import (
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spj/sindri/internal/model"
@@ -26,16 +27,32 @@ const (
 	routePathsInfo
 	routeRefs
 	routeWhoami
-	// The routes below take uploads. They authorize, then answer that uploads
-	// are not available yet. TODO(SIN-130): the upload PR serves them.
+	// The routes below take uploads. Each authorizes through auth.Authorize
+	// except the three that carry a signed URL instead of a credential.
 	routeCreate
 	routePreupload
 	routeCommit
 	routeLFSBatch
+	routeLFSVerify
 	routeRefWrite
+	// The Xet token answers that Xet upload is not available yet (ADR 37 decision
+	// 4, SIN-136).
 	routeXetToken
+	// The signed upload byte routes: the single PUT, a part PUT and the
+	// completion. They are the only routes that answer without a bearer
+	// credential, guarded by an HMAC in the query (ADR 37 decision 7).
+	routeLFSPut
+	routeLFSPart
+	routeLFSComplete
 	routeKindCount
 )
+
+// signed reports whether a route is guarded by a signed URL and not by a bearer
+// credential. A new kind is bearer-authenticated unless it is named here, and a
+// test walks every kind to keep it so.
+func (k routeKind) signed() bool {
+	return k == routeLFSPut || k == routeLFSPart || k == routeLFSComplete
+}
 
 // route is one parsed request path. Only the fields its kind uses are set.
 type route struct {
@@ -48,6 +65,12 @@ type route struct {
 	rev string
 	// path is the file path of a file route, or the directory of a tree route.
 	path string
+	// oid and part belong to the signed upload routes: the object's sha256 in hex,
+	// and the part number of a part route.
+	oid  string
+	part int
+	// word is "branch" or "tag" on a ref route.
+	word string
 }
 
 // apiKeyword is a word that follows a repository id in an /api path, and how
@@ -91,8 +114,10 @@ func parseHubPath(segs []string) (route, bool) {
 	switch segs[0] {
 	case "api":
 		return parseAPI(segs[1:])
-	case "lfs", "cas":
-		// Signed upload URLs and the Xet CAS: not served yet (SIN-130).
+	case "lfs":
+		return parseLFS(segs[1:])
+	case "cas":
+		// The Xet CAS: not served yet (SIN-136).
 		return route{}, false
 	case "datasets":
 		return parseRepoPath(model.HFDatasets, segs[1:])
@@ -134,6 +159,9 @@ func parseAPIRepo(kind model.HFKind, segs []string) (route, bool) {
 			return route{}, false
 		}
 		rt := route{kind: kw.kind, hfKind: kind, id: id}
+		if kw.kind == routeRefWrite {
+			rt.word = segs[idLen]
+		}
 		if len(args) > 0 {
 			rev, ok := parseRev(args[0])
 			if !ok {
@@ -182,10 +210,19 @@ func parseRepoPath(kind model.HFKind, segs []string) (route, bool) {
 			return route{kind: routeFile, hfKind: kind, id: id, rev: rev, path: p}, true
 		}
 	}
-	// The LFS batch route: the last id segment is spelled {name}.git.
+	// The LFS routes: the last id segment is spelled {name}.git.
 	for idLen := 1; idLen <= 2 && idLen < len(segs); idLen++ {
 		name, isGit := strings.CutSuffix(segs[idLen-1], ".git")
-		if !isGit || !slices.Equal(segs[idLen:], []string{"info", "lfs", "objects", "batch"}) {
+		if !isGit {
+			continue
+		}
+		var lfs routeKind
+		switch {
+		case slices.Equal(segs[idLen:], []string{"info", "lfs", "objects", "batch"}):
+			lfs = routeLFSBatch
+		case slices.Equal(segs[idLen:], []string{"info", "lfs", "verify"}):
+			lfs = routeLFSVerify
+		default:
 			continue
 		}
 		ids := slices.Clone(segs[:idLen])
@@ -194,9 +231,47 @@ func parseRepoPath(kind model.HFKind, segs []string) (route, bool) {
 		if !ok {
 			return route{}, false
 		}
-		return route{kind: routeLFSBatch, hfKind: kind, id: id}, true
+		return route{kind: lfs, hfKind: kind, id: id}, true
 	}
 	return route{}, false
+}
+
+// parseLFS reads the signed upload paths under /lfs: objects/{oid} for the single
+// PUT, objects/{oid}/parts/{n} for a part and objects/{oid}/complete for the
+// completion. The oid is 64 lowercase hex characters and a part number is 1 to
+// 10000 in plain digits.
+func parseLFS(segs []string) (route, bool) {
+	if len(segs) < 2 || segs[0] != "objects" || !validOIDHex(segs[1]) {
+		return route{}, false
+	}
+	rt := route{oid: segs[1]}
+	switch {
+	case len(segs) == 2:
+		rt.kind = routeLFSPut
+	case len(segs) == 3 && segs[2] == "complete":
+		rt.kind = routeLFSComplete
+	case len(segs) == 4 && segs[2] == "parts":
+		n, err := strconv.Atoi(segs[3])
+		if err != nil || n < 1 || n > maxParts || strconv.Itoa(n) != segs[3] {
+			return route{}, false
+		}
+		rt.kind, rt.part = routeLFSPart, n
+	default:
+		return route{}, false
+	}
+	return rt, true
+}
+
+func validOIDHex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // parseRev unescapes a revision segment once. A ref outside refs/heads/ and
