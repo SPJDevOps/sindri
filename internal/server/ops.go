@@ -26,6 +26,31 @@ type healthBody struct {
 	Checks map[string]string `json:"checks,omitempty"`
 }
 
+// PublicPrefixes are the path prefixes the server serves to clients, each with
+// everything below it. The operational endpoints (/healthz, /readyz, /metrics)
+// are not among them: they carry no authentication and stay off the public
+// edge (ADR 28). The Helm chart's Ingress publishes exactly these prefixes, and
+// TestIngress_PublishesExactlyTheServersPublicPrefixes keeps the two in step,
+// so a new protocol cannot be mounted here and silently answer 404 behind an
+// Ingress.
+func PublicPrefixes() []string {
+	return []string{"/api/v1", "/v2", "/pypi", "/npm", "/huggingface", "/auth", "/ui"}
+}
+
+// mounts maps each public prefix to the handler behind it. A nil handler is
+// not mounted. Every key must be in PublicPrefixes, which a test checks.
+func (s *Server) mounts() map[string]http.Handler {
+	return map[string]http.Handler{
+		"/api/v1":      s.opts.API,
+		"/v2":          s.opts.OCI,
+		"/pypi":        s.opts.PyPI,
+		"/npm":         s.opts.NPM,
+		"/huggingface": s.opts.HuggingFace,
+		"/auth":        s.opts.Auth,
+		"/ui":          s.opts.UI,
+	}
+}
+
 func (s *Server) router() http.Handler {
 	r := chi.NewRouter()
 
@@ -41,26 +66,13 @@ func (s *Server) router() http.Handler {
 	r.Get("/readyz", s.handleReadyz)
 	r.Method(http.MethodGet, "/metrics", s.metrics.handler())
 
-	if s.opts.API != nil {
-		r.Mount("/api/v1", s.opts.API)
-	}
-	if s.opts.OCI != nil {
-		r.Mount("/v2", s.opts.OCI)
-	}
-	if s.opts.PyPI != nil {
-		r.Mount("/pypi", s.opts.PyPI)
-	}
-	if s.opts.NPM != nil {
-		r.Mount("/npm", s.opts.NPM)
-	}
-	if s.opts.HuggingFace != nil {
-		r.Mount("/huggingface", s.opts.HuggingFace)
-	}
-	if s.opts.Auth != nil {
-		r.Mount("/auth", s.opts.Auth)
+	mounts := s.mounts()
+	for _, prefix := range PublicPrefixes() {
+		if h := mounts[prefix]; h != nil {
+			r.Mount(prefix, h)
+		}
 	}
 	if s.opts.UI != nil {
-		r.Mount("/ui", s.opts.UI)
 		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/ui/", http.StatusFound)
 		})

@@ -38,6 +38,8 @@ spec:
           # /huggingface covers everything the Hub adapter serves, the LFS routes
           # under {id}.git/info/lfs/ and the signed upload URLs under /lfs/
           # included: both sit below /huggingface/<repo>/.
+          # This list must equal server.PublicPrefixes() in internal/server/ops.go;
+          # TestIngress_PublishesExactlyTheServersPublicPrefixes fails when they drift.
           {{- range list "/v2" "/pypi" "/npm" "/huggingface" "/api/v1" "/auth" "/ui" }}
           - path: {{ . }}
             pathType: Prefix
