@@ -386,6 +386,22 @@ func (h *handler) packageRows(r *http.Request, repo model.Repository, filter pkg
 				Scanned: row.Findings.AllScanned(),
 			})
 		}
+		if repo.Protocol == model.ProtocolHuggingFace && repo.Type == model.RepoTypeProxy {
+			// What the adapter refuses is not listed. The total is lowered by the
+			// rows this page hides; other pages are filtered when they are shown.
+			kind, id, ok := model.ParseHFPackage(row.Name)
+			if !ok {
+				continue
+			}
+			refused, err := h.opts.Registry.HFProxyPackageRefused(ctx, repo.Name, kind, id)
+			if err != nil {
+				return pkgList{}, err
+			}
+			if refused {
+				out.Total--
+				continue
+			}
+		}
 		out.Rows = append(out.Rows, pr)
 	}
 	return out, nil
@@ -434,6 +450,11 @@ type versionRow struct {
 	Severity   severityView
 	Size       int64
 	Files      []fileRow
+	// FileCount and MoreFiles belong to a Hugging Face commit, which can hold
+	// more files than a page lists: FileCount is all of them, MoreFiles the ones
+	// the page leaves out.
+	FileCount int64
+	MoreFiles int64
 }
 
 type packagePage struct {
@@ -816,7 +837,7 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 
 	if p, ok := presenterFor(repo.Protocol); ok {
 		if err := p.enrichArtifact(h, r, &data, repo, image, digest); err != nil {
-			h.fail(w, r, err)
+			h.registryError(w, r, err)
 			return
 		}
 	}

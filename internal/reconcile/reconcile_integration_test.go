@@ -70,7 +70,11 @@ func (e *recEnv) apply(t *testing.T, m *config.Manifests, opts reconcile.Options
 
 // fixtureCredentials is the credentials reference the gate fixtures use, so
 // an environment that reconciles them must define it.
-const fixtureCredentials = "mirror"
+const (
+	fixtureCredentials = "mirror"
+	// fixtureHFCredentials is the token the hf proxy of the fixtures names.
+	fixtureHFCredentials = "hf-read"
+)
 
 func loadShort(t *testing.T) *config.Manifests {
 	t.Helper()
@@ -109,7 +113,7 @@ func parse(t *testing.T, docs string) *config.Manifests {
 // If this fails, the two spellings have drifted into two systems. Fix the
 // desugaring; never relax this comparison.
 func TestReconcile_ShortAndLongFormsProduceIdenticalDatabaseState(t *testing.T) {
-	short, long := newRecEnv(t, fixtureCredentials), newRecEnv(t, fixtureCredentials)
+	short, long := newRecEnv(t, fixtureCredentials, fixtureHFCredentials), newRecEnv(t, fixtureCredentials, fixtureHFCredentials)
 	short.apply(t, loadShort(t), reconcile.Options{Source: model.SourceFile})
 	long.apply(t, loadLong(t), reconcile.Options{Source: model.SourceApply})
 
@@ -153,7 +157,7 @@ func dumpState(t *testing.T, database *db.DB) []string {
 	query("member", `SELECT v.name, r.name, m.position FROM repository_members m
 		JOIN repositories v ON v.id = m.virtual_repo_id JOIN repositories r ON r.id = m.member_repo_id
 		ORDER BY v.name, m.position`)
-	query("remote", `SELECT r.name, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds
+	query("remote", `SELECT r.name, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds, allow_gated
 		FROM remotes JOIN repositories r ON r.id = remotes.repo_id ORDER BY r.name`)
 	query("stage", `SELECT name, position FROM lifecycle_stages ORDER BY position`)
 	query("gate", `SELECT s.name, g.position, g.rule FROM promotion_gates g
@@ -165,9 +169,9 @@ func dumpState(t *testing.T, database *db.DB) []string {
 // Gate test 4, first half: converging twice is a no-op, and a diff after the
 // first apply reports nothing.
 func TestReconcile_SecondRunIsNoOp(t *testing.T) {
-	env := newRecEnv(t, fixtureCredentials)
+	env := newRecEnv(t, fixtureCredentials, fixtureHFCredentials)
 	first := env.apply(t, loadLong(t), reconcile.Options{})
-	if len(first.Repositories.Created) != 10 || first.Stages == nil {
+	if len(first.Repositories.Created) != 13 || first.Stages == nil {
 		t.Fatalf("first apply: %+v", first)
 	}
 	before := dumpState(t, env.database)
@@ -176,8 +180,8 @@ func TestReconcile_SecondRunIsNoOp(t *testing.T) {
 	if second.Drift() {
 		t.Fatalf("second apply changed something: %+v", second)
 	}
-	if got := len(second.Repositories.Unchanged); got != 10 {
-		t.Fatalf("unchanged = %d, want 10", got)
+	if got := len(second.Repositories.Unchanged); got != 13 {
+		t.Fatalf("unchanged = %d, want 13", got)
 	}
 	if diff := cmp.Diff(before, dumpState(t, env.database)); diff != "" {
 		t.Fatalf("a no-op apply changed the database:\n%s", diff)
@@ -187,7 +191,7 @@ func TestReconcile_SecondRunIsNoOp(t *testing.T) {
 // Gate test 4, second half: a change made behind the reconciler's back is
 // reported by diff, field by field, and diff itself changes nothing.
 func TestReconcile_DiffReportsManualDrift(t *testing.T) {
-	env := newRecEnv(t, fixtureCredentials)
+	env := newRecEnv(t, fixtureCredentials, fixtureHFCredentials)
 	env.apply(t, loadLong(t), reconcile.Options{})
 
 	ctx := t.Context()
@@ -373,7 +377,7 @@ spec:
 // The reconciler and the management API never fight over a row, and neither
 // do the two reconciler triggers.
 func TestReconcile_RefusesRowsItDoesNotOwn(t *testing.T) {
-	env := newRecEnv(t, fixtureCredentials)
+	env := newRecEnv(t, fixtureCredentials, fixtureHFCredentials)
 	if _, err := env.reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
 		Name: "docker", Type: model.RepoTypeHosted, Protocol: model.ProtocolOCI,
 	}); err != nil {

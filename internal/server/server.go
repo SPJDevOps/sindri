@@ -1,7 +1,7 @@
 // Package server assembles Sindri's HTTP surface: the router, the middleware
 // chain, and the operational endpoints every deployment needs.
 //
-// The management API (/api/v1), OCI adapter (/v2), PyPI adapter (/pypi), and npm adapter (/npm)
+// The management API (/api/v1), OCI adapter (/v2), PyPI adapter (/pypi), npm adapter (/npm), and Hugging Face adapter (/huggingface)
 // mount onto this router via Options. Protocol adapters are not part of this
 // package, so that "what every request passes through" stays readable in one
 // place.
@@ -57,6 +57,10 @@ type Options struct {
 	// NPM is the npm registry surface mounted at /npm. Optional for the same
 	// reason as API.
 	NPM http.Handler
+
+	// HuggingFace is the Hugging Face Hub surface mounted at /huggingface.
+	// Optional for the same reason as API.
+	HuggingFace http.Handler
 
 	// Auth is the browser login flow mounted at /auth. Optional: it exists
 	// only when an identity provider is configured.

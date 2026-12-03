@@ -54,7 +54,7 @@ func (r *Registry) ReleaseClaim(ctx context.Context, repoName, name, actor, reas
 		return ClaimRelease{}, fmt.Errorf("%w: %s is not a hosted npm or PyPI repository, the only kinds that hold name claims", ErrInvalidInput, repoName)
 	}
 
-	exact, scopePrefix := lowerASCII(name), ""
+	exact, scopePrefix := model.LowerASCII(name), ""
 	if protocol == model.ProtocolNPM {
 		if strings.HasPrefix(name, "@") && !strings.Contains(name, "/") {
 			if len(name) < 2 {

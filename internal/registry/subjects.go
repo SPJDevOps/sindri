@@ -102,13 +102,16 @@ func optionalText(value string) pgtype.Text {
 }
 
 // scannable reports whether a subject kind has contents the scanner reads.
-// Files published through the API are opaque and are not scanned.
+// Files published through the API are opaque and are not scanned, and neither
+// is a Hugging Face commit.
 func scannable(kind model.SubjectKind) bool {
 	switch kind {
 	case model.SubjectKindOCIManifest, model.SubjectKindOCIIndex,
 		model.SubjectKindPyPIDist, model.SubjectKindNPMTarball:
 		return true
-	case model.SubjectKindFile:
+	case model.SubjectKindFile, model.SubjectKindHFCommit:
+		// A commit is a tree of model files: pickle and safetensors checks are
+		// later work (ADR 37 decision 11).
 		return false
 	}
 	return false

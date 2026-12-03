@@ -74,7 +74,8 @@ publishes an npm package.
 
 ## What you get
 
-- **Protocols:** OCI (Docker images and Helm charts), PyPI, and npm.
+- **Protocols:** OCI (Docker images and Helm charts), PyPI, npm, and Hugging Face (models
+  and datasets; download today, upload in a later release).
 - **Repositories:** hosted, proxy, and virtual, kept deliberately separate. A proxy can
   never serve a name you publish, which is the defence against dependency confusion.
 - **Lifecycle:** stages and promotion that change an artifact's trust status without
@@ -111,6 +112,7 @@ The full documentation is at **<https://spjdevops.github.io/sindri/>**.
 
 - **Use it:** [pip and twine](https://spjdevops.github.io/sindri/clients/pip.html),
   [npm, pnpm, and yarn](https://spjdevops.github.io/sindri/clients/npm.html),
+  [Hugging Face](https://spjdevops.github.io/sindri/clients/huggingface.html),
   [cosign and oras](https://spjdevops.github.io/sindri/clients/referrers.html), and the
   [configuration reference](https://spjdevops.github.io/sindri/configuration.html)
 - **Deploy it:** [Docker Compose](https://spjdevops.github.io/sindri/deploy/compose.html),

@@ -32,6 +32,8 @@ SELECT (
     OR EXISTS (SELECT 1 FROM evidence WHERE blob_digest = $1)
     OR EXISTS (SELECT 1 FROM evidence WHERE subject_digest = $1)
     OR EXISTS (SELECT 1 FROM lifecycle_events WHERE subject_digest = $1)
+    OR EXISTS (SELECT 1 FROM versions WHERE manifest_digest = $1)
+    OR EXISTS (SELECT 1 FROM hf_staged_blobs WHERE blob_digest = $1 AND expires_at > now())
     OR EXISTS (
         SELECT 1
         FROM manifest_subjects ms
@@ -69,6 +71,13 @@ WITH RECURSIVE roots (digest) AS (
     SELECT subject_digest FROM evidence
     UNION
     SELECT subject_digest FROM lifecycle_events
+    UNION
+    -- A hosted Hugging Face commit's manifest: an unpromoted commit has no
+    -- ledger history to keep it alive (ADR 37).
+    SELECT manifest_digest FROM versions WHERE manifest_digest IS NOT NULL
+    UNION
+    -- An upload waiting for the commit that places it (ADR 37 decision 9).
+    SELECT blob_digest FROM hf_staged_blobs WHERE expires_at > now()
 ),
 edges (from_digest, to_digest) AS (
     SELECT parent_digest, child_digest FROM manifest_children
@@ -125,7 +134,8 @@ type GCCandidatesRow struct {
 // query only proposes: it never decides on its own that bytes may go.
 //
 // Roots: tags, PyPI files, proxy cache hits, evidence documents and the
-// subjects they describe, and every subject with ledger history.
+// subjects they describe, every subject with ledger history, Hugging Face
+// commit manifests, and unexpired staged uploads.
 // repository_blobs is deliberately not a root: a layer uploaded and never
 // referenced by a manifest is garbage.
 func (q *Queries) GCCandidates(ctx context.Context, arg GCCandidatesParams) ([]GCCandidatesRow, error) {
@@ -165,6 +175,18 @@ func (q *Queries) GCDeleteBlob(ctx context.Context, digest string) (int64, error
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const gCDeleteExpiredStagedBlobs = `-- name: GCDeleteExpiredStagedBlobs :exec
+DELETE FROM hf_staged_blobs WHERE blob_digest = $1 AND expires_at <= now()
+`
+
+// A staged upload whose row has expired is garbage with its blob. The mark query
+// and the re-check both treat an unexpired row as a root, so only an expired row
+// can reach here with the blob (ADR 37 decision 9).
+func (q *Queries) GCDeleteExpiredStagedBlobs(ctx context.Context, blobDigest string) error {
+	_, err := q.db.Exec(ctx, gCDeleteExpiredStagedBlobs, blobDigest)
+	return err
 }
 
 const gCDeleteManifestEdges = `-- name: GCDeleteManifestEdges :exec

@@ -221,6 +221,51 @@ spec:
 			wants: []string{`mandatory repository "approved-base-images" is not declared`},
 		},
 		{
+			// ADR 37 decision 8: allowGated is a Hugging Face proxy's field.
+			name: "AllowGatedOnAnotherProtocol",
+			docs: `
+kind: Repository
+metadata: { name: npm }
+spec:
+  type: proxy
+  protocol: npm
+  upstream: { url: https://registry.npmjs.org, ttl: 1h, negativeTtl: 5m, allowGated: true }
+`,
+			wants: []string{"m.yaml:", "Repository[npm].spec.upstream.allowGated", "huggingface proxy"},
+		},
+		{
+			// ADR 37 decision 11: a commit is not scanned, so a severity gate can never pass.
+			name: "ScanGateOnAHuggingFaceStage",
+			docs: `
+kind: Lifecycle
+spec:
+  stages:
+    - { name: dev }
+    - { name: prod, gates: [{ scan: { maxSeverity: high } }] }
+---
+kind: Repository
+metadata: { name: models }
+spec: { type: hosted, protocol: huggingface, lifecycle: { stages: [dev, prod] } }
+`,
+			wants: []string{"Repository[models].spec.lifecycle", `stage "prod"`, "scan gate", "can never pass"},
+		},
+		{
+			// A repository that lists no stage may promote into every one.
+			name: "VerifyingSignatureGateOnAHuggingFaceRepositoryWithNoStageList",
+			docs: `
+kind: Lifecycle
+spec:
+  stages:
+    - { name: dev }
+    - { name: prod, gates: [{ signature: { keys: ["-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkRuTKHDnH0V8pZ0fuYI0zGNZeOQx\nRZsibAOg7+meNN2FzUkKIAytob2DTSlOpxiXlcVXIAXeADyjQY2+3ykgCw==\n-----END PUBLIC KEY-----\n"] } }] }
+---
+kind: Repository
+metadata: { name: models }
+spec: { type: hosted, protocol: huggingface }
+`,
+			wants: []string{"Repository[models]", `stage "prod"`, "verifying signature gate", "bare signature"},
+		},
+		{
 			name: "ReservedNamespace",
 			docs: `
 kind: Repository
@@ -436,5 +481,29 @@ spec:
 	}
 	if strings.Contains(err.Error(), "hunter2") {
 		t.Errorf("error echoes the URL: %v", err)
+	}
+}
+
+// Presence gates pass for a Hugging Face commit, so they stay allowed: evidence
+// attached by other means, and the bare signature (ADR 37 decision 11). A scan gate
+// on a stage the repository does not enter is not its problem.
+func TestValidateSet_HuggingFaceAllowsPresenceGates(t *testing.T) {
+	m, err := config.ParseManifests([]byte(`
+kind: Lifecycle
+spec:
+  stages:
+    - { name: dev }
+    - { name: integration, gates: [sbom, signature] }
+    - { name: prod, gates: [{ scan: { maxSeverity: high } }] }
+---
+kind: Repository
+metadata: { name: models }
+spec: { type: hosted, protocol: huggingface, lifecycle: { stages: [dev, integration] } }
+`), "m.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcile.ValidateSet(m, reconcile.ValidateOptions{}); err != nil {
+		t.Errorf("presence gates on a Hugging Face repository were refused: %v", err)
 	}
 }

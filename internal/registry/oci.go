@@ -228,6 +228,11 @@ func (r *Registry) CommitBlobUpload(ctx context.Context, repoName string, upload
 
 // StatBlob reports a placed blob. Placement is checked before Stat (I2).
 func (r *Registry) StatBlob(ctx context.Context, repoName string, digest model.Digest) (storage.BlobInfo, error) {
+	// Only an OCI repository's blobs are read by digest here: a digest placed in a
+	// PyPI, npm or Hugging Face repository is not an OCI blob.
+	if _, err := r.requireOCIRepo(ctx, repoName); err != nil {
+		return storage.BlobInfo{}, err
+	}
 	if err := r.CheckPlacement(ctx, repoName, digest); err != nil {
 		if errors.Is(err, ErrNotPlaced) {
 			return storage.BlobInfo{}, ErrNotFound
@@ -561,6 +566,9 @@ func (r *Registry) PlaceCachedManifest(ctx context.Context, repoName, image, ref
 // GetManifest resolves a tag or digest reference to a placed manifest.
 // image is the OCI image within the repository; empty means package "_".
 func (r *Registry) GetManifest(ctx context.Context, repoName, image, reference string) (Manifest, error) {
+	if _, err := r.requireOCIRepo(ctx, repoName); err != nil {
+		return Manifest{}, err
+	}
 	digest, err := r.resolveManifestDigest(ctx, repoName, image, reference)
 	if err != nil {
 		return Manifest{}, err

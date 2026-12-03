@@ -1,0 +1,74 @@
+package huggingface
+
+import (
+	"testing"
+
+	"github.com/spj/sindri/internal/model"
+)
+
+func TestParseRoute_ReadsEveryHubPathAndRefusesTheRest(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		want route
+		ok   bool
+	}{
+		{"FileOfAModel", "hf/hf-internal-testing/tiny-random-bert/resolve/main/config.json",
+			route{kind: routeFile, repo: "hf", hfKind: model.HFModels, id: "hf-internal-testing/tiny-random-bert", rev: "main", path: "config.json"}, true},
+		{"FileInSubdirectory", "hf/acme/w/resolve/abc/onnx/model.onnx",
+			route{kind: routeFile, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "abc", path: "onnx/model.onnx"}, true},
+		{"FileOfARootModel", "hf/gpt2/resolve/main/config.json",
+			route{kind: routeFile, repo: "hf", hfKind: model.HFModels, id: "gpt2", rev: "main", path: "config.json"}, true},
+		{"FileOfADataset", "hf/datasets/nyu-mll/glue/resolve/abc/cola/train.parquet",
+			route{kind: routeFile, repo: "hf", hfKind: model.HFDatasets, id: "nyu-mll/glue", rev: "abc", path: "cola/train.parquet"}, true},
+		{"RevisionWithEscapedSlash", "hf/acme/w/resolve/refs%2Fheads%2Fdev/a.txt",
+			route{kind: routeFile, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "refs/heads/dev", path: "a.txt"}, true},
+		{"EscapedSlashInAFileSegmentIsRefused", "hf/acme/w/resolve/main/a%2Fb", route{}, false},
+		{"RepoInfo", "hf/api/models/acme/w", route{kind: routeRepoInfo, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
+		{"RepoInfoOfARootDataset", "hf/api/datasets/squad", route{kind: routeRepoInfo, repo: "hf", hfKind: model.HFDatasets, id: "squad"}, true},
+		{"Revision", "hf/api/models/acme/w/revision/main", route{kind: routeRevision, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
+		{"RevisionOfARootModel", "hf/api/models/gpt2/revision/main", route{kind: routeRevision, repo: "hf", hfKind: model.HFModels, id: "gpt2", rev: "main"}, true},
+		{"Tree", "hf/api/models/acme/w/tree/main", route{kind: routeTree, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
+		{"TreeWithPath", "hf/api/datasets/acme/d/tree/abc/cola/deep", route{kind: routeTree, repo: "hf", hfKind: model.HFDatasets, id: "acme/d", rev: "abc", path: "cola/deep"}, true},
+		{"TreePathNamedLikeAKeyword", "hf/api/models/gpt2/tree/main/revision/x", route{kind: routeTree, repo: "hf", hfKind: model.HFModels, id: "gpt2", rev: "main", path: "revision/x"}, true},
+		{"PathsInfo", "hf/api/models/acme/w/paths-info/main", route{kind: routePathsInfo, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
+		{"Refs", "hf/api/models/acme/w/refs", route{kind: routeRefs, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
+		{"RefsOfARootModel", "hf/api/models/gpt2/refs", route{kind: routeRefs, repo: "hf", hfKind: model.HFModels, id: "gpt2"}, true},
+		{"Whoami", "hf/api/whoami-v2", route{kind: routeWhoami, repo: "hf"}, true},
+		{"Create", "hf/api/repos/create", route{kind: routeCreate, repo: "hf"}, true},
+		{"Preupload", "hf/api/models/acme/w/preupload/main", route{kind: routePreupload, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
+		{"Commit", "hf/api/models/acme/w/commit/main", route{kind: routeCommit, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
+		{"Branch", "hf/api/models/acme/w/branch/dev", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "dev"}, true},
+		{"Tag", "hf/api/models/acme/w/tag/v1", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "v1"}, true},
+		{"XetWriteToken", "hf/api/models/acme/w/xet-write-token/main", route{kind: routeXetToken, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
+		{"LFSBatch", "hf/acme/w.git/info/lfs/objects/batch", route{kind: routeLFSBatch, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
+		{"LFSBatchOfADataset", "hf/datasets/acme/d.git/info/lfs/objects/batch", route{kind: routeLFSBatch, repo: "hf", hfKind: model.HFDatasets, id: "acme/d"}, true},
+		{"SignedUploadURLsAreNotServedYet", "hf/lfs/objects/abc", route{}, false},
+		{"CasIsNotServedYet", "hf/cas/v1/xorbs/default/abc", route{}, false},
+		{"UnknownAPI", "hf/api/agent-harnesses", route{}, false},
+		{"Spaces", "hf/api/spaces/acme/w", route{}, false},
+		{"AKeywordAfterAnIDWithAKeywordArgumentIsTheRevision", "hf/api/models/acme/revision/refs", route{kind: routeRevision, repo: "hf", hfKind: model.HFModels, id: "acme", rev: "refs"}, true},
+		{"RefsOfARootModel", "hf/api/models/acme/refs", route{kind: routeRefs, repo: "hf", hfKind: model.HFModels, id: "acme"}, true},
+		{"RepoNamedLikeAKeywordParsesAndIsRefusedAsAnID", "hf/api/models/acme/revision", route{kind: routeRepoInfo, repo: "hf", hfKind: model.HFModels, id: "acme/revision"}, true},
+		{"PullRequestRefIsRefused", "hf/api/models/acme/w/revision/refs%2Fpr%2F1", route{}, false},
+		{"PullRequestRefInAFileURLIsRefused", "hf/acme/w/resolve/refs%2Fpr%2F1/a.txt", route{}, false},
+		{"HeadsRefIsServed", "hf/acme/w/resolve/refs%2Fheads%2Fdev/a.txt", route{kind: routeFile, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "refs/heads/dev", path: "a.txt"}, true},
+		{"EscapeInRepositoryRefused", "h%2Ff/api/whoami-v2", route{}, false},
+		{"EscapeInIDRefused", "hf/api/models/ac%2Fme/revision/main", route{}, false},
+		{"EmptySegment", "hf/api/models//w", route{}, false},
+		{"TrailingSlash", "hf/api/models/acme/w/", route{}, false},
+		{"RepositoryAlone", "hf", route{}, false},
+		{"TooManyIDSegments", "hf/api/models/a/b/c", route{}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := parseRoute(tt.path)
+			if ok != tt.ok {
+				t.Fatalf("parseRoute(%q) ok = %v, want %v (route %+v)", tt.path, ok, tt.ok, got)
+			}
+			if ok && got != tt.want {
+				t.Errorf("parseRoute(%q) = %+v, want %+v", tt.path, got, tt.want)
+			}
+		})
+	}
+}

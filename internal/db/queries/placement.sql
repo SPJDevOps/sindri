@@ -324,6 +324,18 @@ SELECT EXISTS (
     JOIN repositories r ON r.id = rb.repo_id
     WHERE r.name = sqlc.arg('repo_name')
       AND rb.digest = sqlc.arg('digest')
+    UNION ALL
+    -- A hosted Hugging Face commit's subject is its manifest, which no files row
+    -- holds. It is placed in the repository that holds the version recording it,
+    -- and in no other (ADR 37).
+    SELECT 1
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE r.name = sqlc.arg('repo_name')
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+      AND v.manifest_digest = sqlc.arg('digest')
 )::bool AS placed;
 
 -- name: InsertRetiredFile :exec

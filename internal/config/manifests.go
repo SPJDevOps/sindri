@@ -74,6 +74,10 @@ type Upstream struct {
 	// Credentials names an entry of the server's credentials section. The
 	// secret itself never appears in a manifest (ADR 15).
 	Credentials string `json:"credentials,omitempty"`
+	// AllowGated lets a Hugging Face proxy fetch a gated or private upstream
+	// repository, serving it to everyone who can read this repository (ADR 37
+	// decision 8). Valid on a proxy of that protocol only.
+	AllowGated bool `json:"allowGated,omitempty"`
 }
 
 // MemberRef names a member of a virtual repository as "<type>/<ref>", for
@@ -439,7 +443,7 @@ func parseRepositoryDoc(c *errs, out *Manifests, env mapping) {
 		s, _ := readString(c, spec.value["protocol"], path("protocol"))
 		repo.Spec.Protocol = model.Protocol(s)
 	} else {
-		c.add(spec.node.Line, path("protocol"), "is required in the long form: oci, pypi, or npm")
+		c.add(spec.node.Line, path("protocol"), "is required in the long form: oci, pypi, npm, or huggingface")
 	}
 	if spec.has("upstream") {
 		repo.Spec.Upstream = parseLongUpstream(c, spec.value["upstream"], path("upstream"), &repo.Source)
@@ -457,7 +461,7 @@ func parseRepositoryDoc(c *errs, out *Manifests, env mapping) {
 }
 
 func parseLongUpstream(c *errs, n *yaml.Node, field string, src *Source) *Upstream {
-	m, ok := readMapping(c, n, field, "url", "ttl", "negativeTtl", "credentials")
+	m, ok := readMapping(c, n, field, "url", "ttl", "negativeTtl", "credentials", "allowGated")
 	if !ok {
 		return nil
 	}
@@ -478,6 +482,9 @@ func parseLongUpstream(c *errs, n *yaml.Node, field string, src *Source) *Upstre
 	}
 	if m.has("credentials") {
 		up.Credentials, _ = readString(c, m.value["credentials"], field+".credentials")
+	}
+	if m.has("allowGated") {
+		up.AllowGated, _ = readBool(c, m.value["allowGated"], field+".allowGated")
 	}
 	return up
 }

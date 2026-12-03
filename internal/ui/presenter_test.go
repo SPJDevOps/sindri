@@ -16,7 +16,14 @@ var bodyMarkers = map[model.Protocol]struct{ want, reject []string }{
 	model.ProtocolOCI:  {want: []string{`id="tags"`, "seeded-tag"}, reject: []string{"seeded-version"}},
 	model.ProtocolPyPI: {want: []string{"Versions of this package", "seeded-version"}, reject: []string{"seeded-tag"}},
 	model.ProtocolNPM:  {want: []string{"Versions of this package", "seeded-version"}, reject: []string{"seeded-tag"}},
+
+	model.ProtocolHuggingFace: {want: []string{"Revisions of this repository", "seeded-version"}, reject: []string{"seeded-tag"}},
 }
+
+// noPublishYet lists the protocols whose hosted repositories take no upload in
+// this release, so there is no first-publish command to show. Hugging Face
+// uploads arrive with SIN-130; delete the entry then.
+var noPublishYet = map[model.Protocol]bool{model.ProtocolHuggingFace: true}
 
 // TestPresenters_EveryServedProtocolHasOne fails when a protocol is added to
 // model.Protocols without a presenter, or when a presenter is incomplete: no
@@ -44,7 +51,7 @@ func TestPresenters_EveryServedProtocolHasOne(t *testing.T) {
 				t.Error("no panel title")
 			}
 			in := cmdInput{Base: "https://sindri.example.com", Repo: "r", Protocol: proto, Kind: model.RepoTypeHosted, Package: "p", Version: "1.0"}
-			if len(InstallCommands(in)) == 0 || len(SetupCommands(in)) == 0 || len(PublishCommands(in)) == 0 {
+			if len(InstallCommands(in)) == 0 || len(SetupCommands(in)) == 0 || (len(PublishCommands(in)) == 0 && !noPublishYet[proto]) {
 				t.Error("a command builder returned nothing for a valid input")
 			}
 

@@ -198,7 +198,7 @@ func (s *Scanner) stage(ctx context.Context, repo, root string, kind model.Subje
 			return nil, err
 		}
 		return []target{{dir: dir, coverage: "package"}}, nil
-	case model.SubjectKindFile:
+	case model.SubjectKindFile, model.SubjectKindHFCommit:
 		return nil, fmt.Errorf("staging %s: %w", digest, ErrUnsupportedKind)
 	}
 	return nil, fmt.Errorf("staging %s of kind %q: %w", digest, kind, ErrUnsupportedKind)

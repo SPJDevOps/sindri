@@ -164,6 +164,20 @@ type Client struct {
 	// one repository.
 	tokenMu    sync.Mutex
 	tokenCache map[string]cachedToken
+
+	// hfFills holds the Hugging Face cache fills in flight, one per commit and
+	// path, so concurrent misses for one file make one upstream fetch.
+	hfMu    sync.Mutex
+	hfFills map[string]*hfFill
+	// hfRedirects decides which hosts a Hugging Face download may be sent on to.
+	hfRedirects HFRedirectPolicy
+	// hfFollowerWait is how long a reader waits for another request's fill of
+	// the same file before it fetches the file itself.
+	hfFollowerWait time.Duration
+	// hfRevisions and hfTrees hold decoded documents by the digest of their
+	// stored blob, so a file request does not decode a whole tree. Bounded in bytes.
+	hfRevisions *sizedLRU[model.HFRevision]
+	hfTrees     *sizedLRU[[]model.HFEntry]
 }
 
 type cachedToken struct {
@@ -189,6 +203,18 @@ type Options struct {
 	// times a per-byte cost (see packumentMemoryFactor); zero means 512 MiB. A read
 	// waits for its share and gives up with its context. Tests lower it.
 	NPMPackumentBudgetBytes int64
+	// HFRedirects replaces the production rule for where a Hugging Face download
+	// may be redirected (the preset's host list, ADR 37). It exists so that a
+	// test can stand a CDN on a loopback address; production wiring leaves it
+	// nil, and the list is not an operator setting.
+	HFRedirects HFRedirectPolicy
+	// HFFollowerWait is how long a request waits for the fill of a file another
+	// request leads, before it streams the file from upstream itself, verified and
+	// uncached (ADR 37 decision 13). Zero means five seconds.
+	HFFollowerWait time.Duration
+	// HFIndexBytes bounds the decoded revision documents and file trees kept in
+	// memory, each kind getting half. Zero means 128 MiB.
+	HFIndexBytes int64
 	// Now is the clock for cache freshness and the refresh backoff; nil means
 	// time.Now. Tests inject one to cross a backoff window without waiting.
 	Now func() time.Time
@@ -220,6 +246,15 @@ func New(opts Options) *Client {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.HFRedirects == nil {
+		opts.HFRedirects = DefaultHFRedirects
+	}
+	if opts.HFFollowerWait <= 0 {
+		opts.HFFollowerWait = 5 * time.Second
+	}
+	if opts.HFIndexBytes <= 0 {
+		opts.HFIndexBytes = 128 << 20
+	}
 	followed, pinned := redirectClients(opts.HTTPClient)
 	return &Client{
 		reg:             opts.Registry,
@@ -235,6 +270,11 @@ func New(opts Options) *Client {
 		backoffUntil:    make(map[string]time.Time),
 		failedAt:        make(map[string]time.Time),
 		tokenCache:      make(map[string]cachedToken),
+		hfFills:         make(map[string]*hfFill),
+		hfRedirects:     opts.HFRedirects,
+		hfFollowerWait:  opts.HFFollowerWait,
+		hfRevisions:     newSizedLRU[model.HFRevision](opts.HFIndexBytes / 2),
+		hfTrees:         newSizedLRU[[]model.HFEntry](opts.HFIndexBytes / 2),
 	}
 }
 
@@ -310,6 +350,13 @@ type upstreamRequest struct {
 	// packument requests, whose URL is built from the configured upstream but
 	// whose credentials must not follow a redirect either.
 	pinOrigin bool
+	// client replaces the client the request would use. Hugging Face file
+	// requests bring their own, whose redirect rule is the preset's allowlist
+	// (ADR 37 decision 5).
+	client *http.Client
+	// header is set on the request after Accept. An entry here is a request
+	// property, never a credential.
+	header http.Header
 }
 
 // do sends an upstream request, applying credentials only where they belong
@@ -331,6 +378,9 @@ func (c *Client) exchange(ctx context.Context, ur upstreamRequest) (*http.Respon
 		if ur.accept != "" {
 			req.Header.Set("Accept", ur.accept)
 		}
+		for k, v := range ur.header {
+			req.Header[k] = v
+		}
 		if bearer != "" {
 			req.Header.Set("Authorization", "Bearer "+bearer)
 		} else if err := c.applyCredentials(ctx, req, ur.remote, ur.tokenKey != ""); err != nil {
@@ -339,6 +389,9 @@ func (c *Client) exchange(ctx context.Context, ur upstreamRequest) (*http.Respon
 		client := c.http
 		if ur.pinOrigin {
 			client = c.pinnedTo(ur.remote.UpstreamURL)
+		}
+		if ur.client != nil {
+			client = ur.client
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -455,10 +508,23 @@ func (c *Client) openStream(ctx context.Context, ur upstreamRequest) (*http.Resp
 func (c *Client) newCachingBody(ctx context.Context, repoName string, remote registry.Remote, resp *http.Response, cancel context.CancelFunc, idle *time.Timer,
 	expected model.Digest, place func(context.Context, storage.BlobInfo) error,
 ) *cachingBody {
-	cache, err := c.reg.NewCacheWriter(ctx)
-	if err != nil {
-		c.log.WarnContext(ctx, "proxy cache unavailable; serving uncached", slog.Any("error", err))
-		cache = nil
+	return c.newVerifyingBody(ctx, repoName, remote, resp, cancel, idle, expected, place, true)
+}
+
+// newVerifyingBody is newCachingBody with the cache optional. Without it nothing
+// is staged, so no upload is opened to be aborted, and every check of the stream
+// still runs.
+func (c *Client) newVerifyingBody(ctx context.Context, repoName string, remote registry.Remote, resp *http.Response, cancel context.CancelFunc, idle *time.Timer,
+	expected model.Digest, place func(context.Context, storage.BlobInfo) error, withCache bool,
+) *cachingBody {
+	var cache *registry.CacheWriter
+	if withCache {
+		var err error
+		cache, err = c.reg.NewCacheWriter(ctx)
+		if err != nil {
+			c.log.WarnContext(ctx, "proxy cache unavailable; serving uncached", slog.Any("error", err))
+			cache = nil
+		}
 	}
 	return &cachingBody{
 		ctx:         ctx,

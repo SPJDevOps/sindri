@@ -274,6 +274,9 @@ func (r *Registry) Publish(ctx context.Context, p PublishParams) (model.File, er
 	if repo.Type != string(model.RepoTypeHosted) {
 		return model.File{}, fmt.Errorf("%w: %s is %s", ErrReadOnly, p.Repo, repo.Type)
 	}
+	if model.Protocol(repo.Protocol) == model.ProtocolHuggingFace {
+		return model.File{}, fmt.Errorf("%w: a Hugging Face repository takes commits, not single files", ErrInvalidInput)
+	}
 	npm := model.Protocol(repo.Protocol) == model.ProtocolNPM
 	if npm && p.DistTag == "" {
 		return model.File{}, fmt.Errorf("%w: an npm publish needs a dist-tag", ErrInvalidInput)
@@ -424,7 +427,7 @@ func (r *Registry) Publish(ctx context.Context, p PublishParams) (model.File, er
 		kind = model.SubjectKindPyPIDist
 	case model.ProtocolNPM:
 		kind = model.SubjectKindNPMTarball
-	case model.ProtocolOCI:
+	case model.ProtocolOCI, model.ProtocolHuggingFace:
 	}
 	if err := r.recordSubject(ctx, q, repo, info.Digest, info.Size, kind, p.Provenance, true); err != nil {
 		return model.File{}, err
@@ -566,6 +569,12 @@ func (r *Registry) DeleteFile(ctx context.Context, repo, pkg, version, filename,
 			return ErrNotFound
 		}
 		return fmt.Errorf("looking up repository for delete: %w", err)
+	}
+	// A hosted commit is immutable: one file gone would leave a tree that no
+	// longer hashes to its commit id. A proxy's cached files may be deleted, which
+	// is how an operator purges what it cached.
+	if model.Protocol(repoRow.Protocol) == model.ProtocolHuggingFace && repoRow.Type == string(model.RepoTypeHosted) {
+		return fmt.Errorf("%w: a commit of a Hugging Face repository is immutable and its files cannot be deleted", ErrInvalidInput)
 	}
 	normalized := NormalizeName(model.Protocol(repoRow.Protocol), pkg)
 
@@ -932,10 +941,17 @@ func validatePlacementNames(repo, pkg, version, filename string) error {
 
 // NormalizeName returns the key a protocol stores a package under. npm names
 // are case-sensitive and distinguish "-", "_", and ".", so folding them the
-// PyPI way would merge packages that the protocol keeps apart.
+// PyPI way would merge packages that the protocol keeps apart. Hugging Face
+// names fold ASCII case only.
 func NormalizeName(p model.Protocol, name string) string {
-	if p == model.ProtocolNPM {
+	switch p {
+	case model.ProtocolNPM:
 		return strings.TrimSpace(name)
+	case model.ProtocolHuggingFace:
+		// Two Hub repositories may differ only by "-" against "_", so PEP 503
+		// folding would merge them. Only ASCII case folds (ADR 37 decision 2).
+		return model.LowerHFName(name)
+	case model.ProtocolOCI, model.ProtocolPyPI:
 	}
 	return normalizePackageName(name)
 }

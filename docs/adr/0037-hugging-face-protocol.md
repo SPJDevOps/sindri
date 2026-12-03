@@ -409,10 +409,8 @@ that variable. Nothing in v1.10.0 depends on Xet.
      is rooted by a nullable `versions.manifest_digest` (migration 00023) that the GC root
      query reads, because an unpromoted commit has no ledger history to keep it alive.
      **The manifest is a pure function of the commit's `files` rows**, so it is created
-     again, byte for byte, on a read or a promotion that finds it missing. That makes a
-     rollback safe: a binary from before 00023 ignores `manifest_digest` and its GC may
-     delete a manifest, and the next 00023 binary rebuilds it from the rows it did not
-     touch.
+     again, byte for byte, on a revision read that finds it missing or unrecorded (see the
+     amendments for what a rollback does).
    - **Lifecycle promotion moves a whole commit** (I3): the ledger is keyed by the 64-hex digest,
      a promotion into a stage is one event for the commit, and there is no per-file promotion.
      Only hosted repositories promote (I4).
@@ -765,6 +763,45 @@ that variable. Nothing in v1.10.0 depends on Xet.
     `X-Repo-Commit` when the revision resolves. A gated upstream answered through a proxy
     without `allowGated` is `RepoNotFound`, per decision 8. Errors never include a credential or
     a signed URL (rule 4).
+
+## Amendments
+
+Made while building the read path (PR 3 of M15, 2026-12-03).
+
+- **Decision 8, storage of `allowGated`.** It is the column `remotes.allow_gated boolean NOT NULL
+  DEFAULT false`, added by migration 00023, set by the reconciler and by `CreateRepository`. A
+  repository the Hub marks **disabled** is refused whatever `allowGated` says.
+- **Decision 1, reserved words.** An id may not have a segment named `revision`, `refs`,
+  `paths-info`, `preupload`, `branch`, `tag`, `xet-write-token` or `xet-read-token`, in addition to
+  the words listed there. Without that, `/api/models/acme/revision/refs` is both the revision `refs`
+  of `acme` and the refs of `acme/revision`. A repository so named is `RepoNotFound`; a revision
+  outside `refs/heads/` and `refs/tags/` (`refs/pr/N`) answers 404 `EntryNotFound`.
+- **Decision 10, `hf_staged_blobs`.** The column is `blob_digest text REFERENCES blobs (digest)`,
+  not `oid`, so the blob row cannot be swept from under an unexpired row. The sweep deletes an
+  expired row with its blob.
+- **Decision 3, a hosted commit's subject is placed.** `CheckPlacement` and the placing-repositories
+  query also count a hosted version whose `manifest_digest` is the digest, and only in the
+  repository that holds that version, so promotion and evidence work for an `hf-commit` without a
+  fake `files` row. A file of a hosted commit cannot be deleted through the API: a commit is immutable.
+- **Decision 3, rollback.** A binary from before 00023 does not know `manifest_digest` as a root. Its
+  collector tries to sweep each manifest blob as garbage, and the foreign key from
+  `versions.manifest_digest` refuses the row delete, so no manifest is lost, and it logs one
+  foreign-key error per manifest per run until the upgrade (the same for an expired staged blob). A
+  hosted version whose `manifest_digest` is NULL is repaired by the next revision read: the manifest
+  is rebuilt from the rows, must give the commit id the version carries, and is recorded.
+- **Decision 5, revision documents.** A commit's file list never changes, but its document is
+  re-checked on the preset's TTL like a ref's, so a repository that becomes gated, private or
+  disabled is refused once the document is refreshed. The tree under a commit is cached for good. A
+  revision is validated before anything goes upstream, and a decoded document is kept in a bounded
+  in-memory index by the digest of its blob, so a file request does not decode a tree.
+- **Decision 1, `refs` on a proxy** answers `main` only, from the revision document. It is wrong for
+  an upstream whose default branch is called something else; it does not list upstream tags.
+- **Decision 13, single-flight.** A follower waits at most five seconds for the leader's fill. It then
+  streams the file from upstream itself, verified, aborted on a mismatch, and not cached. The
+  leader's fill is still the one that is cached.
+- **Retention.** A tree entry evicted by the SIN-73 pass takes the cached files of its commit with it,
+  so a cached file is evictable like an npm or PyPI one. An administrator purges a cached file, a
+  nested path included, with the file DELETE of the management API.
 
 ## Consequences
 

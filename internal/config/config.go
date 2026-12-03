@@ -46,7 +46,7 @@ type Config struct {
 	UI            UI            `yaml:"ui"`
 
 	// The origin clients reach this server at, for example
-	// `https://sindri.example.com`. Required when the file declares any npm
+	// `https://sindri.example.com`. Required when the file declares any npm or huggingface
 	// repository. Must be `https`, or `http` for a loopback address, and an
 	// origin only: no credentials, path, query, or fragment. A trailing slash
 	// is removed.
@@ -264,8 +264,12 @@ func (c *Config) validatePublicURLRequired() error {
 		return nil
 	}
 	for _, r := range c.Desired.Repositories {
-		if r.Spec.Protocol == model.ProtocolNPM {
+		switch r.Spec.Protocol {
+		case model.ProtocolNPM:
 			return fmt.Errorf("publicUrl: required because repository %q is npm, whose packuments carry absolute tarball URLs", r.FullName())
+		case model.ProtocolHuggingFace:
+			return fmt.Errorf("publicUrl: required because repository %q is huggingface, whose upload answers carry absolute URLs the client does not resolve", r.FullName())
+		case model.ProtocolOCI, model.ProtocolPyPI:
 		}
 	}
 	return nil

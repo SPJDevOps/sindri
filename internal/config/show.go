@@ -103,6 +103,7 @@ type upstreamOut struct {
 	TTL         Duration `yaml:"ttl"`
 	NegativeTTL Duration `yaml:"negativeTtl"`
 	Credentials string   `yaml:"credentials,omitempty"`
+	AllowGated  bool     `yaml:"allowGated,omitempty"`
 }
 
 type accessOut struct {
@@ -221,7 +222,7 @@ func MarshalManifests(m *Manifests) ([]byte, error) {
 			Members:  r.Spec.Members,
 		}
 		if u := r.Spec.Upstream; u != nil {
-			spec.Upstream = &upstreamOut{URL: RedactUserinfo(u.URL), TTL: u.TTL, NegativeTTL: u.NegativeTTL, Credentials: u.Credentials}
+			spec.Upstream = &upstreamOut{URL: RedactUserinfo(u.URL), TTL: u.TTL, NegativeTTL: u.NegativeTTL, Credentials: u.Credentials, AllowGated: u.AllowGated}
 		}
 		if len(r.Spec.Access.Read) > 0 || len(r.Spec.Access.Write) > 0 {
 			spec.Access = &accessOut{Read: r.Spec.Access.Read, Write: r.Spec.Access.Write}

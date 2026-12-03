@@ -90,7 +90,10 @@ WHERE r.name = ANY($1::text[]) AND (EXISTS (
     SELECT 1 FROM tags t WHERE t.repo_id = r.id AND t.target_digest = $2
 ) OR EXISTS (
     SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.id AND rb.digest = $2
-))
+) OR (r.type = 'hosted' AND r.protocol = 'huggingface' AND EXISTS (
+    SELECT 1 FROM versions v JOIN packages p ON p.id = v.package_id
+    WHERE p.repo_id = r.id AND v.manifest_digest = $2
+)))
 ORDER BY r.name
 LIMIT $3
 `

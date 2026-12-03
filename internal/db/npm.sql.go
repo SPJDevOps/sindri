@@ -78,7 +78,7 @@ const insertVersionExclusive = `-- name: InsertVersionExclusive :one
 INSERT INTO versions (package_id, version)
 VALUES ($1, $2)
 ON CONFLICT (package_id, version) DO NOTHING
-RETURNING id, package_id, version, deprecated, published_at
+RETURNING id, package_id, version, deprecated, published_at, manifest_digest
 `
 
 type InsertVersionExclusiveParams struct {
@@ -96,6 +96,7 @@ func (q *Queries) InsertVersionExclusive(ctx context.Context, arg InsertVersionE
 		&i.Version,
 		&i.Deprecated,
 		&i.PublishedAt,
+		&i.ManifestDigest,
 	)
 	return i, err
 }
