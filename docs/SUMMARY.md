@@ -8,6 +8,7 @@
 - [Using pip and twine](clients/pip.md)
 - [Using npm, pnpm, and yarn](clients/npm.md)
 - [Using Hugging Face models and datasets](clients/huggingface.md)
+- [Serving models to vLLM (air-gapped)](clients/vllm.md)
 - [Signatures and SBOMs with cosign and oras](clients/referrers.md)
 - [Signatures](signatures.md)
 - [Scanning and the severity gate](scanning.md)

@@ -6,7 +6,8 @@
 Sindri serves the Hugging Face Hub's API at `/huggingface/{repo}/`, so that
 `huggingface_hub`, `transformers` and `datasets` download from it by setting one
 environment variable. It serves **downloads** from hosted, proxy and virtual repositories,
-and **uploads** to hosted ones over LFS.
+and **uploads** to hosted ones over LFS. To serve models to vLLM with no internet access, see
+[Serving models to vLLM from Sindri (air-gapped)](vllm.md).
 
 > **Upload with `HF_HUB_DISABLE_XET=1`.** `huggingface_hub` 2.x uses the Xet transfer
 > protocol for upload whenever `hf_xet` is installed, which is its default, and asks the
