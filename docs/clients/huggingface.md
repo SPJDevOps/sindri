@@ -1,6 +1,7 @@
 # Using Sindri for Hugging Face models and datasets
 
-<!-- commands checked by: scripts/huggingface-gate.sh, which runs the two Python scripts below exactly as written -->
+<!-- commands checked by: scripts/huggingface-gate.sh -->
+<!-- The gate also runs the two Python scripts below exactly as written (step 15). -->
 
 Sindri serves the Hugging Face Hub's API at `/huggingface/{repo}/`, so that
 `huggingface_hub`, `transformers` and `datasets` download from it by setting one

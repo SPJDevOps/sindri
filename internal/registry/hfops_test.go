@@ -49,23 +49,40 @@ func TestApplyHFOps_DeletedFoldersRemoveWhatIsUnderThemAndNothingElse(t *testing
 }
 
 // TestApplyHFOps_DeletingManyFoldersFromAHugeTreeIsLinear holds the package lock
-// in production, so it must not cost paths times folders.
+// in production, so it must not cost paths times folders. It compares how the
+// time grows rather than holding to a wall-clock limit, so a slow runner or the
+// race detector cannot fail it: four times the input costs about four times as
+// much when linear, and about sixteen times when quadratic.
 func TestApplyHFOps_DeletingManyFoldersFromAHugeTreeIsLinear(t *testing.T) {
-	var base []string
-	var folders []string
-	for d := range 5000 {
-		folders = append(folders, fmt.Sprintf("dir%d/", d))
-		for f := range 40 {
-			base = append(base, fmt.Sprintf("dir%d/sub/file%d", d, f))
+	build := func(dirs int) ([]string, []string) {
+		var base, folders []string
+		for d := range dirs {
+			folders = append(folders, fmt.Sprintf("dir%d/", d))
+			for f := range 40 {
+				base = append(base, fmt.Sprintf("dir%d/sub/file%d", d, f))
+			}
 		}
+		return append(base, "keep.txt"), folders
 	}
-	base = append(base, "keep.txt")
-	start := time.Now()
-	got := applyHFOps(hfTree(base...), nil, nil, folders)
-	if took := time.Since(start); took > time.Second {
-		t.Errorf("200,000 paths and 5,000 folders took %v", took)
+	// The fastest of three runs, so one scheduling hiccup does not decide.
+	fastest := func(dirs int) time.Duration {
+		best := time.Duration(1<<63 - 1)
+		for range 3 {
+			base, folders := build(dirs)
+			tree := hfTree(base...)
+			start := time.Now()
+			got := applyHFOps(tree, nil, nil, folders)
+			best = min(best, time.Since(start))
+			if want := []string{"keep.txt"}; !slices.Equal(hfPaths(got), want) {
+				t.Fatalf("tree = %v, want %v", hfPaths(got), want)
+			}
+		}
+		return best
 	}
-	if want := []string{"keep.txt"}; !slices.Equal(hfPaths(got), want) {
-		t.Errorf("tree = %v, want %v", hfPaths(got), want)
+	small, large := fastest(1250), fastest(5000)
+	ratio := float64(large) / float64(max(small, time.Microsecond))
+	t.Logf("1,250 folders: %v; 5,000 folders: %v; ratio %.1f", small, large, ratio)
+	if ratio > 9 {
+		t.Errorf("4x the paths and folders took %.1fx as long (%v against %v): not linear", ratio, large, small)
 	}
 }
