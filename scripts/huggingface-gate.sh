@@ -172,6 +172,8 @@ SRC="${WORK}/src"
 mkdir -p "${SRC}/onnx"
 printf '{"hosted": true}' > "${SRC}/config.json"
 printf 'tokens\n' > "${SRC}/vocab.txt"
+# A model card with a metadata block: huggingface_hub asks validate-yaml about it before the commit.
+printf -- '---\nlicense: apache-2.0\ntags: [gate]\n---\n# widget\n' > "${SRC}/README.md"
 "${PY}" - <<PY
 import os
 # 12 MiB, past the 10 MiB threshold, so preupload answers lfs; random, so it is not a single repeated block.
@@ -189,7 +191,7 @@ info = api.upload_folder(folder_path="${SRC}", repo_id="${UPID}", commit_message
 assert len(info.oid) == 40, info
 open("${WORK}/c1.txt", "w").write(info.oid)
 tree = {e.path: e for e in api.list_repo_tree("${UPID}", recursive=True) if hasattr(e, "size")}
-assert set(tree) == {"config.json", "vocab.txt", "model.bin", "onnx/model.onnx"}, tree
+assert set(tree) == {"config.json", "vocab.txt", "README.md", "model.bin", "onnx/model.onnx"}, tree
 assert tree["model.bin"].lfs is not None and tree["config.json"].lfs is None, tree
 print("  create_repo twice, upload_folder:", info.oid[:12], "model.bin is LFS, config.json is not")
 PY
@@ -227,10 +229,10 @@ def sha(p):
             h.update(b)
     return h.hexdigest()
 d = snapshot_download("${UPID}")
-for rel in ["config.json", "vocab.txt", "model.bin", "onnx/model.onnx"]:
+for rel in ["config.json", "vocab.txt", "README.md", "model.bin", "onnx/model.onnx"]:
     assert sha(os.path.join(d, rel)) == sha(os.path.join("${SRC}", rel)), rel
 assert open(os.path.join(d, "notes.txt"), "rb").read() == b"second file"
-print("  snapshot_download of the hosted model through the virtual repository: 5 files equal")
+print("  snapshot_download of the hosted model through the virtual repository: 6 files")
 PY
 
 echo "== 9. the same bytes again are the same commit, and nothing is stored twice"

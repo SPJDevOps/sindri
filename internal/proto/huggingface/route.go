@@ -38,6 +38,9 @@ const (
 	// The Xet token answers that Xet upload is not available yet (ADR 37 decision
 	// 4, SIN-136).
 	routeXetToken
+	// validate-yaml checks the metadata block of a README.md. huggingface_hub calls
+	// it before every upload of a model card, which is every real model.
+	routeValidateYAML
 	// The signed upload byte routes: the single PUT, a part PUT and the
 	// completion. They are the only routes that answer without a bearer
 	// credential, guarded by an HMAC in the query (ADR 37 decision 7).
@@ -134,6 +137,8 @@ func parseAPI(segs []string) (route, bool) {
 		return route{kind: routeWhoami}, true
 	case slices.Equal(segs, []string{"repos", "create"}):
 		return route{kind: routeCreate}, true
+	case slices.Equal(segs, []string{"validate-yaml"}):
+		return route{kind: routeValidateYAML}, true
 	case segs[0] == "models" || segs[0] == "datasets":
 		return parseAPIRepo(model.HFKind(segs[0]), segs[1:])
 	}
