@@ -66,3 +66,4 @@
   - [34. Webhook notifications on a new finding and on a promotion](adr/0034-webhook-notifications.md)
   - [35. A public import API and artifact requests, for air-gapped upstreams](adr/0035-public-import-api-and-artifact-requests.md)
   - [36. Signature verification at promotion](adr/0036-signature-verification.md)
+  - [37. Hugging Face as the fourth protocol: Hub routes, one commit per subject, Xet as an upload transfer only](adr/0037-hugging-face-protocol.md)

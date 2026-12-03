@@ -128,7 +128,11 @@ This is a registry. Supply-chain security is the product, so these are not style
    (ADR 18). Group membership comes from the caller's token on each request; never
    store or cache it. One sanctioned exception: npm's two login routes, which npm
    calls with no credential header. They expose no repository data, and a named
-   route-walk case guards them (ADR 24).
+   route-walk case guards them (ADR 24). A second: the Hugging Face upload byte
+   routes (LFS `PUT`s and completion, and the Xet CAS routes). They bypass the OIDC
+   and machine-token verifier and are authorized by a Sindri-signed URL or token
+   minted after `auth.Authorize`. They only stage hash-checked bytes and place
+   nothing; only the authorized commit places (ADR 37).
 8. **The UI is read-only and shows only what the caller may read.** Every page
    authorizes like the API and answers 404 for a repository the caller cannot
    read. Artifact pages check placement first. Templates carry no inline
