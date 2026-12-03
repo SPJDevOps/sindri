@@ -95,3 +95,57 @@ func TestURLLifetime_GrowsWithTheSizeAndStopsAtTheCeiling(t *testing.T) {
 		t.Errorf("key overlap %v must exceed the longest URL lifetime %v", registry.HFKeyOverlap, registry.HFMaxURLLifetime)
 	}
 }
+
+func TestSignedURL_ARevocationOnAnotherReplicaStopsItsURLsOnTheNextRequest(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	old := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, old)
+	const oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	f := signedFields{method: "PUT", action: actionSingle, repo: "hosted", oid: oid, actor: "token:alice", size: 10}
+	query, err := k.mint(t.Context(), f)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	v, err := url.ParseQuery(query)
+	if err != nil {
+		t.Fatalf("ParseQuery: %v", err)
+	}
+	if _, err := k.verify(t.Context(), f.method, f.action, f.repo, f.oid, f.part, v); err != nil {
+		t.Fatalf("verify before revocation: %v", err)
+	}
+
+	// Another replica rotates with --revoke-previous: the database now holds only
+	// a new key, while this keyring's cache is still fresh and holds the old one.
+	fresh := registry.HFSigningKey{ID: "k2", Secret: []byte("fedcba9876543210fedcba9876543210")}
+	k.read = func(context.Context) ([]registry.HFSigningKey, error) {
+		return []registry.HFSigningKey{fresh}, nil
+	}
+	if _, err := k.verify(t.Context(), f.method, f.action, f.repo, f.oid, f.part, v); err == nil {
+		t.Fatal("a URL signed with a revoked key verified from a stale cache")
+	}
+}
+
+func TestSignedURL_AGarbageSignatureNeverReachesTheDatabase(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, key)
+	reads := 0
+	k.read = func(context.Context) ([]registry.HFSigningKey, error) {
+		reads++
+		return []registry.HFSigningKey{key}, nil
+	}
+	v := url.Values{}
+	v.Set("k", "k1")
+	v.Set("e", "1800003600")
+	v.Set("a", "token:alice")
+	v.Set("s", "10")
+	v.Set("g", "AAAA")
+	for range 100 {
+		if _, err := k.verify(t.Context(), "PUT", actionSingle, "hosted", "x", 0, v); err == nil {
+			t.Fatal("garbage signature verified")
+		}
+	}
+	if reads != 0 {
+		t.Fatalf("garbage signatures caused %d key reads, want 0", reads)
+	}
+}

@@ -902,7 +902,11 @@ Made while building hosted upload (PR 4 of M15, 2026-12-03).
   - *A key lives about two months.* A key signs for 25 to 30 days until a rotation replaces it, and is
     deleted by the first rotation after its successor has been current for 8 days, 25 to 30 days
     later: up to about 60 days from creation. `--revoke-previous` (CLI, and `?revoke_previous=true` on
-    the admin route) deletes every earlier key at once, for a key that leaked.
+    the admin route) deletes every earlier key at once, for a key that leaked. Replicas cache the
+    key set for 30 seconds, so a signature that verifies against the cache is accepted only after
+    its key is read again from the database: a revocation stops its URLs on the next request on
+    every replica. Only a valid signature costs that query, so forged URLs cannot drive one per
+    request.
   - *The completion survives a proxy timeout.* `huggingface_hub` 2.5.0 sets no read timeout on the
     completion call (`timeout=None` in its client), so only a proxy in front can cut it. The
     completion now runs detached from the request, under a per-(repository, actor, oid) advisory

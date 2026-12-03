@@ -225,7 +225,34 @@ func (k *keyring) verify(ctx context.Context, method, action, repo, oid string, 
 	if k.now().Unix() > f.expires {
 		return grant{}, errBadSignature
 	}
+	// The cached key set may predate a revocation on any replica, so a
+	// signature that verified is accepted only once the key is read again from
+	// the database. Only a valid signature reaches this query, so garbage URLs
+	// cannot turn into one per request.
+	stored, err := k.stillStored(ctx, kid)
+	if err != nil {
+		return grant{}, err
+	}
+	if !stored {
+		return grant{}, errBadSignature
+	}
 	return grant{actor: f.actor, size: f.size, expires: time.Unix(f.expires, 0)}, nil
+}
+
+// stillStored reloads the key set and reports whether key id is still in it,
+// so a revocation takes effect on the next request on every replica.
+func (k *keyring) stillStored(ctx context.Context, id string) (bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err := k.load(ctx, true); err != nil {
+		return false, err
+	}
+	for _, key := range k.keys {
+		if key.ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // uploadURL is the absolute URL of a signed route. path is relative to the
