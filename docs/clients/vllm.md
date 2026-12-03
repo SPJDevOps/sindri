@@ -73,13 +73,16 @@ docker run -d --name vllm \
   "$VLLM_IMAGE" "$MODEL" --dtype float32 --max-model-len 512 --enforce-eager
 
 # The first start downloads the model through Sindri, which takes about a minute.
-for _ in $(seq 1 120); do
-  curl -sf http://localhost:8000/health >/dev/null && break
-  docker inspect -f '{{.State.Running}}' vllm | grep -q true || { docker logs --tail 50 vllm; exit 1; }
-  sleep 5
-done
-curl -sf http://localhost:8000/health >/dev/null || { echo "vLLM was not healthy after 10 minutes" >&2; docker logs --tail 50 vllm; exit 1; }
-
+# Wait up to 10 minutes. The parentheses run the wait in a subshell, so a failure
+# stops here without closing your terminal.
+(
+  for _ in $(seq 1 120); do
+    curl -sf http://localhost:8000/health >/dev/null && exit 0
+    docker inspect -f '{{.State.Running}}' vllm | grep -q true || { docker logs --tail 50 vllm; exit 1; }
+    sleep 5
+  done
+  echo "vLLM was not healthy after 10 minutes" >&2; docker logs --tail 50 vllm; exit 1
+) &&
 curl -sf http://localhost:8000/v1/completions -H 'Content-Type: application/json' \
   -d "{\"model\": \"$MODEL\", \"prompt\": \"The capital of France is\", \"max_tokens\": 8, \"temperature\": 0}"
 ```
@@ -197,13 +200,16 @@ docker run -d --name vllm \
   -e VLLM_CPU_KVCACHE_SPACE=1 \
   "$VLLM_IMAGE" "$MODEL" --dtype float32 --max-model-len 512 --enforce-eager
 
-for _ in $(seq 1 120); do
-  curl -sf http://localhost:8000/health >/dev/null && break
-  docker inspect -f '{{.State.Running}}' vllm | grep -q true || { docker logs --tail 50 vllm; exit 1; }
-  sleep 5
-done
-curl -sf http://localhost:8000/health >/dev/null || { echo "vLLM was not healthy after 10 minutes" >&2; docker logs --tail 50 vllm; exit 1; }
-
+# Wait up to 10 minutes. The parentheses run the wait in a subshell, so a failure
+# stops here without closing your terminal.
+(
+  for _ in $(seq 1 120); do
+    curl -sf http://localhost:8000/health >/dev/null && exit 0
+    docker inspect -f '{{.State.Running}}' vllm | grep -q true || { docker logs --tail 50 vllm; exit 1; }
+    sleep 5
+  done
+  echo "vLLM was not healthy after 10 minutes" >&2; docker logs --tail 50 vllm; exit 1
+) &&
 curl -sf http://localhost:8000/v1/completions -H 'Content-Type: application/json' \
   -d "{\"model\": \"$MODEL\", \"prompt\": \"The capital of France is\", \"max_tokens\": 8, \"temperature\": 0}"
 ```
