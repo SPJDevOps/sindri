@@ -27,6 +27,16 @@ staging; promotion to prod was refused by a gate that allows nothing above `high
 | Verdaccio | An npm registry for npm, pnpm, and yarn, with a proxy for npmjs | [Migrating from Verdaccio](https://spjdevops.github.io/sindri/migrate/verdaccio.html) |
 | devpi | A private Python index for twine and pip, with a proxy for pypi.org | [Migrating from devpi](https://spjdevops.github.io/sindri/migrate/devpi.html) |
 
+## vLLM, air-gapped
+
+Sindri speaks the Hugging Face Hub's API, so vLLM downloads models from it by setting one
+environment variable, `HF_ENDPOINT`. Warm a proxy once from a connected network, or
+upload a model you carried in, and a vLLM with no route to the internet serves it from an
+empty cache. The gate for this runs vLLM's CPU image on a network with no way out, cuts
+Sindri's own upstream, and checks a completion. A vLLM with a warm cache and
+`HF_HUB_OFFLINE=1` makes no request at all. See
+[Serving models to vLLM from Sindri](https://spjdevops.github.io/sindri/clients/vllm.html).
+
 ## The idea
 
 An artifact has one identity, its digest. It is not copied from a `dev` repository to a
