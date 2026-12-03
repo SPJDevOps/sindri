@@ -857,7 +857,7 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 			variants := map[string]string{
 				"MissingSignature": mutate(rt.href, func(_ *url.URL, q url.Values) { q.Del("g") }),
 				"NoQueryAtAll":     mutate(rt.href, func(_ *url.URL, q url.Values) { clear(q) }),
-				"Tampered":         mutate(rt.href, func(_ *url.URL, q url.Values) { q.Set("g", "A"+q.Get("g")[1:]) }),
+				"Tampered":         mutate(rt.href, func(_ *url.URL, q url.Values) { q.Set("g", tamper(q.Get("g"))) }),
 				"WrongActor":       mutate(rt.href, func(_ *url.URL, q url.Values) { q.Set("a", "token:reader") }),
 				"WrongSize":        mutate(rt.href, func(_ *url.URL, q url.Values) { q.Set("s", "251") }),
 				"LongerExpiry":     mutate(rt.href, func(_ *url.URL, q url.Values) { q.Set("e", "99999999999") }),

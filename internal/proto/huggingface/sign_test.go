@@ -48,7 +48,7 @@ func TestSignedURL_VerifiesOnlyWhatWasMinted(t *testing.T) {
 		{"AsMinted", "PUT", actionPart, "hosted", oid, 3, same, 0, true},
 		{"MissingSignature", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Del("g") }, 0, false},
 		{"MissingActor", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Del("a") }, 0, false},
-		{"TamperedSignature", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("g", v.Get("g")[:len(v.Get("g"))-2]+"AA") }, 0, false},
+		{"TamperedSignature", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("g", tamper(v.Get("g"))) }, 0, false},
 		{"WrongActor", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("a", "token:mallory") }, 0, false},
 		{"WrongSize", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("s", "1") }, 0, false},
 		{"LongerExpiry", "PUT", actionPart, "hosted", oid, 3, func(v url.Values) { v.Set("e", "9999999999") }, 0, false},
@@ -148,4 +148,17 @@ func TestSignedURL_AGarbageSignatureNeverReachesTheDatabase(t *testing.T) {
 	if reads != 0 {
 		t.Fatalf("garbage signatures caused %d key reads, want 0", reads)
 	}
+}
+
+// tamper changes a signature's first character to a different one, so the URL
+// always changes; replacing it with a fixed letter leaves it the same whenever
+// the signature already starts with that letter.
+func tamper(sig string) string {
+	if sig == "" {
+		return "A"
+	}
+	if sig[0] == 'A' {
+		return "B" + sig[1:]
+	}
+	return "A" + sig[1:]
 }
