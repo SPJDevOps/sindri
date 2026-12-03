@@ -32,6 +32,14 @@ const (
 	ProtocolNPM Protocol = "npm"
 )
 
+// Protocols lists every protocol this build serves, in the order the UI shows
+// them. Adding a protocol means adding its constant and listing it here; the
+// configuration loader accepts exactly these, and the UI's presenter test
+// fails for any listed protocol without a presenter.
+func Protocols() []Protocol {
+	return []Protocol{ProtocolOCI, ProtocolPyPI, ProtocolNPM}
+}
+
 // CredentialKind says how an upstream credential authenticates. A kind is not a
 // secret, so the reconciler and the API may see it (ADR 27).
 type CredentialKind string

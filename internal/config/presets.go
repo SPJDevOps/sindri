@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -73,5 +74,5 @@ func PresetNames() []string {
 
 // servedProtocol reports whether this build has an adapter for p.
 func servedProtocol(p model.Protocol) bool {
-	return p == model.ProtocolOCI || p == model.ProtocolPyPI || p == model.ProtocolNPM
+	return slices.Contains(model.Protocols(), p)
 }

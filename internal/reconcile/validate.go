@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/spj/sindri/internal/config"
@@ -246,10 +247,8 @@ func (v *validator) validateRepo(r *config.Repository, stages map[string]struct{
 	}
 
 	spec := r.Spec
-	switch spec.Protocol {
-	case model.ProtocolOCI, model.ProtocolPyPI, model.ProtocolNPM:
-	default:
-		v.add(src.Errorf("protocol", "%q is not a protocol this build serves, want oci, pypi, or npm", spec.Protocol))
+	if !slices.Contains(model.Protocols(), spec.Protocol) {
+		v.add(src.Errorf("protocol", "%q is not a protocol this build serves, want %s", spec.Protocol, protocolChoices()))
 	}
 
 	switch spec.Type {
@@ -556,4 +555,17 @@ func sortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// protocolChoices spells the served protocols for an error message: "oci,
+// pypi, or npm".
+func protocolChoices() string {
+	var names []string
+	for _, p := range model.Protocols() {
+		names = append(names, string(p))
+	}
+	if len(names) < 2 {
+		return strings.Join(names, "")
+	}
+	return strings.Join(names[:len(names)-1], ", ") + ", or " + names[len(names)-1]
 }

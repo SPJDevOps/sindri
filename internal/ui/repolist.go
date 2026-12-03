@@ -34,7 +34,7 @@ const (
 
 var (
 	repoTypes     = []string{string(model.RepoTypeHosted), string(model.RepoTypeProxy), string(model.RepoTypeVirtual)}
-	repoProtocols = []string{string(model.ProtocolOCI), string(model.ProtocolPyPI), string(model.ProtocolNPM)}
+	repoProtocols = protocolNames()
 )
 
 // repoFilter is the list's state as the URL carries it. A zero field means
@@ -273,4 +273,13 @@ func options(values []string, selected string) []optionView {
 // statsView converts the registry's figures for one repository.
 func statsView(s registry.RepositoryStats) *rowStats {
 	return &rowStats{Packages: s.Packages, LastPublished: s.LastPublished}
+}
+
+// protocolNames spells the served protocols as the filter does.
+func protocolNames() []string {
+	var names []string
+	for _, p := range model.Protocols() {
+		names = append(names, string(p))
+	}
+	return names
 }

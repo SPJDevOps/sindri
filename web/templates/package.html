@@ -2,7 +2,14 @@
 <h1 class="page-title">{{.Package}}</h1>
 <div class="pills"><span class="pill{{if .Repo.Upstream}} upstream{{end}}">{{.Repo.Type}}</span><span class="pill">{{.Repo.Protocol}}</span><button class="copy" type="button" data-copy="{{.Package}}" aria-label="Copy package name">Copy</button></div>{{with .Use}}
 {{template "use" .}}{{end}}
-{{if eq .Repo.Protocol "oci"}}
+{{partial .Repo.BodyPartial .}}
+{{end}}
+
+{{/* Each protocol's body is a template named by its presenter. The partial
+function runs it by name, which html/template cannot do for a computed name, so
+a new protocol adds a define here and nothing else. */}}
+
+{{define "package-body-oci"}}
 <section class="section">
   <h2 class="section-title">Tags</h2>
   <div class="table-wrap" tabindex="0" role="region" aria-label="Tags of this image">
@@ -14,7 +21,13 @@
   </table>
   </div>
 </section>
-{{else}}
+{{end}}
+
+{{define "package-body-pypi"}}{{template "version-table" .}}{{end}}
+
+{{define "package-body-npm"}}{{template "version-table" .}}{{end}}
+
+{{define "version-table"}}
 <section class="section">
   <h2 class="section-title">Versions</h2>
   {{if .Versions}}
@@ -41,7 +54,6 @@
   <div class="rows"><div class="row empty">No files.</div></div>
   {{end}}
 </section>
-{{end}}
 {{end}}
 
 {{define "tag-head"}}<tr><th scope="col">Tag</th><th scope="col">Digest</th>{{if not .Repo.Upstream}}<th scope="col">First published</th><th scope="col" class="col-owners">Owners</th><th scope="col">Stage</th><th scope="col">Findings</th>{{end}}<th scope="col" class="num col-size">Size</th></tr>{{end}}

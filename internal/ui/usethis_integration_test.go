@@ -390,7 +390,8 @@ func TestUse_NoPageRendersTheCallersTokenOrSessionCookie(t *testing.T) {
 		"/ui/r/all", "/ui/r/npm-all", "/ui/r/hub", "/ui/r/npmjs", "/ui/r/nope", "/ui/elsewhere",
 	}
 	var clients []string
-	for _, cs := range clientsByProtocol {
+	for _, p := range model.Protocols() {
+		cs := clientsFor(p)
 		clients = append(clients, cs...)
 	}
 	for _, path := range paths {

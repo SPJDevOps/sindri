@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -30,6 +28,7 @@ type repoView struct {
 	Name      string
 	Type      string
 	Protocol  string
+	Vocab     vocab
 	ManagedBy string
 	Locked    bool
 	Upstream  bool
@@ -41,6 +40,7 @@ func viewRepo(repo model.Repository) repoView {
 		Name:      repo.Name,
 		Type:      string(repo.Type),
 		Protocol:  string(repo.Protocol),
+		Vocab:     viewVocab(repo),
 		ManagedBy: string(repo.ManagedBy),
 		Locked:    repo.Locked,
 		Upstream:  repo.Type == model.RepoTypeProxy,
@@ -281,7 +281,7 @@ func (h *handler) repositoryPage(w http.ResponseWriter, r *http.Request, repo mo
 		data.Sorts[i].Selected = data.Sorts[i].Value == filter.Sort
 	}
 	in := h.commandInput(r, repo)
-	data.Use = h.panel(r, "Set up your client", in, SetupCommands(in), ociNotes(in))
+	data.Use = h.panel(r, "Set up your client", in, SetupCommands(in), setupNotes(in))
 	if repo.Type == model.RepoTypeVirtual {
 		data.IsVirtual = true
 		members, err := h.readableMembers(r, repo.Name)
@@ -465,60 +465,17 @@ func (h *handler) packagePage(w http.ResponseWriter, r *http.Request, repo model
 		Cursor:  r.URL.Query().Get("cursor"),
 	}
 
-	if repo.Protocol == model.ProtocolPyPI {
-		files, err := h.opts.Registry.ListPackageFiles(r.Context(), repo.Name, name)
-		if err != nil {
-			h.registryError(w, r, err)
-			return
-		}
-		if len(files) == 0 {
-			h.notFound(w, r)
-			return
-		}
-		var ins []versionIn
-		for _, f := range files {
-			if n := len(ins); n == 0 || ins[n-1].Version != f.Version {
-				ins = append(ins, versionIn{Version: f.Version, Published: f.PublishedAt})
-			}
-			g := &ins[len(ins)-1]
-			g.Files = append(g.Files, f)
-		}
-		if data.Versions, err = h.versionRows(r, repo, name, ins, nil); err != nil {
-			h.fail(w, r, err)
-			return
-		}
-		in := h.commandInput(r, repo)
-		in.Package = name
-		data.Use = h.panel(r, "Install", in, InstallCommands(in), installNotes(in))
-		h.render(w, r, "package", "", http.StatusOK, data)
+	p, ok := presenterFor(repo.Protocol)
+	if !ok {
+		h.notFound(w, r)
 		return
 	}
-
-	if repo.Protocol == model.ProtocolNPM {
-		h.npmPackagePage(w, r, repo, name, data)
-		return
-	}
-
-	tags, err := h.opts.Registry.ListTagTargets(r.Context(), registry.ListTagsParams{
-		Repo: repo.Name, Image: name, After: data.Cursor, Limit: pageSize,
-	})
+	fragment, err := p.loadPackage(h, r, repo, name, &data)
 	if err != nil {
 		h.registryError(w, r, err)
 		return
 	}
-	if data.Tags, err = h.tagRows(r, repo, name, tags.Items); err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	if len(data.Tags) > 0 {
-		in := h.commandInput(r, repo)
-		in.Package, in.Tag = name, data.Tags[0].Name
-		data.Use = h.panel(r, "Pull", in, InstallCommands(in), installNotes(in))
-	}
-	if tags.NextCursor != "" {
-		data.More = packageHref(repo.Name, name) + "&" + url.Values{"cursor": {tags.NextCursor}}.Encode()
-	}
-	h.render(w, r, "package", "tag-rows", http.StatusOK, data)
+	h.render(w, r, "package", fragment, http.StatusOK, data)
 }
 
 // tagRows builds the rows of one page of tags from one batch of summaries. The
@@ -617,11 +574,9 @@ func (h *handler) versionRows(r *http.Request, repo model.Repository, pkg string
 			return nil, err
 		}
 	}
-	cmp := model.VersionComparator(repo.Protocol)
-	if cmp == nil {
-		return nil, fmt.Errorf("repository %s of protocol %s has no version ordering", repo.Name, repo.Protocol)
+	if p, ok := presenterFor(repo.Protocol); ok {
+		p.orderVersions(ins)
 	}
-	slices.SortStableFunc(ins, func(a, b versionIn) int { return cmp(b.Version, a.Version) })
 	rows := make([]versionRow, 0, len(ins))
 	for _, v := range ins {
 		row := versionRow{Version: v.Version, Tags: distTags[v.Version], Deprecated: v.Deprecated, Published: v.Published}
@@ -641,40 +596,6 @@ func (h *handler) versionRows(r *http.Request, repo model.Repository, pkg string
 		rows = append(rows, row)
 	}
 	return rows, nil
-}
-
-// npmPackagePage lists what the registry holds for an npm package: every
-// version with its tarball, deprecation, and verdict, and the dist-tags as
-// pills on the versions they point at. A hosted repository has dist-tags; a
-// proxy's rows are versions it has cached, with none. Nothing here contacts an
-// upstream.
-func (h *handler) npmPackagePage(w http.ResponseWriter, r *http.Request, repo model.Repository, name string, data packagePage) {
-	pkg, err := h.opts.Registry.GetNPMPackage(r.Context(), repo.Name, name)
-	if err != nil {
-		h.registryError(w, r, err)
-		return
-	}
-	ins := make([]versionIn, 0, len(pkg.Versions))
-	for _, v := range pkg.Versions {
-		ins = append(ins, versionIn{Version: v.Version, Deprecated: v.Deprecated, Published: v.PublishedAt, Files: []registry.PackageFile{v.File}})
-	}
-	tagsOf := map[string][]string{}
-	for tag, version := range pkg.DistTags {
-		tagsOf[version] = append(tagsOf[version], tag)
-	}
-	for _, tags := range tagsOf {
-		slices.Sort(tags)
-	}
-	if data.Versions, err = h.versionRows(r, repo, name, ins, tagsOf); err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	in := h.commandInput(r, repo)
-	// The page pins only what the registry names: the latest dist-tag. Without
-	// one, the client picks.
-	in.Package, in.Version = pkg.Name, pkg.DistTags["latest"]
-	data.Use = h.panel(r, "Install", in, InstallCommands(in), installNotes(in))
-	h.render(w, r, "package", "", http.StatusOK, data)
 }
 
 type stageRow struct {
@@ -893,8 +814,8 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 		}
 	}
 
-	if repo.Protocol == model.ProtocolOCI && data.Size <= maxDocument {
-		if err := h.manifest(r, &data, repo, image, digest); err != nil {
+	if p, ok := presenterFor(repo.Protocol); ok {
+		if err := p.enrichArtifact(h, r, &data, repo, image, digest); err != nil {
 			h.fail(w, r, err)
 			return
 		}
@@ -1277,8 +1198,8 @@ func (h *handler) registryError(w http.ResponseWriter, r *http.Request, err erro
 // a repository, docker push host/team/app, is stored under the placeholder
 // package "_"; the page calls it by the repository's name instead.
 func packageLabel(repo model.Repository, name string) string {
-	if repo.Protocol == model.ProtocolOCI && name == registry.OCIRootPackage {
-		return repo.Name
+	if p, ok := presenterFor(repo.Protocol); ok {
+		return p.label(repo, name)
 	}
 	return name
 }
@@ -1289,37 +1210,12 @@ func packageLabel(repo model.Repository, name string) string {
 // a link cannot make the page print a command for something it does not
 // hold.
 func (h *handler) commands(r *http.Request, data *artifactPage, repo model.Repository, image string, digest model.Digest) {
-	ctx := r.Context()
 	in := h.commandInput(r, repo)
 	in.Package, in.Digest = image, digest.String()
-	var steps []cmdStep
-	switch repo.Protocol {
-	case model.ProtocolOCI:
-		if tag := r.URL.Query().Get("tag"); tag != "" {
-			if d, err := h.opts.Registry.ResolveTag(ctx, repo.Name, image, tag); err == nil && d == digest {
-				in.Tag = tag
-			}
-		}
-		steps = PullCommands(in)
-	case model.ProtocolPyPI, model.ProtocolNPM:
-		// The names already say which version of the URL's package holds this
-		// file, so no second lookup is needed, and a link naming a package that
-		// does not hold it still prints no command.
-		for _, n := range data.found {
-			if n.IsTag || looseName(n.Package) != looseName(image) {
-				continue
-			}
-			in.Version = n.Ref
-			if repo.Protocol == model.ProtocolNPM {
-				in.Package = n.Display
-			}
-			steps = InstallCommands(in)
-			break
-		}
-	}
-	title := "Install"
-	if repo.Protocol == model.ProtocolOCI {
-		title = "Pull"
+	title, steps := "Install", []cmdStep(nil)
+	if p, ok := presenterFor(repo.Protocol); ok {
+		title = p.panelTitle()
+		steps = p.artifactSteps(h, r, data, repo, image, digest, &in)
 	}
 	notes := installNotes(in)
 	if data.Upstream {

@@ -531,6 +531,45 @@ and nothing loaded from another origin.
 - **Content-Security-Policy.** It allows only this server's own script, style,
   and fonts. See ADR 21.
 
+#### What a protocol supplies to the UI
+
+The UI never branches on a protocol. `internal/ui/presenter.go` defines a
+`presenter` interface, one implementation per protocol in `presenter_<protocol>.go`,
+and a registry keyed by `model.Protocol`. A new protocol adds a file and an entry,
+and supplies:
+
+- **Vocabulary**, per repository: the heading over its package list and the
+  column that counts versions (Images and Tags for OCI, Packages and Versions
+  otherwise). Templates read it as `.Repo.Vocab`; `viewRepo` fills it.
+- **A version ordering**, as `orderVersions`: it sorts a package page's versions
+  in place. PyPI and npm use `model.VersionComparator`; a protocol whose
+  revisions sort by commit time sorts by time.
+- **Clients**, default first, and the commands for each: install or pull,
+  the notes that go with it, one-time setup, and first publish. Every command
+  builder is pure and names `$SINDRI_TOKEN`, never a token.
+- **The panel title** (Pull or Install) and how a package is labelled for people.
+- **`loadPackage`**: fills a `packagePage` with the tags or versions of one
+  package and its install section, and returns the name of the htmx fragment
+  that renders a further page of rows, or "". It gets no `ResponseWriter`: the
+  page owns the one error and render tail, and `registry.ErrNotFound` is a 404.
+- **Artifact page extras**: the commands for one artifact, and any protocol-only
+  reading of its bytes, such as an OCI manifest's layers. Such reads go through
+  the registry, which checks placement (I2).
+- **A package body partial**, a `{{define "package-body-<protocol>"}}` in
+  `web/templates/package.html`. The page draws it with the `partial` template
+  function, which runs a template of the page by the name the presenter gives,
+  so no dispatch table needs an edit.
+
+Rows, pills, and the verdict header stay shared, and the row structs
+(`versionRow`, `packagePage`) are the extension point. A protocol whose page
+needs a new shape adds a typed field to them, never an `any`.
+
+`model.Protocols()` lists the served protocols. A unit test parses
+`internal/model/types.go` and fails if a `Protocol` constant is missing from
+it, an integration test compares it with the `repositories_protocol_check`
+constraint, and `TestPresenters_EveryServedProtocolHasOne` renders each
+protocol's package page, so a protocol cannot reach the UI half-supported.
+
 Routing uses `chi`. The stdlib `ServeMux` cannot express the OCI routes, because an OCI
 repository name legitimately contains slashes in the middle of a path
 (`/v2/team/service/blobs/sha256:...`), and stdlib wildcards only span path segments at the
