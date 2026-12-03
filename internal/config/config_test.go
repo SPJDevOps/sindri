@@ -489,6 +489,21 @@ func TestParse_NpmRepositoryRequiresPublicUrl(t *testing.T) {
 	}
 }
 
+func TestParse_HuggingFaceRepositoryRequiresPublicUrl(t *testing.T) {
+	_, err := config.Parse([]byte("repos:\n  a: { upstream: huggingface }\n"), "sindri.yaml")
+	if err == nil {
+		t.Fatal("a huggingface repository without publicUrl loaded, want an error")
+	}
+	for _, s := range []string{"publicUrl", "huggingface"} {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("error %q does not contain %q", err, s)
+		}
+	}
+	if _, err := config.Parse([]byte("publicUrl: http://localhost:8080\nrepos:\n  a: { upstream: huggingface }\n"), "sindri.yaml"); err != nil {
+		t.Errorf("a huggingface repository with publicUrl: %v", err)
+	}
+}
+
 func TestCredentials_TokenAndPasswordAreExclusive(t *testing.T) {
 	tests := []struct {
 		name     string

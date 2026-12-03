@@ -23,6 +23,7 @@ import (
 	"github.com/spj/sindri/internal/lifecycle"
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/notify"
+	"github.com/spj/sindri/internal/proto/huggingface"
 	"github.com/spj/sindri/internal/proto/npm"
 	"github.com/spj/sindri/internal/proto/oci"
 	"github.com/spj/sindri/internal/proto/pypi"
@@ -274,6 +275,11 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		PublicURL: cfg.PublicURL,
 	})
 
+	hfHandler := huggingface.Handler(huggingface.Options{
+		Resolver: resolver,
+		Auth:     chain,
+	})
+
 	var approvedFindings func(context.Context) (map[string]int64, error)
 	if cfg.Scanning.Enabled {
 		approvedFindings = approvedFindingCounts(database.Queries())
@@ -289,6 +295,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		OCI:               ociHandler,
 		PyPI:              pypiHandler,
 		NPM:               npmHandler,
+		HuggingFace:       hfHandler,
 		Auth:              sessions,
 		// Read-only, GET and HEAD only, every page authorized (ADR 21).
 		UI:          auth.GuardUI(chain, uiHandler, signIn, cfg.UI.DocsURL),

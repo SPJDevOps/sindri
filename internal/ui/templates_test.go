@@ -148,6 +148,9 @@ func TestTemplates_Golden(t *testing.T) {
 	pullIn.Package, pullIn.Digest, pullIn.Tag = "web", digest, "1.0"
 	pypiIn := cmdInput{Base: base0, Repo: "internal-py", Protocol: model.ProtocolPyPI, Kind: model.RepoTypeHosted, Package: "demo"}
 	npmIn := cmdInput{Base: base0, Repo: "internal-npm", Protocol: model.ProtocolNPM, Kind: model.RepoTypeHosted, Package: "@acme/ui", Version: "1.1.0"}
+	hfIn := cmdInput{Base: base0, Repo: "internal-models", Protocol: model.ProtocolHuggingFace, Kind: model.RepoTypeHosted, Package: "models/acme/widget"}
+	hfPinned := hfIn
+	hfPinned.Version = "f171d7baecaf37b5da5a3616d8833b9969753535"
 	virtIn := cmdInput{Base: base0, Repo: "python", Protocol: model.ProtocolPyPI, Kind: model.RepoTypeVirtual, Client: "uv"}
 	hubIn := cmdInput{Base: "http://sindri.test:8080", Repo: "hub", Protocol: model.ProtocolOCI, Kind: model.RepoTypeProxy, Package: "library/alpine", Digest: digest, Fallback: true}
 	manage := ManageCommands(manageInput{Base: base0, Repo: "team/app", Digest: digest, PromoteTo: "prod", RevokeFrom: "dev", Rescan: true})
@@ -217,6 +220,14 @@ func TestTemplates_Golden(t *testing.T) {
 			Facts:  repoFacts{IsHosted: true, Stages: []string{"dev", "prod"}},
 			Filter: pkgFilter{Sort: sortPublished}, Total: 1, From: 1, To: 1,
 			Rows: []pkgRow{{Name: "@acme/ui", Href: "/ui/r/internal-npm/-/package?name=%40acme%2Fui", Latest: "1.1.0", Versions: 2, Published: long, HasSeverity: true}}}},
+		"repo-huggingface": {"repo", repoPage{chrome: base, Sorts: packageSorts, ClearHref: "/ui/r/internal-models",
+			Repo:   withVocab(repoView{Name: "internal-models", Type: "hosted", Protocol: "huggingface", ManagedBy: "config", Href: "/ui/r/internal-models"}),
+			Facts:  repoFacts{IsHosted: true, Stages: []string{"dev", "integration"}},
+			Filter: pkgFilter{Sort: sortPublished}, Total: 2, From: 1, To: 2,
+			Rows: []pkgRow{
+				{Name: "models/acme/widget", Href: "/ui/r/internal-models/-/package?name=models%2Facme%2Fwidget", Latest: "main", Versions: 3, Published: long, HasSeverity: true},
+				{Name: "datasets/acme/data", Href: "/ui/r/internal-models/-/package?name=datasets%2Facme%2Fdata", Latest: "main", Versions: 1, Published: long, HasSeverity: true},
+			}}},
 		"repo-virtual": {"repo", repoPage{chrome: base, IsVirtual: true,
 			Repo:    withVocab(repoView{Name: "python", Type: "virtual", Protocol: "pypi", Href: "/ui/r/python"}),
 			Members: []link{{Name: "internal-py", Type: "hosted", Href: "/ui/r/internal-py"}, {Name: "pypi", Type: "proxy", Href: "/ui/r/pypi"}},
@@ -278,6 +289,25 @@ func TestTemplates_Golden(t *testing.T) {
 					Files:    []fileRow{{Filename: "ui-1.0.0.tgz", Size: 2048, Href: "/ui/r/internal-npm/-/artifact?digest=" + digest + "&image=%40acme%2Fui"}}},
 			},
 			Use: panelFor("Install", "/ui/r/internal-npm/-/package", npmIn, InstallCommands(npmIn), installNotes(npmIn))}},
+		"package-huggingface": {"package", packagePage{chrome: base,
+			Repo: withVocab(repoView{Name: "internal-models", Type: "hosted", Protocol: "huggingface"}), Package: "models/acme/widget",
+			Versions: []versionRow{
+				{Version: "f171d7baecaf37b5da5a3616d8833b9969753535", Tags: []string{"main", "v2"}, Published: long, Owners: []string{"repository:internal-models"},
+					Stage: stageView{Name: "integration"}, Size: 5 << 20, FileCount: 120, MoreFiles: 70,
+					Severity: severityView{}, Files: []fileRow{
+						{Filename: "config.json", Size: 548, Href: "/ui/r/internal-models/-/artifact?digest=" + digest},
+						{Filename: "onnx/model.onnx", Size: 5<<20 - 548, Href: "/ui/r/internal-models/-/artifact?digest=" + digest},
+					}},
+				{Version: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567", Published: long, Size: 4 << 20, FileCount: 2},
+			},
+			Use: panelFor("Download", "/ui/r/internal-models/-/package", hfIn, InstallCommands(hfIn), installNotes(hfIn))}},
+		"artifact-huggingface": {"artifact", artifactPage{chrome: base, Repo: "internal-models", RepoHref: "/ui/r/internal-models",
+			Name:    "models/acme/widget f171d7baecaf37b5da5a3616d8833b9969753535",
+			Verdict: &verdictView{Severity: severityView{}},
+			Names: []nameView{{Label: "models/acme/widget f171d7baecaf37b5da5a3616d8833b9969753535",
+				Href: "/ui/r/internal-models/-/package?name=models%2Facme%2Fwidget", Detail: "onnx/model.onnx"}},
+			Digest: digest, Size: 5<<20 - 548, Kind: "file",
+			Use: panelFor("Download", "/ui/r/internal-models/-/artifact", hfPinned, InstallCommands(hfPinned), installNotes(hfPinned))}},
 		"artifact": {"artifact", artifactPage{chrome: base, Repo: "team/app", RepoHref: "/ui/r/team/app",
 			Name: "web:1.0",
 			Verdict: &verdictView{Stage: "prod", ScannedAt: long, NewFindings: true,

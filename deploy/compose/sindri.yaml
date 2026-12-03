@@ -27,3 +27,11 @@ auth:
     clientSecret: development-not-a-secret
     redirectUrl: http://localhost:8080/auth/callback
     scopes: [openid, profile, email, groups]
+
+# Hugging Face (ADR 37), for HF_ENDPOINT=http://localhost:8080/huggingface/models:
+# a hosted repository, the Hub behind it, and the virtual repository that
+# answers from the first with the second as fallback.
+repos:
+  internal-models: { protocol: huggingface }
+  hf:              { upstream: huggingface }
+  models:          { members: [internal-models, hf] }

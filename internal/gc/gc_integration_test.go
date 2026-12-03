@@ -575,6 +575,56 @@ func TestGC_PyPIFileSurvivesAndDeletedFileIsCollected(t *testing.T) {
 	f.assertCollected("deleted file", dropped)
 }
 
+// A hosted Hugging Face commit's manifest is rooted by versions.manifest_digest,
+// because an unpromoted commit has no ledger history to keep it alive (ADR 37),
+// and so are its files, as placements. A staged upload is a root while its row
+// has not expired, and garbage after.
+func TestGC_HuggingFaceManifestAndFilesSurviveAndAnExpiredStagedBlobDoesNot(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	if _, err := f.reg.CreateRepository(ctx, registry.CreateRepositoryParams{
+		Name: "hf", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatalf("CreateRepository: %v", err)
+	}
+	body := "weights"
+	res, err := f.reg.CommitHF(ctx, registry.CommitHFParams{
+		Repo: "hf", Kind: model.HFModels, ID: "acme/widget", Actor: "t",
+		Put: []registry.HFPut{{Path: "model.bin", Body: strings.NewReader(body), Size: int64(len(body)), LFS: true}},
+	})
+	if err != nil {
+		t.Fatalf("CommitHF: %v", err)
+	}
+	files, err := f.reg.HFCommitFiles(ctx, "hf", model.HFModels, "acme/widget", res.Commit)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("HFCommitFiles = %v, %v", files, err)
+	}
+	live, err := f.cas.PutBytes(ctx, []byte("staged, unexpired"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead, err := f.cas.PutBytes(ctx, []byte("staged, expired"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var repoID string
+	if err := f.db.Pool().QueryRow(ctx, `SELECT id::text FROM repositories WHERE name = 'hf'`).Scan(&repoID); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO hf_staged_blobs (repo_id, blob_digest, size, actor, expires_at) VALUES ($1::uuid, $2, 17, 'a', now() + interval '1 hour')`, repoID, live.Digest.String())
+	f.exec(`INSERT INTO hf_staged_blobs (repo_id, blob_digest, size, actor, expires_at) VALUES ($1::uuid, $2, 15, 'a', now() - interval '1 hour')`, repoID, dead.Digest.String())
+	f.age()
+
+	f.assertNotCandidate("the commit's manifest", res.Digest)
+	f.assertNotCandidate("a file of the commit", files[0].Digest)
+	f.assertNotCandidate("an unexpired staged blob", live.Digest)
+	f.collect()
+	f.assertSurvives("the commit's manifest", res.Digest)
+	f.assertSurvives("a file of the commit", files[0].Digest)
+	f.assertSurvives("an unexpired staged blob", live.Digest)
+	f.assertCollected("an expired staged blob", dead.Digest)
+}
+
 // --- Proxy content and placeholders ---------------------------------------
 
 func (f *fixture) proxyRepo() {

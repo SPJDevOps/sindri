@@ -353,7 +353,7 @@ func desugarRepo(c *errs, e *shortRepo, byName map[string]*shortRepo, d typeDefa
 	switch e.typ {
 	case model.RepoTypeHosted:
 		if e.proto == "" {
-			c.add(e.src.Line, field+".protocol", "a hosted repository needs a protocol: oci, pypi, or npm")
+			c.add(e.src.Line, field+".protocol", "a hosted repository needs a protocol: oci, pypi, npm, or huggingface")
 		}
 	case model.RepoTypeProxy:
 		repo.Spec.Upstream = desugarUpstream(c, e, d)
@@ -398,7 +398,7 @@ func desugarUpstream(c *errs, e *shortRepo, d typeDefaults) *Upstream {
 	case yaml.ScalarNode:
 		presetName = strings.TrimSpace(n.Value)
 	case yaml.MappingNode:
-		m, ok := readMapping(c, n, field, "preset", "url", "ttl", "negativeTtl", "credentials")
+		m, ok := readMapping(c, n, field, "preset", "url", "ttl", "negativeTtl", "credentials", "allowGated")
 		if !ok {
 			return nil
 		}
@@ -458,13 +458,16 @@ func desugarUpstream(c *errs, e *shortRepo, d typeDefaults) *Upstream {
 		if explicit.has("credentials") {
 			up.Credentials, _ = readString(c, explicit.value["credentials"], field+".credentials")
 		}
+		if explicit.has("allowGated") {
+			up.AllowGated, _ = readBool(c, explicit.value["allowGated"], field+".allowGated")
+		}
 	}
 	if up.URL == "" {
 		c.add(n.Line, field, "needs a preset or a url")
 		return nil
 	}
 	if e.proto == "" {
-		c.add(e.src.Line, e.src.Path+".protocol", "a proxy with an explicit url needs a protocol: oci, pypi, or npm")
+		c.add(e.src.Line, e.src.Path+".protocol", "a proxy with an explicit url needs a protocol: oci, pypi, npm, or huggingface")
 	}
 	return up
 }
@@ -555,7 +558,7 @@ func desugarMembers(c *errs, e *shortRepo, byName map[string]*shortRepo) ([]Memb
 	}
 	if proto == "" {
 		c.add(e.m.lineOf("members"), e.src.Path+".protocol",
-			"cannot be inferred because no member is declared in this file; write protocol: oci, pypi, or npm")
+			"cannot be inferred because no member is declared in this file; write protocol: oci, pypi, npm, or huggingface")
 	}
 	return refs, proto
 }

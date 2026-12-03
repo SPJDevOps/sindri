@@ -341,6 +341,7 @@ func desiredRepository(repo config.Repository, exists func(string) bool, locked 
 		d.CredentialsRef = up.Credentials
 		d.TTL = up.TTL.Duration()
 		d.NegativeTTL = up.NegativeTTL.Duration()
+		d.AllowGated = up.AllowGated
 	}
 	for _, m := range spec.Members {
 		_, ref := m.Split()

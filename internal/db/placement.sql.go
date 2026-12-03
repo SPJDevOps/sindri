@@ -35,6 +35,18 @@ SELECT EXISTS (
     JOIN repositories r ON r.id = rb.repo_id
     WHERE r.name = $1
       AND rb.digest = $2
+    UNION ALL
+    -- A hosted Hugging Face commit's subject is its manifest, which no files row
+    -- holds. It is placed in the repository that holds the version recording it,
+    -- and in no other (ADR 37).
+    SELECT 1
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE r.name = $1
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+      AND v.manifest_digest = $2
 )::bool AS placed
 `
 
@@ -511,7 +523,7 @@ INSERT INTO versions (package_id, version)
 VALUES ($1, $2)
 ON CONFLICT (package_id, version) DO UPDATE
 SET version = EXCLUDED.version
-RETURNING id, package_id, version, deprecated, published_at
+RETURNING id, package_id, version, deprecated, published_at, manifest_digest
 `
 
 type GetOrCreateVersionParams struct {
@@ -528,6 +540,7 @@ func (q *Queries) GetOrCreateVersion(ctx context.Context, arg GetOrCreateVersion
 		&i.Version,
 		&i.Deprecated,
 		&i.PublishedAt,
+		&i.ManifestDigest,
 	)
 	return i, err
 }
@@ -626,7 +639,7 @@ func (q *Queries) GetTag(ctx context.Context, arg GetTagParams) (Tag, error) {
 }
 
 const getVersion = `-- name: GetVersion :one
-SELECT id, package_id, version, deprecated, published_at FROM versions
+SELECT id, package_id, version, deprecated, published_at, manifest_digest FROM versions
 WHERE package_id = $1 AND version = $2
 `
 
@@ -644,6 +657,7 @@ func (q *Queries) GetVersion(ctx context.Context, arg GetVersionParams) (Version
 		&i.Version,
 		&i.Deprecated,
 		&i.PublishedAt,
+		&i.ManifestDigest,
 	)
 	return i, err
 }
@@ -1440,7 +1454,7 @@ func (q *Queries) ListTags(ctx context.Context, arg ListTagsParams) ([]string, e
 }
 
 const listVersionsByPackage = `-- name: ListVersionsByPackage :many
-SELECT id, package_id, version, deprecated, published_at FROM versions
+SELECT id, package_id, version, deprecated, published_at, manifest_digest FROM versions
 WHERE package_id = $1
   AND EXISTS (SELECT 1 FROM files f WHERE f.version_id = versions.id AND f.upstream_gone_at IS NULL)
   AND ($2::text IS NULL OR version > $2)
@@ -1470,6 +1484,7 @@ func (q *Queries) ListVersionsByPackage(ctx context.Context, arg ListVersionsByP
 			&i.Version,
 			&i.Deprecated,
 			&i.PublishedAt,
+			&i.ManifestDigest,
 		); err != nil {
 			return nil, err
 		}

@@ -230,7 +230,7 @@ func VersionComparator(p Protocol) func(a, b string) int {
 		return CompareSemver
 	case ProtocolPyPI:
 		return ComparePEP440
-	case ProtocolOCI:
+	case ProtocolOCI, ProtocolHuggingFace:
 	}
 	return nil
 }

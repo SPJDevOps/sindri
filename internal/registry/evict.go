@@ -20,6 +20,8 @@ const (
 	cacheKeyOCIManifestPrefix  = "oci:manifest:"
 	cacheKeyPyPIIndexPrefix    = "pypi:index:"
 	cacheKeyNPMPackumentPrefix = "npm:packument:"
+	cacheKeyHFRevisionPrefix   = "hf:rev:"
+	cacheKeyHFTreePrefix       = "hf:tree:"
 )
 
 // CacheKeyOCIManifest is the remote_cache key for an OCI tag or digest
@@ -37,6 +39,18 @@ func CacheKeyPyPIIndex(project string) string {
 // name is kept exact, since npm names are not folded (ADR 24).
 func CacheKeyNPMPackument(name string) string {
 	return cacheKeyNPMPackumentPrefix + name
+}
+
+// CacheKeyHFRevision is the remote_cache key for a repository document at a
+// revision (a ref name or a 40-hex commit). The id is folded to ASCII lowercase,
+// as the package name is, so two spellings share an entry.
+func CacheKeyHFRevision(kind model.HFKind, id, rev string) string {
+	return cacheKeyHFRevisionPrefix + model.LowerHFName(kind.Package(id)) + ":" + rev
+}
+
+// CacheKeyHFTree is the remote_cache key for the file listing of one commit.
+func CacheKeyHFTree(kind model.HFKind, id, commit string) string {
+	return cacheKeyHFTreePrefix + model.LowerHFName(kind.Package(id)) + ":" + commit
 }
 
 // EvictResult reports one eviction pass.
@@ -197,7 +211,10 @@ func (r *Registry) evictOne(ctx context.Context, repoID uuid.UUID, key string, s
 	return CacheStatus(entry.Status), nil
 }
 
-// evictPlacement removes what a cache hit justified in its proxy repository:
+// evictPlacement removes what a cache hit justified in its proxy repository
+// (a Hugging Face revision or tree entry removes nothing: it names a commit, a
+// commit's files are immutable, and they stay until a retention policy for them
+// exists, ADR 37):
 // the tag for an OCI tag reference, the cached files for a PyPI project or an
 // npm package. A digest reference placed no tag; its manifest goes when nothing
 // else reaches it, which is the collector's call.
@@ -222,6 +239,45 @@ func evictPlacement(ctx context.Context, q *db.Queries, repoID uuid.UUID, key st
 	case strings.HasPrefix(key, cacheKeyNPMPackumentPrefix):
 		name := NormalizeName(model.ProtocolNPM, strings.TrimPrefix(key, cacheKeyNPMPackumentPrefix))
 		return evictCachedFiles(ctx, q, repoID, name)
+	case strings.HasPrefix(key, cacheKeyHFTreePrefix):
+		// A tree entry justifies the cached files of one commit, which are removed
+		// with it. A revision entry placed nothing, so it falls through to the
+		// entry's own deletion.
+		pkg, commit, ok := strings.Cut(strings.TrimPrefix(key, cacheKeyHFTreePrefix), ":")
+		if !ok {
+			return nil
+		}
+		return evictCachedVersion(ctx, q, repoID, pkg, commit)
+	}
+	return nil
+}
+
+// evictCachedVersion removes the cached files of one version of a proxy
+// package, and the version and package rows that leaves empty.
+func evictCachedVersion(ctx context.Context, q *db.Queries, repoID uuid.UUID, normalized, version string) error {
+	versions, err := q.ListProxyPackageVersions(ctx, db.ListProxyPackageVersionsParams{
+		RepoID: repoID, NormalizedName: normalized,
+	})
+	if err != nil {
+		return fmt.Errorf("listing cached versions of %s: %w", normalized, err)
+	}
+	packages := map[uuid.UUID]bool{}
+	for _, v := range versions {
+		if v.Version != version {
+			continue
+		}
+		if _, err := q.DeleteFilesByVersion(ctx, v.VersionID); err != nil {
+			return fmt.Errorf("deleting cached files of %s: %w", normalized, err)
+		}
+		if _, err := q.DeleteVersionIfEmpty(ctx, v.VersionID); err != nil {
+			return fmt.Errorf("deleting an emptied version of %s: %w", normalized, err)
+		}
+		packages[v.PackageID] = true
+	}
+	for id := range packages {
+		if _, err := q.DeletePackageIfEmpty(ctx, id); err != nil {
+			return fmt.Errorf("deleting emptied package %s: %w", normalized, err)
+		}
 	}
 	return nil
 }

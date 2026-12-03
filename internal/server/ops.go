@@ -53,6 +53,9 @@ func (s *Server) router() http.Handler {
 	if s.opts.NPM != nil {
 		r.Mount("/npm", s.opts.NPM)
 	}
+	if s.opts.HuggingFace != nil {
+		r.Mount("/huggingface", s.opts.HuggingFace)
+	}
 	if s.opts.Auth != nil {
 		r.Mount("/auth", s.opts.Auth)
 	}

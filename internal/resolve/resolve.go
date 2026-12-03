@@ -542,6 +542,11 @@ func (r *Resolver) GetOCIManifest(ctx context.Context, repoName, image, referenc
 	if err != nil {
 		return registry.Manifest{}, err
 	}
+	// A digest names bytes, whatever repository places them: a PyPI file, an npm
+	// tarball or a Hugging Face commit manifest is not an OCI manifest.
+	if repo.Protocol != model.ProtocolOCI {
+		return registry.Manifest{}, registry.ErrWrongProtocol
+	}
 	pkgName := image
 	if pkgName == "" {
 		pkgName = "_"
@@ -562,6 +567,9 @@ func (r *Resolver) GetOCIManifest(ctx context.Context, repoName, image, referenc
 	case model.RepoTypeVirtual:
 		var out registry.Manifest
 		err := r.walkMembers(ctx, repoName, pkgName, map[string]struct{}{}, func(ctx context.Context, m model.Repository) (bool, error) {
+			if m.Protocol != model.ProtocolOCI {
+				return false, nil
+			}
 			switch m.Type {
 			case model.RepoTypeHosted:
 				man, err := r.reg.GetManifest(ctx, m.Name, image, reference)
@@ -612,6 +620,11 @@ func (r *Resolver) eachOCIBlobSource(ctx context.Context, repoName string, fn fu
 	if err != nil {
 		return err
 	}
+	// Blobs are read by digest, so the protocol is the only thing that keeps a
+	// PyPI, npm or Hugging Face repository's bytes out of /v2.
+	if repo.Protocol != model.ProtocolOCI {
+		return registry.ErrWrongProtocol
+	}
 	switch repo.Type {
 	case model.RepoTypeHosted, model.RepoTypeProxy:
 		hit, err := fn(ctx, repo)
@@ -623,7 +636,12 @@ func (r *Resolver) eachOCIBlobSource(ctx context.Context, repoName string, fn fu
 		}
 		return nil
 	case model.RepoTypeVirtual:
-		return r.walkMembers(ctx, repoName, "", map[string]struct{}{}, fn)
+		return r.walkMembers(ctx, repoName, "", map[string]struct{}{}, func(ctx context.Context, m model.Repository) (bool, error) {
+			if m.Protocol != model.ProtocolOCI {
+				return false, nil
+			}
+			return fn(ctx, m)
+		})
 	default:
 		return fmt.Errorf("unknown repository type %s", repo.Type)
 	}

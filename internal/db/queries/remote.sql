@@ -1,11 +1,12 @@
 -- name: UpsertRemote :one
-INSERT INTO remotes (repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO remotes (repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds, allow_gated)
+VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (repo_id) DO UPDATE
 SET upstream_url = EXCLUDED.upstream_url,
     credentials_ref = EXCLUDED.credentials_ref,
     ttl_seconds = EXCLUDED.ttl_seconds,
-    negative_ttl_seconds = EXCLUDED.negative_ttl_seconds
+    negative_ttl_seconds = EXCLUDED.negative_ttl_seconds,
+    allow_gated = EXCLUDED.allow_gated
 RETURNING *;
 
 -- name: GetRemote :one
@@ -120,7 +121,7 @@ FOR UPDATE OF rc SKIP LOCKED;
 -- name: ListProxyPackageVersions :many
 -- The versions of one project in a proxy repository, whose cached files
 -- retention removes together with the index entry that justified them.
-SELECT v.id AS version_id, p.id AS package_id
+SELECT v.id AS version_id, p.id AS package_id, v.version
 FROM versions v
 JOIN packages p ON p.id = v.package_id
 JOIN repositories r ON r.id = p.repo_id

@@ -133,7 +133,7 @@ func (q *Queries) DeleteRepositoryMembers(ctx context.Context, virtualRepoID uui
 }
 
 const getRemote = `-- name: GetRemote :one
-SELECT repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds FROM remotes
+SELECT repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds, allow_gated FROM remotes
 WHERE repo_id = $1
 `
 
@@ -146,12 +146,13 @@ func (q *Queries) GetRemote(ctx context.Context, repoID uuid.UUID) (Remote, erro
 		&i.CredentialsRef,
 		&i.TtlSeconds,
 		&i.NegativeTtlSeconds,
+		&i.AllowGated,
 	)
 	return i, err
 }
 
 const getRemoteByRepoName = `-- name: GetRemoteByRepoName :one
-SELECT rem.repo_id, rem.upstream_url, rem.credentials_ref, rem.ttl_seconds, rem.negative_ttl_seconds FROM remotes rem
+SELECT rem.repo_id, rem.upstream_url, rem.credentials_ref, rem.ttl_seconds, rem.negative_ttl_seconds, rem.allow_gated FROM remotes rem
 JOIN repositories r ON r.id = rem.repo_id
 WHERE r.name = $1
 `
@@ -165,6 +166,7 @@ func (q *Queries) GetRemoteByRepoName(ctx context.Context, name string) (Remote,
 		&i.CredentialsRef,
 		&i.TtlSeconds,
 		&i.NegativeTtlSeconds,
+		&i.AllowGated,
 	)
 	return i, err
 }
@@ -304,7 +306,7 @@ func (q *Queries) ListEvictableCacheEntries(ctx context.Context, arg ListEvictab
 }
 
 const listProxyPackageVersions = `-- name: ListProxyPackageVersions :many
-SELECT v.id AS version_id, p.id AS package_id
+SELECT v.id AS version_id, p.id AS package_id, v.version
 FROM versions v
 JOIN packages p ON p.id = v.package_id
 JOIN repositories r ON r.id = p.repo_id
@@ -321,6 +323,7 @@ type ListProxyPackageVersionsParams struct {
 type ListProxyPackageVersionsRow struct {
 	VersionID uuid.UUID `json:"version_id"`
 	PackageID uuid.UUID `json:"package_id"`
+	Version   string    `json:"version"`
 }
 
 // The versions of one project in a proxy repository, whose cached files
@@ -334,7 +337,7 @@ func (q *Queries) ListProxyPackageVersions(ctx context.Context, arg ListProxyPac
 	items := []ListProxyPackageVersionsRow{}
 	for rows.Next() {
 		var i ListProxyPackageVersionsRow
-		if err := rows.Scan(&i.VersionID, &i.PackageID); err != nil {
+		if err := rows.Scan(&i.VersionID, &i.PackageID, &i.Version); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -668,14 +671,15 @@ func (q *Queries) SyncProxyFiles(ctx context.Context, arg SyncProxyFilesParams) 
 }
 
 const upsertRemote = `-- name: UpsertRemote :one
-INSERT INTO remotes (repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO remotes (repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds, allow_gated)
+VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (repo_id) DO UPDATE
 SET upstream_url = EXCLUDED.upstream_url,
     credentials_ref = EXCLUDED.credentials_ref,
     ttl_seconds = EXCLUDED.ttl_seconds,
-    negative_ttl_seconds = EXCLUDED.negative_ttl_seconds
-RETURNING repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds
+    negative_ttl_seconds = EXCLUDED.negative_ttl_seconds,
+    allow_gated = EXCLUDED.allow_gated
+RETURNING repo_id, upstream_url, credentials_ref, ttl_seconds, negative_ttl_seconds, allow_gated
 `
 
 type UpsertRemoteParams struct {
@@ -684,6 +688,7 @@ type UpsertRemoteParams struct {
 	CredentialsRef     pgtype.Text `json:"credentials_ref"`
 	TtlSeconds         int32       `json:"ttl_seconds"`
 	NegativeTtlSeconds int32       `json:"negative_ttl_seconds"`
+	AllowGated         bool        `json:"allow_gated"`
 }
 
 func (q *Queries) UpsertRemote(ctx context.Context, arg UpsertRemoteParams) (Remote, error) {
@@ -693,6 +698,7 @@ func (q *Queries) UpsertRemote(ctx context.Context, arg UpsertRemoteParams) (Rem
 		arg.CredentialsRef,
 		arg.TtlSeconds,
 		arg.NegativeTtlSeconds,
+		arg.AllowGated,
 	)
 	var i Remote
 	err := row.Scan(
@@ -701,6 +707,7 @@ func (q *Queries) UpsertRemote(ctx context.Context, arg UpsertRemoteParams) (Rem
 		&i.CredentialsRef,
 		&i.TtlSeconds,
 		&i.NegativeTtlSeconds,
+		&i.AllowGated,
 	)
 	return i, err
 }

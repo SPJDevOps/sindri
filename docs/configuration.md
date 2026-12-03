@@ -161,7 +161,7 @@ Loading fails when an npm repository is declared, in the short or the long form,
 
 | Key | Type | Meaning | Default |
 |---|---|---|---|
-| `publicUrl` | string | The origin clients reach this server at, for example `https://sindri.example.com`. Required when the file declares any npm repository. Must be `https`, or `http` for a loopback address, and an origin only: no credentials, path, query, or fragment. A trailing slash is removed. | unset |
+| `publicUrl` | string | The origin clients reach this server at, for example `https://sindri.example.com`. Required when the file declares any npm or huggingface repository. Must be `https`, or `http` for a loopback address, and an origin only: no credentials, path, query, or fragment. A trailing slash is removed. | unset |
 <!-- END GENERATED: publicUrl -->
 
 ### `credentials`
@@ -332,7 +332,7 @@ distinguished by what the entry contains, not by a flag.
 
 | Key | Type | Meaning | Default |
 |---|---|---|---|
-| `protocol` | string | `oci`, `pypi`, or `npm`. Required for a hosted repository, and for a proxy with an explicit `url`. A proxy with a preset takes the preset's protocol; a virtual repository takes its members'. | inferred, as described |
+| `protocol` | string | `oci`, `pypi`, `npm`, or `huggingface`. Required for a hosted repository, and for a proxy with an explicit `url`. A proxy with a preset takes the preset's protocol; a virtual repository takes its members'. | inferred, as described |
 | `upstream` | preset name or mapping | Makes the repository a **proxy**. A preset name, or a mapping (below). | unset |
 | `members` | list of strings | Makes the repository **virtual**: an ordered list of repository names. Every member must share one protocol. | unset |
 | `type` | string | `hosted`, `proxy`, or `virtual`. Optional; if written it must agree with what `members` and `upstream` imply. | inferred |
@@ -355,6 +355,7 @@ binary, so nobody hand-types the URL, and it sets these values:
 |---|---|---|---|---|
 | `dockerhub` | `oci` | `https://registry-1.docker.io` | `1h` | `5m` |
 | `ghcr` | `oci` | `https://ghcr.io` | `1h` | `5m` |
+| `huggingface` | `huggingface` | `https://huggingface.co` | `1h` | `5m` |
 | `maven-central` | `maven`, reserved: this build does not serve it | `https://repo.maven.apache.org/maven2` | `1h` | `5m` |
 | `npm` | `npm` | `https://registry.npmjs.org` | `1h` | `5m` |
 | `pypi` | `pypi` | `https://pypi.org/simple` | `1h` | `5m` |
@@ -375,6 +376,7 @@ The mapping takes these keys:
 | `ttl` | duration | How long a cached answer is fresh. `0` never expires, so the cache is never refreshed and Sindri never notices upstream removing a file. Always set it for an explicit `url`. | the preset's; else `defaults.proxy.ttl`; else `0` |
 | `negativeTtl` | duration | How long "not found" is remembered. `0` means it is not cached. | the preset's; else `defaults.proxy.negativeTtl`; else `0` |
 | `credentials` | string | A key of the top-level `credentials:` map. | unset |
+| `allowGated` | boolean | `huggingface` proxies only. Lets the proxy fetch a gated or private Hugging Face repository with `credentials`, and serve it to everyone who can read this repository, whatever licence acceptance each of them has with Hugging Face. See [Hugging Face](clients/huggingface.md). | `false` |
 
 Precedence, lowest first: the preset, then `defaults.proxy`, then what the repository
 writes. A mapping with an explicit `url`, and no `ttl` or `negativeTtl` here or in
@@ -467,11 +469,12 @@ A namespaced repository's full name is `namespace/name`.
 | `metadata.name` | string | The repository's name. Required. | |
 | `metadata.namespace` | string | The owning team. Omit it for an organisation repository. | unset |
 | `spec.type` | string | `hosted`, `proxy`, or `virtual`. Required. | |
-| `spec.protocol` | string | `oci`, `pypi`, or `npm`. Required. | |
+| `spec.protocol` | string | `oci`, `pypi`, `npm`, or `huggingface`. Required. | |
 | `spec.upstream.url` | string | Proxy only. The upstream URL. | |
 | `spec.upstream.ttl` | duration | Proxy only. Fresh time. Unset is `0`, which never expires and never refreshes the cache, so always set it. | `0` |
 | `spec.upstream.negativeTtl` | duration | Proxy only. How long "not found" is remembered. Unset is `0`: not cached. | `0` |
 | `spec.upstream.credentials` | string | Proxy only. A key of the server's `credentials:` map. | unset |
+| `spec.upstream.allowGated` | boolean | `huggingface` proxies only. Allows a gated or private upstream repository; see [Hugging Face](clients/huggingface.md). | `false` |
 | `spec.members[].ref` | string | Virtual only. `<type>/<name>`, for example `hosted/internal-js`; `org/<name>` or `<team>/<name>` reaches across a namespace. | |
 | `spec.access.read` | list of strings | Groups that may read, or `authenticated`. | administrators, and machine tokens scoped to it |
 | `spec.access.write` | list of strings | Groups that may write. | administrators, and machine tokens scoped to it |

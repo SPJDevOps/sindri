@@ -31,6 +31,9 @@ type Remote struct {
 	CredentialsRef string
 	TTL            time.Duration
 	NegativeTTL    time.Duration
+	// AllowGated lets a Hugging Face proxy fetch a gated or private upstream
+	// repository (ADR 37 decision 8).
+	AllowGated bool
 }
 
 // CreateRepositoryParams is the input to CreateRepository.
@@ -44,6 +47,8 @@ type CreateRepositoryParams struct {
 	CredentialsRef string
 	TTLSeconds     int32
 	NegativeTTL    int32 // seconds; named to match the remotes column
+	// AllowGated is Hugging Face proxies only.
+	AllowGated bool
 
 	// Members is required for virtual repositories: ordered repository names.
 	Members []string
@@ -74,8 +79,8 @@ func (r *Registry) CreateRepository(ctx context.Context, p CreateRepositoryParam
 	if p.Type != model.RepoTypeHosted && p.Type != model.RepoTypeProxy && p.Type != model.RepoTypeVirtual {
 		return model.Repository{}, fmt.Errorf("%w: repository type %q", ErrInvalidInput, p.Type)
 	}
-	if p.Protocol != model.ProtocolOCI && p.Protocol != model.ProtocolPyPI && p.Protocol != model.ProtocolNPM {
-		return model.Repository{}, fmt.Errorf("%w: protocol %q (want oci, pypi, or npm)", ErrInvalidInput, p.Protocol)
+	if p.Protocol != model.ProtocolOCI && p.Protocol != model.ProtocolPyPI && p.Protocol != model.ProtocolNPM && p.Protocol != model.ProtocolHuggingFace {
+		return model.Repository{}, fmt.Errorf("%w: protocol %q (want oci, pypi, npm, or huggingface)", ErrInvalidInput, p.Protocol)
 	}
 	if err := validateCreateParams(p); err != nil {
 		return model.Repository{}, err
@@ -124,6 +129,7 @@ func (r *Registry) CreateRepository(ctx context.Context, p CreateRepositoryParam
 			CredentialsRef:     cred,
 			TtlSeconds:         p.TTLSeconds,
 			NegativeTtlSeconds: p.NegativeTTL,
+			AllowGated:         p.AllowGated,
 		}); err != nil {
 			return model.Repository{}, fmt.Errorf("recording remote for %s: %w", name, err)
 		}
@@ -172,6 +178,9 @@ func validateCreateParams(p CreateRepositoryParams) error {
 		}
 		if p.TTLSeconds < 0 || p.NegativeTTL < 0 {
 			return fmt.Errorf("%w: ttl values must be non-negative", ErrInvalidInput)
+		}
+		if p.AllowGated && p.Protocol != model.ProtocolHuggingFace {
+			return fmt.Errorf("%w: allow_gated is for Hugging Face proxies", ErrInvalidInput)
 		}
 	case model.RepoTypeVirtual:
 		if p.UpstreamURL != "" {
@@ -271,6 +280,7 @@ func (r *Registry) GetRemote(ctx context.Context, repoName string) (Remote, erro
 		CredentialsRef: cred,
 		TTL:            time.Duration(row.TtlSeconds) * time.Second,
 		NegativeTTL:    time.Duration(row.NegativeTtlSeconds) * time.Second,
+		AllowGated:     row.AllowGated,
 	}, nil
 }
 
@@ -395,14 +405,17 @@ func (r *Registry) PackageClaimed(ctx context.Context, repoName, normalizedName 
 		return false, fmt.Errorf("looking up repository %s: %w", repoName, err)
 	}
 	var exists bool
-	if model.Protocol(repo.Protocol) == model.ProtocolNPM {
+	switch model.Protocol(repo.Protocol) {
+	case model.ProtocolNPM:
 		name, scopePrefix := npmClaimKeys(normalizedName)
 		exists, err = r.q.NPMNameClaimedInRepo(ctx, db.NPMNameClaimedInRepoParams{
 			RepoID:         repo.ID,
 			NormalizedName: name,
 			ScopePrefix:    scopePrefix,
 		})
-	} else {
+	case model.ProtocolHuggingFace:
+		exists, err = r.hfOrgClaimed(ctx, repo.ID, normalizedName)
+	case model.ProtocolOCI, model.ProtocolPyPI:
 		exists, err = r.q.PackageExistsInRepo(ctx, db.PackageExistsInRepoParams{
 			RepoID:         repo.ID,
 			NormalizedName: normalizedName,
@@ -423,22 +436,12 @@ func (r *Registry) PackageClaimed(ctx context.Context, repoName, normalizedName 
 // matches nothing here and reads as unclaimed, so a read path must refuse it
 // before it asks.
 func npmClaimKeys(name string) (lowered, scopePrefix string) {
-	lowered = lowerASCII(name)
+	lowered = model.LowerASCII(name)
 	scope, _, hasSlash := strings.Cut(lowered, "/")
 	if hasSlash && len(scope) > 1 && scope[0] == '@' {
 		return lowered, scope + "/"
 	}
 	return lowered, ""
-}
-
-func lowerASCII(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if 'A' <= c && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
-		}
-	}
-	return string(b)
 }
 
 // MatchRepositoryPrefix finds the longest repository name that is a prefix of

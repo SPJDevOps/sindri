@@ -115,7 +115,7 @@ func (s *Scanner) handleScan(ctx, scanCtx context.Context, job queue.Job, attach
 		return nil, worker.Permanent(fmt.Errorf("scan job %d: %w", job.ID, err))
 	}
 	kind := model.SubjectKind(args.Kind)
-	if kind == model.SubjectKindFile {
+	if kind == model.SubjectKindFile || kind == model.SubjectKindHFCommit {
 		s.logger.InfoContext(ctx, "scan skipped: unsupported kind", "job", job.ID, "kind", args.Kind)
 		return json.RawMessage(`{"skipped":"unsupported kind"}`), nil
 	}

@@ -391,14 +391,24 @@ func (a *api) publishFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) getFile(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleRead); !ok {
+	repo, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleRead)
+	if !ok {
+		return
+	}
+	// A Hugging Face proxy serves cached files only through the adapter, which
+	// asks the gated, private and disabled policy of the repository on every read
+	// (ADR 37 decision 8). This route has no such check, so it would hand out what
+	// the adapter refuses: a file cached while allowGated was set, after it was
+	// cleared. It answers as if the file were not there.
+	if repo.Protocol == model.ProtocolHuggingFace && repo.Type == model.RepoTypeProxy {
+		a.writeError(w, r, http.StatusNotFound, "NOT_FOUND", "resource not found")
 		return
 	}
 	file, rc, err := a.reg.GetFile(r.Context(),
 		chi.URLParam(r, "repo"),
 		packageName(r),
 		chi.URLParam(r, "version"),
-		chi.URLParam(r, "filename"),
+		fileName(r),
 	)
 	if err != nil {
 		a.writeRegistryError(w, r, err)
@@ -428,7 +438,7 @@ func (a *api) deleteFile(w http.ResponseWriter, r *http.Request) {
 		chi.URLParam(r, "repo"),
 		packageName(r),
 		chi.URLParam(r, "version"),
-		chi.URLParam(r, "filename"),
+		fileName(r),
 		actor(r),
 	)
 	if err != nil {
@@ -445,7 +455,18 @@ func (a *api) deleteFile(w http.ResponseWriter, r *http.Request) {
 // decoded, and decoding it again would turn foo%2541 into fooA. net/url set RawPath
 // only after decoding it, so the error cannot happen; the name is then not found.
 func packageName(r *http.Request) string {
-	name := chi.URLParam(r, "name")
+	return decodedParam(r, "name")
+}
+
+// fileName returns the {filename} segment, decoded the same way. A Hugging Face
+// file path holds slashes, so an operator purging a cached nested file sends
+// onnx%2Fmodel.onnx.
+func fileName(r *http.Request) string {
+	return decodedParam(r, "filename")
+}
+
+func decodedParam(r *http.Request, param string) string {
+	name := chi.URLParam(r, param)
 	if r.URL.RawPath == "" {
 		return name
 	}

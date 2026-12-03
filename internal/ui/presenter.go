@@ -67,6 +67,8 @@ var presenters = map[model.Protocol]presenter{
 	model.ProtocolOCI:  ociPresenter{},
 	model.ProtocolPyPI: pypiPresenter{},
 	model.ProtocolNPM:  npmPresenter{},
+
+	model.ProtocolHuggingFace: huggingFacePresenter{},
 }
 
 // presenterFor returns the presenter of a protocol, and false for one the UI

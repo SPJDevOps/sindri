@@ -292,6 +292,10 @@ func (v *validator) validateRepo(r *config.Repository, stages map[string]struct{
 		}
 	}
 
+	if spec.Type == model.RepoTypeHosted && spec.Protocol == model.ProtocolHuggingFace {
+		v.validateHFGates(r)
+	}
+
 	for _, role := range []struct {
 		field string
 		list  []string
@@ -320,8 +324,42 @@ func stageList(stages map[string]struct{}) string {
 	return strings.Join(names, ", ")
 }
 
+// validateHFGates refuses a stage a Hugging Face commit can never enter (ADR 37
+// decision 11). A commit is not scannable in v1.10, so a severity gate never
+// passes; the verifying signature gate reads OCI referrers, which a commit does
+// not have. Presence gates pass: an evidence type attached by other means,
+// approval, and a bare signature. The stages checked are the ones the
+// repository lists, or every stage when it lists none.
+func (v *validator) validateHFGates(r *config.Repository) {
+	if v.m.Lifecycle == nil {
+		return
+	}
+	only := map[string]bool{}
+	if r.Spec.Lifecycle != nil {
+		for _, s := range r.Spec.Lifecycle.Stages {
+			only[s] = true
+		}
+	}
+	for _, st := range v.m.Lifecycle.Stages {
+		if len(only) > 0 && !only[st.Name] {
+			continue
+		}
+		for _, g := range st.Gates {
+			switch {
+			case g.Scan != nil:
+				v.add(r.Source.Errorf("lifecycle", "stage %q has a scan gate, which a Hugging Face commit can never pass: commits are not scanned in this release (ADR 37)", st.Name))
+			case g.Signature != nil:
+				v.add(r.Source.Errorf("lifecycle", "stage %q has a verifying signature gate, which a Hugging Face commit can never pass: it reads OCI referrers, which a commit does not have; use the bare signature gate (ADR 37)", st.Name))
+			}
+		}
+	}
+}
+
 func (v *validator) validateUpstream(r *config.Repository) {
 	up := r.Spec.Upstream
+	if up.AllowGated && r.Spec.Protocol != model.ProtocolHuggingFace {
+		v.add(r.Source.Errorf("upstream.allowGated", "is for a huggingface proxy repository; this one is %s", r.Spec.Protocol))
+	}
 	u, err := url.Parse(up.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		v.add(r.Source.Errorf("upstream.url", "is not an http(s) URL"))

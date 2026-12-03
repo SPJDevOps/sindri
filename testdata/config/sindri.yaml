@@ -57,6 +57,10 @@ credentials:
   # manifests names it: it exists so config show's redaction is exercised.
   npm-private:
     token: ${SINDRI_NPM_TOKEN:-not-a-secret}
+  # The fine-grained, read-only Hugging Face token hf below uses to reach gated
+  # models (ADR 37 decision 8).
+  hf-read:
+    token: ${SINDRI_HF_TOKEN:-not-a-secret}
 
 defaults:
   proxy:
@@ -83,6 +87,16 @@ repos:
   internal-js: { protocol: npm }
   npm:         { upstream: npm }
   javascript:  { members: [internal-js, npm] }
+
+  # Hugging Face (ADR 37): hosted models and datasets, the Hub behind them.
+  # allowGated is the operator's choice, per repository: Sindri then fetches
+  # gated and private repositories with hf-read and serves them to everyone who
+  # can read hf. The hosted repository lists its stages because a commit can
+  # never pass the prod stage's scan and verifying signature gates.
+  internal-models: { protocol: huggingface, lifecycle: [dev, integration] }
+  hf:
+    upstream: { preset: huggingface, credentials: hf-read, allowGated: true }
+  models:      { members: [internal-models, hf] }
 
   # Containers. `docker` is hosted so that `docker push .../docker/demo/app`
   # lands somewhere writable; `oci` is the read-through view.

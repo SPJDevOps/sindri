@@ -42,6 +42,9 @@ WHERE r.name = ANY(sqlc.arg('repo_names')::text[]) AND (EXISTS (
     SELECT 1 FROM tags t WHERE t.repo_id = r.id AND t.target_digest = sqlc.arg('digest')
 ) OR EXISTS (
     SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.id AND rb.digest = sqlc.arg('digest')
-))
+) OR (r.type = 'hosted' AND r.protocol = 'huggingface' AND EXISTS (
+    SELECT 1 FROM versions v JOIN packages p ON p.id = v.package_id
+    WHERE p.repo_id = r.id AND v.manifest_digest = sqlc.arg('digest')
+)))
 ORDER BY r.name
 LIMIT sqlc.arg('max_repos');

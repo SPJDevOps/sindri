@@ -30,6 +30,8 @@ const (
 	ProtocolPyPI Protocol = "pypi"
 	// ProtocolNPM is the npm registry protocol.
 	ProtocolNPM Protocol = "npm"
+	// ProtocolHuggingFace is the Hugging Face Hub protocol (ADR 37).
+	ProtocolHuggingFace Protocol = "huggingface"
 )
 
 // Protocols lists every protocol this build serves, in the order the UI shows
@@ -37,7 +39,7 @@ const (
 // configuration loader accepts exactly these, and the UI's presenter test
 // fails for any listed protocol without a presenter.
 func Protocols() []Protocol {
-	return []Protocol{ProtocolOCI, ProtocolPyPI, ProtocolNPM}
+	return []Protocol{ProtocolOCI, ProtocolPyPI, ProtocolNPM, ProtocolHuggingFace}
 }
 
 // CredentialKind says how an upstream credential authenticates. A kind is not a
@@ -155,6 +157,9 @@ const (
 	SubjectKindPyPIDist SubjectKind = "pypi-dist"
 	// SubjectKindNPMTarball is an npm package tarball.
 	SubjectKindNPMTarball SubjectKind = "npm-tarball"
+	// SubjectKindHFCommit is a Hugging Face commit: the canonical manifest of a
+	// tree, whose sha256 is the subject digest (ADR 37).
+	SubjectKindHFCommit SubjectKind = "hf-commit"
 	// SubjectKindFile is a file published through the management API.
 	SubjectKindFile SubjectKind = "file"
 )
@@ -164,6 +169,7 @@ const (
 	ProvenanceOCIPush    = "oci-push"
 	ProvenancePyPIUpload = "pypi-upload"
 	ProvenanceNPMPublish = "npm-publish"
+	ProvenanceHFCommit   = "hf-commit"
 	ProvenanceAPIPublish = "api-publish"
 )
 

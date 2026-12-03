@@ -66,6 +66,9 @@ func TestInstallCommands_PerProtocolAndClient(t *testing.T) {
 	npm := func(client, name, ver string) cmdInput {
 		return cmdInput{Base: "https://sindri.example.com", Repo: "js", Protocol: model.ProtocolNPM, Kind: model.RepoTypeHosted, Package: name, Version: ver, Client: client}
 	}
+	hf := func(client, pkg, ver string) cmdInput {
+		return cmdInput{Base: "https://sindri.example.com", Repo: "models-repo", Protocol: model.ProtocolHuggingFace, Kind: model.RepoTypeHosted, Package: pkg, Version: ver, Client: client}
+	}
 	const idx = `"https://token:$SINDRI_TOKEN@sindri.example.com/pypi/internal/simple/"`
 	const secure = "https://sindri.example.com"
 	tests := []struct {
@@ -96,6 +99,18 @@ func TestInstallCommands_PerProtocolAndClient(t *testing.T) {
 			[]string{"yarn add @acme/ui@1.1.0 --registry https://sindri.example.com/npm/js/"}},
 		{"NpmVirtualRepositoryNamedWithASlash", cmdInput{Base: secure, Repo: "team/js", Protocol: model.ProtocolNPM, Kind: model.RepoTypeVirtual, Package: "left-pad"},
 			[]string{"npm install left-pad --registry https://sindri.example.com/npm/team/js/"}},
+		{"HuggingFaceModelDownload", hf("hf", "models/acme/widget", ""),
+			[]string{"HF_ENDPOINT=https://sindri.example.com/huggingface/models-repo hf download acme/widget"}},
+		{"HuggingFaceDatasetPinnedToACommit", hf("hf", "datasets/acme/data", "f171d7baecaf37b5da5a3616d8833b9969753535"),
+			[]string{"HF_ENDPOINT=https://sindri.example.com/huggingface/models-repo hf download acme/data --repo-type dataset --revision f171d7baecaf37b5da5a3616d8833b9969753535"}},
+		{"HuggingFaceRootModelHasNoPrefix", hf("hf", "gpt2", ""),
+			[]string{"HF_ENDPOINT=https://sindri.example.com/huggingface/models-repo hf download gpt2"}},
+		{"HuggingFaceModelFromPretrained", hf("python", "models/acme/widget", ""),
+			[]string{"export HF_ENDPOINT=https://sindri.example.com/huggingface/models-repo",
+				"from transformers import AutoModel\nmodel = AutoModel.from_pretrained(\"acme/widget\")"}},
+		{"HuggingFaceDatasetLoadDataset", hf("python", "datasets/acme/data", ""),
+			[]string{"export HF_ENDPOINT=https://sindri.example.com/huggingface/models-repo",
+				"from datasets import load_dataset\ndata = load_dataset(\"acme/data\")"}},
 		{"OCIPackagePulledByTag", cmdInput{Base: secure, Repo: "team/app", Protocol: model.ProtocolOCI, Kind: model.RepoTypeHosted, Package: "web", Tag: "1.0"},
 			[]string{"docker pull sindri.example.com/team/app/web:1.0"}},
 		{"NoPackageYieldsNothing", pypi("pip", "1.0", "", secure, model.RepoTypeHosted), nil},
@@ -243,6 +258,7 @@ func TestPublishCommands_ShowTheFirstPublishOfAHostedRepositoryOnly(t *testing.T
 			[]string{"python -m twine upload \\\n  --repository-url https://sindri.example.com/pypi/team/app/upload \\\n  -u token -p \"$SINDRI_TOKEN\" dist/*"}},
 		{"NPM", in(model.ProtocolNPM, model.RepoTypeHosted),
 			[]string{"npm publish --registry https://sindri.example.com/npm/team/app/"}},
+		{"HuggingFaceHasNoneUntilUploadsExist", in(model.ProtocolHuggingFace, model.RepoTypeHosted), nil},
 		{"ProxyHasNone", in(model.ProtocolOCI, model.RepoTypeProxy), nil},
 		{"VirtualHasNone", in(model.ProtocolNPM, model.RepoTypeVirtual), nil},
 		{"AnUnsafeNameHasNone", cmdInput{Base: "https://sindri.example.com", Repo: "team/app; rm -rf", Protocol: model.ProtocolOCI, Kind: model.RepoTypeHosted}, nil},

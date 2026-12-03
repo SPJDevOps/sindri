@@ -61,6 +61,34 @@ type File struct {
 	YankedBy       pgtype.Text        `json:"yanked_by"`
 }
 
+type HfRef struct {
+	PackageID uuid.UUID `json:"package_id"`
+	Ref       string    `json:"ref"`
+	Kind      string    `json:"kind"`
+	VersionID uuid.UUID `json:"version_id"`
+}
+
+type HfRefEvent struct {
+	ID         int64       `json:"id"`
+	Repository string      `json:"repository"`
+	Package    string      `json:"package"`
+	Ref        string      `json:"ref"`
+	Kind       string      `json:"kind"`
+	FromCommit pgtype.Text `json:"from_commit"`
+	ToCommit   pgtype.Text `json:"to_commit"`
+	Actor      string      `json:"actor"`
+	Message    pgtype.Text `json:"message"`
+	At         time.Time   `json:"at"`
+}
+
+type HfStagedBlob struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	BlobDigest string    `json:"blob_digest"`
+	Size       int64     `json:"size"`
+	Actor      string    `json:"actor"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
 type Job struct {
 	ID             int64              `json:"id"`
 	Kind           string             `json:"kind"`
@@ -179,6 +207,7 @@ type Remote struct {
 	CredentialsRef     pgtype.Text `json:"credentials_ref"`
 	TtlSeconds         int32       `json:"ttl_seconds"`
 	NegativeTtlSeconds int32       `json:"negative_ttl_seconds"`
+	AllowGated         bool        `json:"allow_gated"`
 }
 
 type RemoteCache struct {
@@ -264,11 +293,12 @@ type Tag struct {
 }
 
 type Version struct {
-	ID          uuid.UUID          `json:"id"`
-	PackageID   uuid.UUID          `json:"package_id"`
-	Version     string             `json:"version"`
-	Deprecated  pgtype.Text        `json:"deprecated"`
-	PublishedAt pgtype.Timestamptz `json:"published_at"`
+	ID             uuid.UUID          `json:"id"`
+	PackageID      uuid.UUID          `json:"package_id"`
+	Version        string             `json:"version"`
+	Deprecated     pgtype.Text        `json:"deprecated"`
+	PublishedAt    pgtype.Timestamptz `json:"published_at"`
+	ManifestDigest pgtype.Text        `json:"manifest_digest"`
 }
 
 type WebhookDelivery struct {

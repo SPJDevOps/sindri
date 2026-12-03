@@ -27,6 +27,49 @@ a new protocol adds a define here and nothing else. */}}
 
 {{define "package-body-npm"}}{{template "version-table" .}}{{end}}
 
+{{define "package-body-huggingface"}}
+<section class="section">
+  <h2 class="section-title">Revisions</h2>
+  {{if .Versions}}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Revisions of this repository">
+  <table><caption class="sr-only">Revisions of this repository</caption>
+    <thead><tr><th scope="col">Commit</th><th scope="col">Refs</th><th scope="col">Published</th>{{if not .Repo.Upstream}}<th scope="col" class="col-owners">Owners</th><th scope="col">Stage</th><th scope="col">Findings</th>{{end}}<th scope="col" class="num">Files</th><th scope="col" class="num col-size">Size</th></tr></thead>
+    <tbody>
+    {{range .Versions}}
+      <tr>
+        <td><span class="mono">{{.Version}}</span><button class="copy" type="button" data-copy="{{.Version}}" aria-label="Copy commit id">Copy</button></td>
+        <td>{{range $i, $t := .Tags}}{{if $i}} {{end}}<span class="pill">{{$t}}</span>{{else}}-{{end}}</td>
+        <td>{{if .Published.IsZero}}-{{else}}{{ago .Published}}{{end}}</td>
+        {{if not $.Repo.Upstream}}<td class="col-owners">{{range $i, $o := .Owners}}{{if $i}}, {{end}}<span class="mono">{{$o}}</span>{{else}}-{{end}}</td>
+        <td>{{template "stage-pill" .Stage}}</td>
+        <td><div class="pills">{{template "severity-pills" .Severity}}</div></td>{{end}}
+        <td class="num">{{.FileCount}}</td>
+        <td class="num col-size">{{bytes .Size}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{range .Versions}}{{if .Files}}
+  <h3 class="section-title">Files at <span class="mono">{{.Version}}</span></h3>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Files of commit {{.Version}}">
+  <table><caption class="sr-only">Files of commit {{.Version}}</caption>
+    <thead><tr><th scope="col">Path</th><th scope="col" class="num col-size">Size</th></tr></thead>
+    <tbody>
+    {{range .Files}}
+      <tr><td>{{if .Href}}<a class="mono" href="{{.Href}}">{{.Filename}}</a>{{else}}<span class="mono">{{.Filename}}</span>{{end}}</td><td class="num col-size">{{bytes .Size}}</td></tr>
+    {{end}}
+    {{if .MoreFiles}}<tr><td colspan="2"><div class="row empty">and {{.MoreFiles}} more files</div></td></tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+  {{end}}{{end}}
+  {{else}}
+  <div class="rows"><div class="row empty">No commits.</div></div>
+  {{end}}
+</section>
+{{end}}
+
 {{define "version-table"}}
 <section class="section">
   <h2 class="section-title">Versions</h2>

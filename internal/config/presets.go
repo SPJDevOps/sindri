@@ -48,6 +48,15 @@ var presets = map[string]Preset{
 		TTL:         time.Hour,
 		NegativeTTL: 5 * time.Minute,
 	},
+	// The Hub. Revisions and trees are re-rendered from allowlisted fields, so
+	// the TTL is the one a moving ref may be stale for; a 40-hex revision never
+	// expires (ADR 37).
+	"huggingface": {
+		URL:         "https://huggingface.co",
+		Protocol:    model.ProtocolHuggingFace,
+		TTL:         time.Hour,
+		NegativeTTL: 5 * time.Minute,
+	},
 	"maven-central": {
 		URL:         "https://repo.maven.apache.org/maven2",
 		Protocol:    protocolMaven,

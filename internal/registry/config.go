@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,6 +106,7 @@ type DesiredRepository struct {
 	CredentialsRef string
 	TTL            time.Duration
 	NegativeTTL    time.Duration
+	AllowGated     bool
 
 	// Virtual only: ordered full names.
 	Members []string
@@ -362,6 +364,7 @@ func convergeRemote(ctx context.Context, q *db.Queries, id uuid.UUID, d DesiredR
 		fields = appendIfChanged(fields, "upstream.credentials", current.CredentialsRef.String, cred.String)
 		fields = appendIfChanged(fields, "upstream.ttl", secondsString(current.TtlSeconds), secondsString(ttl))
 		fields = appendIfChanged(fields, "upstream.negativeTtl", secondsString(current.NegativeTtlSeconds), secondsString(neg))
+		fields = appendIfChanged(fields, "upstream.allowGated", strconv.FormatBool(current.AllowGated), strconv.FormatBool(d.AllowGated))
 		if len(fields) == 0 {
 			return nil, nil
 		}
@@ -372,6 +375,7 @@ func convergeRemote(ctx context.Context, q *db.Queries, id uuid.UUID, d DesiredR
 		CredentialsRef:     cred,
 		TtlSeconds:         ttl,
 		NegativeTtlSeconds: neg,
+		AllowGated:         d.AllowGated,
 	}); err != nil {
 		return nil, fmt.Errorf("writing remote of %s: %w", d.Name, err)
 	}

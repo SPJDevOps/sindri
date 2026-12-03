@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="same-origin">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0,"selfRequestsOnly":true}'>
+<title>t · Sindri</title>
+<link rel="icon" href="/ui/static/VERSION/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/ui/static/VERSION/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="/ui/static/VERSION/sindri.css">
+<script src="/ui/static/VERSION/htmx.min.js" defer></script>
+<script src="/ui/static/VERSION/sindri.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="container">
+    <a class="wordmark" href="/ui/"><img class="mark" src="/ui/static/VERSION/favicon.svg" alt="" width="24" height="24">Sindri</a>
+    <nav class="nav" aria-label="Main">
+      <a href="/ui/">Repositories</a>
+      
+      <span class="who" title="Signed in as user:alice">user:alice</span>
+      <button class="signout" type="button" hx-post="/auth/logout" hx-swap="none">Sign out</button></nav>
+    <details class="menu">
+      <summary>Menu</summary>
+      <nav class="menu-panel" aria-label="Menu">
+      <a href="/ui/">Repositories</a>
+      
+      <span class="who" title="Signed in as user:alice">user:alice</span>
+      <button class="signout" type="button" hx-post="/auth/logout" hx-swap="none">Sign out</button></nav>
+    </details>
+  </div>
+</header>
+<main id="main">
+  <div class="container">
+    
+    
+<h1 class="page-title" title="sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe">models/acme/widget f171d7baecaf37b5da5a3616d8833b9969753535 <span class="sub mono">sha256:4b825dc642cb</span></h1>
+<div class="pills"><span class="pill">file</span></div>
+<div class="pills verdict" role="group" aria-label="Verdict"><span class="pill none">not promoted</span><span class="pill none">not scanned</span></div>
+
+
+
+<div id="overview">
+<section class="section use" aria-labelledby="use-title">
+  <h2 class="section-title" id="use-title">Download</h2>
+  <nav class="tabs" aria-label="Client"><a href="/ui/r/internal-models/-/artifact?client=hf" aria-current="page">hf</a><a href="/ui/r/internal-models/-/artifact?client=python">python</a></nav>
+  
+  
+  <div class="cmd"><pre><code>HF_ENDPOINT=https://sindri.example.test/huggingface/internal-models hf download acme/widget --revision f171d7baecaf37b5da5a3616d8833b9969753535</code></pre><button class="copy" type="button" data-copy="HF_ENDPOINT=https://sindri.example.test/huggingface/internal-models hf download acme/widget --revision f171d7baecaf37b5da5a3616d8833b9969753535" aria-label="Copy command">Copy</button></div>
+
+  <p class="hint">Every request authenticates. Set HF_TOKEN to $SINDRI_TOKEN, or this download is refused.</p>
+  
+</section>
+
+<section class="section">
+  <dl class="facts">
+    <dt>Digest</dt><dd><span class="mono">sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe</span><button class="copy" type="button" data-copy="sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe" aria-label="Copy digest">Copy</button></dd>
+    <dt>Size</dt><dd>5.0 MiB</dd>
+    
+    <dt>Repository</dt><dd><a class="mono" href="/ui/r/internal-models">internal-models</a></dd>
+    <dt>Names</dt><dd><span class="name"><a class="mono" href="/ui/r/internal-models/-/package?name=models%2Facme%2Fwidget">models/acme/widget f171d7baecaf37b5da5a3616d8833b9969753535</a> <span class="hint mono">onnx/model.onnx</span></span></dd>
+    
+    
+  </dl>
+</section>
+
+
+<div class="section callout"><strong>No identity.</strong> This blob is a layer or a document inside an artifact. Identity, evidence, and lifecycle state belong to the manifest or distribution that names it.</div>
+
+</div>
+
+
+
+
+
+
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="container">
+    <span>Sindri 0.0.0-test</span>
+    <span>Read-only view. Changes go through configuration and the API, never this page.</span>
+    <a href="https://docs.example.test/sindri/" rel="noreferrer noopener">Docs</a>
+  </div>
+</footer>
+<div class="live" id="live" role="status" aria-live="polite" aria-atomic="true"></div>
+<dialog class="keys" id="keys" aria-labelledby="keys-title">
+  <h2 id="keys-title" class="section-title">Keyboard shortcuts</h2>
+  <dl class="facts">
+    <dt><kbd>g</kbd> then <kbd>r</kbd></dt><dd>Go to repositories</dd>
+    <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Close this list</dd>
+  </dl>
+  <form method="dialog"><button class="close" type="submit">Close</button></form>
+</dialog>
+</body>
+</html>
