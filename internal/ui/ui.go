@@ -140,7 +140,21 @@ var pageFiles = []string{"repos", "repo", "package", "artifact", "system", "deli
 func parsePages() (map[string]*template.Template, error) {
 	pages := make(map[string]*template.Template, len(pageFiles))
 	for _, name := range pageFiles {
-		t, err := template.New(name).Funcs(funcs).ParseFS(web.Templates(), "layout.html", name+".html")
+		var t *template.Template
+		// partial runs a template of this page by a computed name. It is
+		// defined before parsing, and reads t only when a page executes.
+		partial := func(partName string, data any) (template.HTML, error) {
+			pt := t.Lookup(partName)
+			if pt == nil {
+				return "", fmt.Errorf("page %s has no template %q", name, partName)
+			}
+			var buf bytes.Buffer
+			if err := pt.Execute(&buf, data); err != nil {
+				return "", fmt.Errorf("rendering %s: %w", partName, err)
+			}
+			return template.HTML(buf.String()), nil //nolint:gosec // output of an html/template, already escaped
+		}
+		t, err := template.New(name).Funcs(funcs).Funcs(template.FuncMap{"partial": partial}).ParseFS(web.Templates(), "layout.html", name+".html")
 		if err != nil {
 			return nil, fmt.Errorf("ui: parsing template %s: %w", name, err)
 		}

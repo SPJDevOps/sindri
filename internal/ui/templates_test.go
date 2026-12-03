@@ -19,6 +19,13 @@ import (
 	"github.com/spj/sindri/web"
 )
 
+// withVocab fills the vocabulary the way viewRepo does, so a literal repoView
+// renders the words its protocol gives it.
+func withVocab(v repoView) repoView {
+	v.Vocab = viewVocab(model.Repository{Protocol: model.Protocol(v.Protocol)})
+	return v
+}
+
 // panelFor builds the "Use this" section the way the pages do, from the same
 // builders, so a golden shows real commands. Tabs link to path.
 func panelFor(title, path string, in cmdInput, steps []cmdStep, notes []string) *usePanel {
@@ -133,7 +140,7 @@ func TestTemplates_Golden(t *testing.T) {
 	base := chrome{Title: "t", Who: "user:alice", SignOut: true, Version: "0.0.0-test", DocsURL: "https://docs.example.test/sindri/"}
 	adminBase := base
 	adminBase.Admin = true
-	team := repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"}
+	team := withVocab(repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"})
 
 	const base0 = "https://sindri.example.test"
 	ociIn := cmdInput{Base: base0, Repo: "team/app", Protocol: model.ProtocolOCI, Kind: model.RepoTypeHosted}
@@ -154,9 +161,9 @@ func TestTemplates_Golden(t *testing.T) {
 			TableHref: "/ui/?view=table", TilesHref: "/ui/?view=tiles", ClearHref: "/ui/",
 			Groups: []repoGroup{
 				{Rows: []repoRow{
-					{repoView: repoView{Name: "hub", Type: "proxy", Protocol: "oci", Upstream: true, Href: "/ui/r/hub"}, Detail: "caches registry-1.docker.io",
+					{repoView: withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", Upstream: true, Href: "/ui/r/hub"}), Detail: "caches registry-1.docker.io",
 						Stats: &rowStats{Packages: 4, LastPublished: long}},
-					{repoView: repoView{Name: "python", Type: "virtual", Protocol: "pypi", Href: "/ui/r/python"}, Detail: "resolves 2 members"},
+					{repoView: withVocab(repoView{Name: "python", Type: "virtual", Protocol: "pypi", Href: "/ui/r/python"}), Detail: "resolves 2 members"},
 				}, Total: 2},
 				{Label: "team", Rows: []repoRow{{repoView: team, Stats: &rowStats{Packages: 1}}}, Total: 1},
 			}}},
@@ -166,14 +173,14 @@ func TestTemplates_Golden(t *testing.T) {
 			Pager: &pagerView{Page: 1, Pages: 3, Next: "/ui/?page=2"},
 			Groups: []repoGroup{
 				{Rows: []repoRow{
-					{repoView: repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true, Href: "/ui/r/hub"}, Detail: "caches registry-1.docker.io",
+					{repoView: withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true, Href: "/ui/r/hub"}), Detail: "caches registry-1.docker.io",
 						Stats: &rowStats{Packages: 4, LastPublished: long}},
-					{repoView: repoView{Name: "python", Type: "virtual", Protocol: "pypi", ManagedBy: "config", Href: "/ui/r/python"}, Detail: "resolves 2 members"},
+					{repoView: withVocab(repoView{Name: "python", Type: "virtual", Protocol: "pypi", ManagedBy: "config", Href: "/ui/r/python"}), Detail: "resolves 2 members"},
 				}, Total: 2},
 				// team continues on page 2, so its pill says how many of it this page shows.
 				{Label: "team", Total: 5, Rows: []repoRow{
-					{repoView: repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"}, Stats: &rowStats{Packages: 12, LastPublished: long}},
-					{repoView: repoView{Name: "team/lib", Type: "hosted", Protocol: "pypi", ManagedBy: "api", Locked: true, Href: "/ui/r/team/lib"}, Stats: &rowStats{}},
+					{repoView: withVocab(repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"}), Stats: &rowStats{Packages: 12, LastPublished: long}},
+					{repoView: withVocab(repoView{Name: "team/lib", Type: "hosted", Protocol: "pypi", ManagedBy: "api", Locked: true, Href: "/ui/r/team/lib"}), Stats: &rowStats{}},
 				}},
 			}}},
 		"repos-filtered": {"repos", reposPage{chrome: base, Total: 500, Matching: 2, From: 1, To: 2,
@@ -181,8 +188,8 @@ func TestTemplates_Golden(t *testing.T) {
 			Types: options(repoTypes, "hosted"), Protos: options(repoProtocols, ""),
 			TableHref: "/ui/?q=team&type=hosted&view=table", TilesHref: "/ui/?q=team&type=hosted&view=tiles", ClearHref: "/ui/?view=table",
 			Groups: []repoGroup{{Label: "team", Total: 2, Rows: []repoRow{
-				{repoView: repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"}, Stats: &rowStats{Packages: 12, LastPublished: long}},
-				{repoView: repoView{Name: "team/lib", Type: "hosted", Protocol: "pypi", ManagedBy: "api", Href: "/ui/r/team/lib"}, Stats: &rowStats{}},
+				{repoView: withVocab(repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"}), Stats: &rowStats{Packages: 12, LastPublished: long}},
+				{repoView: withVocab(repoView{Name: "team/lib", Type: "hosted", Protocol: "pypi", ManagedBy: "api", Href: "/ui/r/team/lib"}), Stats: &rowStats{}},
 			}}}}},
 		"repos-nomatch": {"repos", reposPage{chrome: base, Total: 500, Matching: 0,
 			Filter: repoFilter{Q: "zzz"}, Types: options(repoTypes, ""), Protos: options(repoProtocols, ""),
@@ -206,29 +213,29 @@ func TestTemplates_Golden(t *testing.T) {
 			Facts:  repoFacts{IsHosted: true, Stages: []string{"dev", "prod"}},
 			Filter: pkgFilter{Q: "zzz", Sort: sortName}}},
 		"repo-npm": {"repo", repoPage{chrome: base, Sorts: packageSorts, ClearHref: "/ui/r/internal-npm",
-			Repo:   repoView{Name: "internal-npm", Type: "hosted", Protocol: "npm", ManagedBy: "api", Href: "/ui/r/internal-npm"},
+			Repo:   withVocab(repoView{Name: "internal-npm", Type: "hosted", Protocol: "npm", ManagedBy: "api", Href: "/ui/r/internal-npm"}),
 			Facts:  repoFacts{IsHosted: true, Stages: []string{"dev", "prod"}},
 			Filter: pkgFilter{Sort: sortPublished}, Total: 1, From: 1, To: 1,
 			Rows: []pkgRow{{Name: "@acme/ui", Href: "/ui/r/internal-npm/-/package?name=%40acme%2Fui", Latest: "1.1.0", Versions: 2, Published: long, HasSeverity: true}}}},
 		"repo-virtual": {"repo", repoPage{chrome: base, IsVirtual: true,
-			Repo:    repoView{Name: "python", Type: "virtual", Protocol: "pypi", Href: "/ui/r/python"},
+			Repo:    withVocab(repoView{Name: "python", Type: "virtual", Protocol: "pypi", Href: "/ui/r/python"}),
 			Members: []link{{Name: "internal-py", Type: "hosted", Href: "/ui/r/internal-py"}, {Name: "pypi", Type: "proxy", Href: "/ui/r/pypi"}},
 			Use:     panelFor("Set up your client", "/ui/r/python", virtIn, SetupCommands(virtIn), nil)}},
 		"repo-proxy": {"repo", repoPage{chrome: base, Sorts: packageSorts, ClearHref: "/ui/r/hub",
-			Repo:     repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true},
+			Repo:     withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true}),
 			Upstream: "https://registry-1.docker.io",
 			Facts:    repoFacts{IsProxy: true, Entries: 12, LastFetch: long},
 			Total:    1, From: 1, To: 1,
 			Rows: []pkgRow{{Name: "library/alpine", Href: "/ui/r/hub/-/package?name=library%2Falpine", Latest: "", Versions: 3}}}},
 		"repo-proxy-error": {"repo", repoPage{chrome: base, Sorts: packageSorts, ClearHref: "/ui/r/hub",
-			Repo:     repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true},
+			Repo:     withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true}),
 			Upstream: "https://registry-1.docker.io",
 			Facts: repoFacts{IsProxy: true, Entries: 12, LastFetch: long,
 				Error: &upstreamErrorView{At: long, Text: "503 from registry-1.docker.io"}},
 			Total: 1, From: 1, To: 1,
 			Rows: []pkgRow{{Name: "library/alpine", Href: "/ui/r/hub/-/package?name=library%2Falpine", Latest: "", Versions: 3}}}},
 		"repo-proxy-empty": {"repo", repoPage{chrome: base, Sorts: packageSorts, ClearHref: "/ui/r/hub",
-			Repo:     repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true},
+			Repo:     withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true}),
 			Upstream: "https://registry-1.docker.io", Facts: repoFacts{IsProxy: true}}},
 		"package-oci": {"package", packagePage{chrome: base, Repo: team, Package: "web",
 			Tags: []tagRow{
@@ -241,16 +248,16 @@ func TestTemplates_Golden(t *testing.T) {
 			},
 			More: "/ui/r/team/app/-/package?name=web&cursor=scratch"}},
 		"package-oci-proxy": {"package", packagePage{chrome: base,
-			Repo: repoView{Name: "hub", Type: "proxy", Protocol: "oci", Upstream: true, ManagedBy: "config"}, Package: "library/alpine",
+			Repo: withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", Upstream: true, ManagedBy: "config"}), Package: "library/alpine",
 			Tags: []tagRow{{Name: "3.20", Digest: digest, Href: "/ui/r/hub/-/artifact?digest=" + digest, Shared: 1, Size: 3 << 20}}}},
 		"package-oci-proxy-empty": {"package", packagePage{chrome: base,
-			Repo: repoView{Name: "hub", Type: "proxy", Protocol: "oci", Upstream: true, ManagedBy: "config"}, Package: "library/alpine",
+			Repo: withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", Upstream: true, ManagedBy: "config"}), Package: "library/alpine",
 			More: "/ui/r/hub/-/package?name=library%2Falpine&cursor=3.20"}},
 		"package-oci-revoked": {"package", packagePage{chrome: base, Repo: team, Package: "web",
 			Tags: []tagRow{{Name: "1.0", Digest: digest, Href: "/ui/r/team/app/-/artifact?digest=" + digest, Shared: 1, Published: long,
 				Stage: stageView{Name: "dev", Revoked: true}, Size: 5 << 20, Severity: severityView{Scanned: true}}}}},
 		"package-pypi": {"package", packagePage{chrome: base,
-			Repo: repoView{Name: "internal-py", Type: "hosted", Protocol: "pypi"}, Package: "demo",
+			Repo: withVocab(repoView{Name: "internal-py", Type: "hosted", Protocol: "pypi"}), Package: "demo",
 			Versions: []versionRow{
 				// Yanked and approved at once: yanking is not a lifecycle event.
 				{Version: "2.0", Yanked: true, YankReason: "2.0 leaks a token", Published: long, Owners: []string{"repository:internal-py"}, Stage: stageView{Name: "prod"}, Size: 3000,
@@ -261,7 +268,7 @@ func TestTemplates_Golden(t *testing.T) {
 			},
 			Use: panelFor("Install", "/ui/r/internal-py/-/package", pypiIn, InstallCommands(pypiIn), installNotes(pypiIn))}},
 		"package-npm": {"package", packagePage{chrome: base,
-			Repo: repoView{Name: "internal-npm", Type: "hosted", Protocol: "npm"}, Package: "@acme/ui",
+			Repo: withVocab(repoView{Name: "internal-npm", Type: "hosted", Protocol: "npm"}), Package: "@acme/ui",
 			Versions: []versionRow{
 				{Version: "1.1.0", Tags: []string{"latest"}, Published: long, Owners: []string{"repository:internal-npm"}, Stage: stageView{Name: "prod"}, Size: 4096,
 					Severity: severityView{Scanned: true}, Files: []fileRow{{Filename: "ui-1.1.0.tgz", Size: 4096, Href: "/x"}}},
@@ -343,7 +350,7 @@ func TestTemplates_Golden(t *testing.T) {
 			Use:        panelFor("Install", "/ui/r/internal-npm/-/artifact", npmIn, InstallCommands(npmIn), installNotes(npmIn))}},
 		"artifact-upstream": {"artifact", artifactPage{chrome: base, Repo: "hub", RepoHref: "/ui/r/hub",
 			Digest: digest, Size: 1234, Upstream: true,
-			Use: panelFor("Pull", "/ui/r/hub/-/artifact", hubIn, PullCommands(hubIn), append([]string{"Pulls through the proxy, which fetches from the upstream on a miss."}, ociNotes(hubIn)...))}},
+			Use: panelFor("Pull", "/ui/r/hub/-/artifact", hubIn, PullCommands(hubIn), append([]string{"Pulls through the proxy, which fetches from the upstream on a miss."}, setupNotes(hubIn)...))}},
 		"notfound": {"notfound", base},
 		"error": {"error", struct {
 			chrome

@@ -29,7 +29,7 @@
 </section>
 {{else}}
 <section class="section">
-  <h2 class="section-title">{{if eq .Repo.Protocol "oci"}}Images{{else}}Packages{{end}}</h2>
+  <h2 class="section-title">{{.Repo.Vocab.Packages}}</h2>
   {{if or .Total .Filter.Active}}
   <form class="filter-form" method="get" action="{{.Repo.Href}}" role="search" aria-label="Filter packages"
         hx-get="{{.Repo.Href}}" hx-target="#package-results" hx-swap="innerHTML" hx-push-url="true" hx-sync="this:replace"
@@ -62,7 +62,7 @@
   </div>
   <div class="table-wrap" tabindex="0" role="region" aria-label="Packages in this repository">
   <table><caption class="sr-only">Packages in this repository</caption>
-    <thead><tr><th scope="col">Name</th><th scope="col">Latest</th><th scope="col" class="num">{{if eq .Repo.Protocol "oci"}}Tags{{else}}Versions{{end}}</th><th scope="col">Last publish</th>{{if not .Repo.Upstream}}<th scope="col">Worst severity</th>{{end}}</tr></thead>
+    <thead><tr><th scope="col">Name</th><th scope="col">Latest</th><th scope="col" class="num">{{.Repo.Vocab.Versions}}</th><th scope="col">Last publish</th>{{if not .Repo.Upstream}}<th scope="col">Worst severity</th>{{end}}</tr></thead>
     <tbody>
     {{range .Rows}}
       <tr><td><a class="mono" href="{{.Href}}">{{.Name}}</a></td><td class="mono">{{if .Latest}}{{.Latest}}{{else}}-{{end}}</td><td class="num">{{.Versions}}</td><td>{{if .Published.IsZero}}-{{else}}{{ago .Published}}{{end}}</td>{{if .HasSeverity}}<td><div class="pills">{{template "severity-pills" .Severity}}</div></td>{{end}}</tr>
