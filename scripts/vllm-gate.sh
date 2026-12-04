@@ -11,6 +11,13 @@
 #       repository is served through the virtual one;
 #   (c) a warm cache with HF_HUB_OFFLINE=1 makes no request to Sindri.
 #
+# VLLM_GATE_SHARDED_MODEL=Qwen/Qwen2.5-3B-Instruct adds a realistic model, one the
+# Hub ships as model.safetensors.index.json and shards (SIN-139): warmed through
+# the proxy and served after the cut, then carried, uploaded and served from the
+# hosted repository, with times and Sindri's peak RSS printed. It downloads the
+# model from the Hub twice (about 12 GB for that one), needs about 20 GB of free
+# disk, and Docker with 12 GB of memory: it runs in bfloat16.
+#
 # How the network is held shut:
 #   * vLLM runs on an --internal Docker network, which has no route out. A probe
 #     container on it must fail to reach huggingface.co, stats.vllm.ai and an IP.
@@ -324,6 +331,40 @@ echo "  relay connections ${CONN_BEFORE} -> ${CONN_AFTER}; Sindri's Hugging Face
 [ "${CONN_BEFORE}" -gt 0 ] && [ "${REQ_BEFORE}" -gt 20 ] || fail "the counters did not move during the warming run, so a zero proves nothing (${CONN_BEFORE}, ${REQ_BEFORE})"
 docker rm -f vllm >/dev/null
 
+# The opt-in sharded model (see the header). Sindri's peak RSS is sampled while
+# it moves the model; SERVER_PID is the binary itself, since env execs it.
+SHARDED="${VLLM_GATE_SHARDED_MODEL:-}"
+SHARDED_NAME="acme/$(basename "${SHARDED:-none}" | tr '[:upper:]' '[:lower:]')"
+RSS_PID=""
+rss_start() {
+  : > "${WORK}/rss.txt"
+  ( while kill -0 "${SERVER_PID}" 2>/dev/null; do ps -o rss= -p "${SERVER_PID}" >> "${WORK}/rss.txt"; sleep 0.5; done ) &
+  RSS_PID=$!
+  PIDS+=("${RSS_PID}")
+}
+rss_peak() { # Sindri's peak RSS since rss_start, in MiB
+  kill "${RSS_PID}" 2>/dev/null || true
+  echo "$(( $(sort -n "${WORK}/rss.txt" | tail -1) / 1024 )) MiB"
+}
+expect_sharded() { # expect_sharded DIR: an index and model-*-of-* shards
+  [ -s "$1/model.safetensors.index.json" ] && compgen -G "$1/model-*-of-*.safetensors" >/dev/null ||
+    fail "${SHARDED} is not sharded as the Hub ships it: no index and model-*-of-* shards in $1"
+  echo "  $(compgen -G "$1/model-*-of-*.safetensors" | wc -l | tr -d ' ') shards and an index, $(du -sh "$1" | cut -f1)"
+}
+if [ -n "${SHARDED}" ]; then
+  # The whole repository, not --include patterns: vLLM also fetches README.md,
+  # .gitattributes and the like, and a file the cache lacks sends Sindri to the
+  # Hub once the upstream is cut.
+  echo "== (s) warm the proxy with ${SHARDED}: hf download of the whole repository through the virtual one"
+  rss_start
+  start="$(date +%s)"
+  HF_HOME="${WORK}/warm-hf-home" HF_ENDPOINT="${VIRTUAL}" HF_TOKEN="${SINDRI_TOKEN}" \
+    "${VENV_BIN}/hf" download "${SHARDED}" --local-dir "${WORK}/warm-dir" --quiet >/dev/null
+  expect_sharded "${WORK}/warm-dir"
+  echo "  warmed in $(( $(date +%s) - start )) s; Sindri peak RSS $(rss_peak)"
+  rm -rf "${WORK}/warm-dir" "${WORK}/warm-hf-home"
+fi
+
 echo "== cut the proxy's upstream: restart Sindri behind a proxy that refuses and logs everything"
 stop_sindri
 "${PY}" "${WORK}/cut_proxy.py" "${CUT_PORT}" "${CUT_LOG}" &
@@ -359,6 +400,40 @@ expect_completion serve
 [ "$(status "${VIRTUAL}/api/models/acme/smollm2/revision/main")" = 200 ] || fail "acme/smollm2 is not served through the virtual repository"
 echo "  acme/smollm2 served from the hosted repository; the Hub was not tried (${CUT_BEFORE} attempts still)"
 docker rm -f vllm >/dev/null
+
+if [ -n "${SHARDED}" ]; then
+  echo "== (s) with the upstream cut, a vLLM with an empty cache serves ${SHARDED} from the proxy's cache"
+  docker volume rm "${VOLUME}" >/dev/null 2>&1 || true
+  rss_start
+  start="$(date +%s)"
+  run_block serve MODEL="${SHARDED}" DTYPE=bfloat16
+  expect_completion serve
+  echo "  empty cache to completion in $(( $(date +%s) - start )) s; Sindri peak RSS $(rss_peak)"
+  [ "$(cut_attempts)" = "${CUT_BEFORE}" ] || fail "Sindri tried the Hub while serving ${SHARDED}: $(tail -n +$((CUT_BEFORE + 1)) "${CUT_LOG}")"
+  docker rm -f vllm >/dev/null
+  docker volume rm "${VOLUME}" >/dev/null
+
+  echo "== (s) carry ${SHARDED} across, upload it as ${SHARDED_NAME}, and serve it from the hosted repository"
+  rm -rf "${DOCRUN}/model-dir"
+  # Several GB straight from the Hub, unauthenticated and so rate-limited: give it
+  # an hour, not the BLOCK_TIMEOUT that catches a stuck vLLM.
+  BLOCK_TIMEOUT="${SHARDED_DOWNLOAD_TIMEOUT:-3600}" \
+    run_block download MODEL="${SHARDED}" HF_HOME="${WORK}/connected-hf-home-sharded"
+  expect_sharded "${DOCRUN}/model-dir"
+  rss_start
+  start="$(date +%s)"
+  run_block upload NAME="${SHARDED_NAME}"
+  echo "  uploaded in $(( $(date +%s) - start )) s; Sindri peak RSS $(rss_peak)"
+  rss_start
+  start="$(date +%s)"
+  run_block serve MODEL="${SHARDED_NAME}" DTYPE=bfloat16
+  expect_completion serve
+  echo "  empty cache to completion in $(( $(date +%s) - start )) s; Sindri peak RSS $(rss_peak)"
+  [ "$(cut_attempts)" = "${CUT_BEFORE}" ] || fail "Sindri tried the Hub while serving ${SHARDED_NAME}"
+  docker rm -f vllm >/dev/null
+  docker volume rm "${VOLUME}" >/dev/null
+  rm -rf "${DOCRUN}/model-dir" "${WORK}/connected-hf-home-sharded"
+fi
 
 echo "== the page's other blocks: the pre-seeding script, the check, and the Kubernetes YAML"
 run_block preseed
