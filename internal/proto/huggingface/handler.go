@@ -184,6 +184,8 @@ func (h *handler) serveRoute(w http.ResponseWriter, r *http.Request, rt route) {
 		h.handleRefWrite(w, r, rt)
 	case routeXetToken:
 		h.handleXetToken(w, r, rt)
+	case routeValidateYAML:
+		h.postOnly(w, r, rt, h.handleValidateYAML)
 	default:
 		writeAPIError(w, errNoRoute)
 	}

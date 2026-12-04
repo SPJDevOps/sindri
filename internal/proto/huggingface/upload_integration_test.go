@@ -408,11 +408,46 @@ func TestHFUpload_CreateIsIdempotentNeedsANamespaceAndClaimsTheOrganisation(t *t
 	}
 }
 
+func TestHFUpload_ValidateYAMLAcceptsAModelCardAndRefusesBrokenMetadata(t *testing.T) {
+	f := newFixture(t, fixtureOptions{})
+	url := "/huggingface/" + hostedRepo + "/api/validate-yaml"
+	tests := []struct {
+		name    string
+		body    map[string]string
+		status  int
+		wantMsg string
+	}{
+		{"CardWithMetadata", map[string]string{"content": "---\nlicense: apache-2.0\ntags: [llm]\n---\n# Model\n", "repoType": "model"}, http.StatusOK, ""},
+		{"CardWithoutMetadata", map[string]string{"content": "# Model\n", "repoType": "dataset"}, http.StatusOK, ""},
+		{"RepoTypeOmitted", map[string]string{"content": "---\nlicense: mit\n---\n"}, http.StatusOK, ""},
+		{"BrokenYAML", map[string]string{"content": "---\nlicense: [oops\n---\n", "repoType": "model"}, http.StatusBadRequest, "not valid YAML"},
+		{"ListAtTheRoot", map[string]string{"content": "---\n- a\n---\n", "repoType": "model"}, http.StatusBadRequest, "not a YAML mapping"},
+		{"Space", map[string]string{"content": "", "repoType": "space"}, http.StatusBadRequest, ""},
+		{"BlockOverTheCap", map[string]string{"content": "---\n# " + strings.Repeat("a", maxCardMetadata+10) + "\n---\n", "repoType": "model"}, http.StatusBadRequest, "too large"},
+		{"BodyOverTheCap", map[string]string{"content": strings.Repeat("a", maxCardBody+10), "repoType": "model"}, http.StatusRequestEntityTooLarge, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := f.postJSON(writerToken, url, tc.body)
+			if r.status != tc.status {
+				t.Fatalf("validate-yaml = %d %s, want %d", r.status, r.body, tc.status)
+			}
+			if tc.status == http.StatusOK && !strings.Contains(string(r.body), `"errors":[]`) {
+				t.Errorf("an accepted card answers %s, want empty errors", r.body)
+			}
+			if tc.wantMsg != "" && (!strings.Contains(string(r.body), `"errors":[{"message":`) || !strings.Contains(string(r.body), tc.wantMsg)) {
+				t.Errorf("a refused card answers %s, want errors naming %q", r.body, tc.wantMsg)
+			}
+		})
+	}
+}
+
 func TestHFUpload_ProxyAndVirtualRepositoriesTakeNoUpload(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	for _, repo := range []string{proxyRepo, virtualRepo} {
 		for _, p := range []struct{ method, path string }{
 			{http.MethodPost, "/api/repos/create"},
+			{http.MethodPost, "/api/validate-yaml"},
 			{http.MethodPost, "/api/models/acme/widget/preupload/main"},
 			{http.MethodPost, "/api/models/acme/widget/commit/main"},
 			{http.MethodPost, "/acme/widget.git/info/lfs/objects/batch"},
@@ -790,20 +825,21 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 	// this fails if one is added without a case here.
 	base := "/huggingface/" + hostedRepo
 	bearer := map[routeKind]struct{ method, path string }{
-		routeFile:      {http.MethodGet, "/acme/widget/resolve/main/a.txt"},
-		routeRepoInfo:  {http.MethodGet, "/api/models/acme/widget"},
-		routeRevision:  {http.MethodGet, "/api/models/acme/widget/revision/main"},
-		routeTree:      {http.MethodGet, "/api/models/acme/widget/tree/main"},
-		routePathsInfo: {http.MethodPost, "/api/models/acme/widget/paths-info/main"},
-		routeRefs:      {http.MethodGet, "/api/models/acme/widget/refs"},
-		routeWhoami:    {http.MethodGet, "/api/whoami-v2"},
-		routeCreate:    {http.MethodPost, "/api/repos/create"},
-		routePreupload: {http.MethodPost, "/api/models/acme/widget/preupload/main"},
-		routeCommit:    {http.MethodPost, "/api/models/acme/widget/commit/main"},
-		routeLFSBatch:  {http.MethodPost, "/acme/widget.git/info/lfs/objects/batch"},
-		routeLFSVerify: {http.MethodPost, "/acme/widget.git/info/lfs/verify"},
-		routeRefWrite:  {http.MethodPost, "/api/models/acme/widget/branch/dev"},
-		routeXetToken:  {http.MethodGet, "/api/models/acme/widget/xet-write-token/main"},
+		routeFile:         {http.MethodGet, "/acme/widget/resolve/main/a.txt"},
+		routeRepoInfo:     {http.MethodGet, "/api/models/acme/widget"},
+		routeRevision:     {http.MethodGet, "/api/models/acme/widget/revision/main"},
+		routeTree:         {http.MethodGet, "/api/models/acme/widget/tree/main"},
+		routePathsInfo:    {http.MethodPost, "/api/models/acme/widget/paths-info/main"},
+		routeRefs:         {http.MethodGet, "/api/models/acme/widget/refs"},
+		routeWhoami:       {http.MethodGet, "/api/whoami-v2"},
+		routeCreate:       {http.MethodPost, "/api/repos/create"},
+		routeValidateYAML: {http.MethodPost, "/api/validate-yaml"},
+		routePreupload:    {http.MethodPost, "/api/models/acme/widget/preupload/main"},
+		routeCommit:       {http.MethodPost, "/api/models/acme/widget/commit/main"},
+		routeLFSBatch:     {http.MethodPost, "/acme/widget.git/info/lfs/objects/batch"},
+		routeLFSVerify:    {http.MethodPost, "/acme/widget.git/info/lfs/verify"},
+		routeRefWrite:     {http.MethodPost, "/api/models/acme/widget/branch/dev"},
+		routeXetToken:     {http.MethodGet, "/api/models/acme/widget/xet-write-token/main"},
 	}
 	var skipped []routeKind
 	for kind := range routeKindCount {

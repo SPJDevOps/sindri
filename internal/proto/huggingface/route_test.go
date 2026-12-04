@@ -38,6 +38,7 @@ func TestParseRoute_ReadsEveryHubPathAndRefusesTheRest(t *testing.T) {
 		{"Refs", "hf/api/models/acme/w/refs", route{kind: routeRefs, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
 		{"RefsOfARootModel", "hf/api/models/gpt2/refs", route{kind: routeRefs, repo: "hf", hfKind: model.HFModels, id: "gpt2"}, true},
 		{"Whoami", "hf/api/whoami-v2", route{kind: routeWhoami, repo: "hf"}, true},
+		{"ValidateYAML", "hf/api/validate-yaml", route{kind: routeValidateYAML, repo: "hf"}, true},
 		{"Create", "hf/api/repos/create", route{kind: routeCreate, repo: "hf"}, true},
 		{"Preupload", "hf/api/models/acme/w/preupload/main", route{kind: routePreupload, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
 		{"Commit", "hf/api/models/acme/w/commit/main", route{kind: routeCommit, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
