@@ -154,6 +154,13 @@ Serve it with the block above and `MODEL=acme/smollm2`. The hosted `acme/` organ
 now claimed by that repository, so a proxy member of the virtual repository never answers for
 `acme/anything` ([dependency confusion](huggingface.md#hosted-organisations-and-dependency-confusion)).
 
+**Repeatable transfers.** Carrying a directory by hand works for one model. To bring models
+across regularly, with each request tied to an identity and approved before anything
+moves, use a transfer tool on the connected side. Fridr's
+[Bifröst](https://www.fridr.io/docs/bifrost) (commercial) is one: it fetches Hugging Face
+models, among other formats, and moves them across the gap. Sindri depends on no such tool.
+Whatever brings the directory across, the upload above puts it into Sindri.
+
 **Warm the proxy.** The first start of a model through the virtual repository fetches it from
 the Hub and keeps it. The block under "Serving a model" does this with
 `HuggingFaceTB/SmolLM2-135M-Instruct`. Run it once on a connected network, and from then on
