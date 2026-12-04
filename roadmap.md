@@ -841,7 +841,7 @@ publish is scanned, and promotion is refused above a severity.
 | 14, Nov 16–22 | Notifications ✅ | SIN-117, 112 | v1.6.0 ✅ |
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
 | 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
-| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111, 137; 139 ✅ | v1.10.0 ✅ |
+| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111, 137; 139 ✅; 142 | v1.10.0 ✅, v1.10.1 |
 | 18, Dec 21–Jan 10 | M15 Xet upload | SIN-136 | v1.11.0 |
 | 19, Jan 11–17 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
 
@@ -1687,8 +1687,9 @@ internet in any of them.
   `VLLM_CPU_KVCACHE_SPACE` on a cluster with no GPU. They reach the docs site with the next
   release.
 - **Follow-ups:**
-  - SIN-142: a proxy cache fill reconnects with a range request when the upstream stalls,
-    and possibly an upstream Hub token. Its acceptance is that full sharded run.
+  - SIN-142: a proxy cache fill reconnects with a range request when the upstream stalls.
+    Its acceptance is that full sharded run. Added to Sprint 17 on 2026-12-04 for v1.10.1,
+    which also publishes the page fixes. An upstream Hub token is out of its scope.
   - SIN-140 and SIN-141: LiteLLM and LM Studio. Both are unscheduled.
 
 CI on main and the release workflow passed on 96ce4fe, and v1.10.0 is published with
