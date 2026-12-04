@@ -278,6 +278,70 @@ func TestResumeUpload_UnknownID(t *testing.T) {
 	}
 }
 
+func TestGetRange_ReturnsOnlyTheRequestedBytes(t *testing.T) {
+	blobs := memstore.New()
+	store := cas.New(blobs)
+	payload := []byte("0123456789")
+	info, err := store.PutBytes(t.Context(), payload)
+	if err != nil {
+		t.Fatalf("PutBytes: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		offset int64
+		length int64
+		want   string
+	}{
+		{name: "middle", offset: 3, length: 4, want: "3456"},
+		{name: "open ended", offset: 7, length: -1, want: "789"},
+		{name: "past end clamps", offset: 8, length: 100, want: "89"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := store.GetRange(t.Context(), info.Digest, tc.offset, tc.length)
+			if err != nil {
+				t.Fatalf("GetRange: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			got, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("range = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetRange_RejectsInvalidRanges(t *testing.T) {
+	blobs := memstore.New()
+	store := cas.New(blobs)
+	payload := []byte("0123456789")
+	info, err := store.PutBytes(t.Context(), payload)
+	if err != nil {
+		t.Fatalf("PutBytes: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		offset int64
+		length int64
+	}{
+		{name: "negative offset", offset: -1, length: 2},
+		{name: "offset at end", offset: int64(len(payload)), length: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := store.GetRange(t.Context(), info.Digest, tc.offset, tc.length)
+			if !errors.Is(err, storage.ErrInvalidRange) {
+				t.Fatalf("GetRange error = %v, want %v", err, storage.ErrInvalidRange)
+			}
+		})
+	}
+}
+
 type countingReader struct {
 	io.Reader
 	n int
