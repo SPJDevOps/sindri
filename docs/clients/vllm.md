@@ -1,6 +1,7 @@
 # Serving models to vLLM from Sindri (air-gapped)
 
 <!-- commands checked by: scripts/vllm-gate.sh -->
+<!-- commands checked by: scripts/vllm-kind-gate.sh -->
 <!-- The gate runs every block below that sits between vllm markers exactly as written, -->
 <!-- in a Docker network with no route to the internet, and parses the Kubernetes YAML. -->
 
@@ -24,8 +25,10 @@ repos:
 Every example below is complete and runs as written against that setup, with Docker and a
 Sindri token in `SINDRI_TOKEN`. They use vLLM's CPU image and a 135-million-parameter model,
 so you can try them without a GPU. On a GPU host use `vllm/vllm-openai` instead, add
-`--gpus all --ipc=host`, and drop the CPU flags (`--dtype float32`, `--enforce-eager`,
+`--gpus all --ipc=host`, and drop the CPU flags (`--dtype`, `--enforce-eager`,
 `VLLM_CPU_KVCACHE_SPACE`, `--cap-add SYS_NICE` and `--security-opt seccomp=unconfined`).
+The same blocks run a real model: set `MODEL`, the `NAME` you upload it under, and
+`DTYPE=bfloat16`, which a 3-billion-parameter model needs to fit in 12 GB on CPU.
 
 ## What vLLM asks the server
 
@@ -55,6 +58,7 @@ read by `huggingface_hub` inside the container, so it goes in with `-e`:
 <!-- vllm:serve -->
 ```bash
 MODEL="${MODEL:-HuggingFaceTB/SmolLM2-135M-Instruct}"
+DTYPE="${DTYPE:-float32}"   # bfloat16 halves the memory a larger model needs on CPU
 VLLM_IMAGE="${VLLM_IMAGE:-vllm/vllm-openai-cpu:v0.34.0}"
 SINDRI_TOKEN="${SINDRI_TOKEN:?set SINDRI_TOKEN to a Sindri token with read access}"
 
@@ -70,7 +74,7 @@ docker run -d --name vllm \
   -e HF_TOKEN="$SINDRI_TOKEN" \
   -e VLLM_NO_USAGE_STATS=1 -e DO_NOT_TRACK=1 \
   -e VLLM_CPU_KVCACHE_SPACE=1 \
-  "$VLLM_IMAGE" "$MODEL" --dtype float32 --max-model-len 512 --enforce-eager
+  "$VLLM_IMAGE" "$MODEL" --dtype "$DTYPE" --max-model-len 512 --enforce-eager
 
 # The first start downloads the model through Sindri, which takes about a minute.
 # Wait up to 10 minutes. The parentheses run the wait in a subshell, so a failure
@@ -120,22 +124,30 @@ there whatever happens to the Hub, and you can put it through
 ```bash
 MODEL="${MODEL:-HuggingFaceTB/SmolLM2-135M-Instruct}"
 
-hf download "$MODEL" --local-dir ./model-dir
+# The files vLLM loads: configuration, tokenizer, chat template, weights. Many repositories
+# also carry ONNX, GGUF or PyTorch .bin copies of the same weights, which vLLM never reads.
+hf download "$MODEL" --local-dir ./model-dir \
+  --include "*.json" --include "*.txt" --include "*.jinja" --include "*.model" \
+  --include "*.tiktoken" --include "*.py" --include "*.safetensors"
 ```
 <!-- /vllm:download -->
 
 On the disconnected side, upload it. Upload goes to the hosted repository itself, not the
-virtual one, and needs `HF_HUB_DISABLE_XET=1` until Xet upload is served in v1.11.0:
+virtual one, and needs `HF_HUB_DISABLE_XET=1` until Xet upload is served in v1.11.0. It
+goes through the address in Sindri's `publicUrl`, such as your Ingress host, because
+Sindri's answers carry URLs built from it. Downloads have no such rule, so vLLM in a
+cluster can read through the Service address:
 
 <!-- vllm:upload -->
 ```bash
 SINDRI_TOKEN="${SINDRI_TOKEN:?set SINDRI_TOKEN to a Sindri token with write access}"
+NAME="${NAME:-acme/smollm2}"   # the name vLLM will ask for
 
 export HF_ENDPOINT=http://localhost:8080/huggingface/internal-models
 export HF_TOKEN="$SINDRI_TOKEN"
 export HF_HUB_DISABLE_XET=1
 
-hf upload acme/smollm2 ./model-dir --quiet
+hf upload "$NAME" ./model-dir --quiet
 ```
 <!-- /vllm:upload -->
 
@@ -143,13 +155,29 @@ Serve it with the block above and `MODEL=acme/smollm2`. The hosted `acme/` organ
 now claimed by that repository, so a proxy member of the virtual repository never answers for
 `acme/anything` ([dependency confusion](huggingface.md#hosted-organisations-and-dependency-confusion)).
 
+**Repeatable transfers.** Carrying a directory by hand works for one model. To bring models
+across regularly, with each request tied to an identity and approved before anything
+moves, use a transfer tool on the connected side. Fridr's
+[Bifröst](https://www.fridr.io/docs/bifrost) (commercial) is one: it fetches Hugging Face
+models, among other formats, and moves them across the gap. Sindri depends on no such tool.
+Whatever brings the directory across, the upload above puts it into Sindri.
+
 **Warm the proxy.** The first start of a model through the virtual repository fetches it from
 the Hub and keeps it. The block under "Serving a model" does this with
 `HuggingFaceTB/SmolLM2-135M-Instruct`. Run it once on a connected network, and from then on
 the model comes from Sindri's cache. A cached file is checked against the Hub's hash as it
 streams in and is never cached if it does not match. Start the model once for every revision
-you need, or use `hf download` against the proxy, which fetches the same files without
-starting vLLM:
+you need.
+
+To warm the proxy without starting vLLM, download the **whole** repository through it, as in
+`HF_ENDPOINT=http://localhost:8080/huggingface/models hf download <model>`, not a subset.
+Besides configuration and weights, vLLM reads files such as `README.md` and
+`.gitattributes`. Once the upstream is gone, a request for a file the cache lacks makes
+Sindri try the Hub and answer `502`. vLLM carries on without the file, but the attempt is
+what an air-gapped network's logs show.
+
+The script below does something else: it seeds a vLLM cache straight from Sindri, with
+only the files vLLM loads:
 
 <!-- vllm:preseed -->
 ```python
@@ -176,11 +204,10 @@ The same script seeds a volume that vLLM mounts, which is what the init containe
 A cache seeded by commit id is found by vLLM only when it is started with that id as
 `--revision`: without it vLLM looks for the branch `main` in the cache, which a download by
 commit id does not write.
-It asks for the files vLLM loads for most models. A model with other file types, such as `.bin` weights, needs
-its patterns added. A proxy holds only what was fetched through it, and vLLM
-fetches the weights as `.safetensors` and never the `onnx/` copies, so a request for every file of a
-model can fail with `502` against a proxy that is cut off. After the proxy's `ttl`, Sindri re-checks a branch name against the Hub, and serves its cached
-answer if the Hub is unreachable. A commit id is never re-checked.
+It asks for the files vLLM loads for most models. A model with other file types, such as
+`.bin` weights, needs its patterns added. After the proxy's `ttl`, Sindri re-checks a branch
+name against the Hub, and serves its cached answer if the Hub is unreachable. A commit id is
+never re-checked.
 
 **Warm cache, no server.** A cache seeded by either route can be copied to hosts that have no
 route to Sindri either. Mount it and set `HF_HUB_OFFLINE=1`:
@@ -188,6 +215,7 @@ route to Sindri either. Mount it and set `HF_HUB_OFFLINE=1`:
 <!-- vllm:offline -->
 ```bash
 MODEL="${MODEL:-HuggingFaceTB/SmolLM2-135M-Instruct}"
+DTYPE="${DTYPE:-float32}"   # bfloat16 halves the memory a larger model needs on CPU
 VLLM_IMAGE="${VLLM_IMAGE:-vllm/vllm-openai-cpu:v0.34.0}"
 
 docker rm -f vllm >/dev/null 2>&1 || true
@@ -198,7 +226,7 @@ docker run -d --name vllm \
   -e HF_HUB_OFFLINE=1 \
   -e VLLM_NO_USAGE_STATS=1 -e DO_NOT_TRACK=1 \
   -e VLLM_CPU_KVCACHE_SPACE=1 \
-  "$VLLM_IMAGE" "$MODEL" --dtype float32 --max-model-len 512 --enforce-eager
+  "$VLLM_IMAGE" "$MODEL" --dtype "$DTYPE" --max-model-len 512 --enforce-eager
 
 # Wait up to 10 minutes. The parentheses run the wait in a subshell, so a failure
 # stops here without closing your terminal.
@@ -331,6 +359,11 @@ the Secret with `kubectl create secret generic sindri-token --from-literal=token
 drop it from the file. The init container finishes in seconds once the PVC holds the
 revision.
 
+On a cluster with no GPU, use `vllm/vllm-openai-cpu` for both containers, remove the
+`nvidia.com/gpu` limit, and set `VLLM_CPU_KVCACHE_SPACE` (in GiB) on the `vllm` container.
+Without it, CPU vLLM sizes its KV cache at about 90% of the node's memory and fails to start
+when anything else runs there.
+
 ### Keeping vLLM on Sindri
 
 Offline settings fail closed only as long as the process obeys them. A NetworkPolicy makes the
@@ -406,6 +439,40 @@ use `approval` gates and evidence attached by other means (see
 Pin production to a commit with `--revision`. Then a model that is uploaded under the same
 name later changes nothing a running service reads.
 
+## What has been verified
+
+Each run below wiped vLLM's local model cache first, so every byte vLLM loaded came from
+Sindri, not from an earlier download. vLLM had no route to the internet in any of them.
+
+**A team's Sindri on its own network.** A Sindri behind a TLS reverse proxy, reached by its
+internal DNS name. vLLM ran on a Docker network whose only way out was to that server:
+huggingface.co, stats.vllm.ai and any other address were unreachable. The model was
+Qwen2.5-3B-Instruct, which the Hub ships as `model.safetensors.index.json` and two shards,
+5.8 GB in all. vLLM 0.34.0, CPU image, `bfloat16`.
+
+| Step | Time | Sindri's peak memory |
+|---|---|---|
+| `hf upload` into the hosted repository | 409 s | 81 MiB |
+| vLLM serves the uploaded model, empty cache to healthy | 414 s | 88 MiB |
+| vLLM serves the model through the proxy, first fetch from the Hub | 844 s | 54 MiB |
+| The same, with Sindri's upstream cut, empty vLLM cache | 438 s | 44 MiB |
+
+With the upstream cut, a model Sindri had not cached answered `502`, and the cached one
+served without error.
+
+**Kubernetes.** On kind with Calico, which enforces NetworkPolicy, and Sindri installed from
+the [Helm chart](../deploy/helm.md), the blocks of this page ran as written:
+
+- the download and upload put the model into the hosted repository;
+- the NetworkPolicy left a vLLM pod able to reach Sindri and nothing else, while a pod it
+  does not select could reach huggingface.co;
+- the Deployment's init container filled an empty PVC from Sindri, and vLLM served a
+  completion offline;
+- a replacement Pod on the same PVC served again.
+
+The only changes were for a cluster with no GPU: the CPU image, no GPU limit, and
+`VLLM_CPU_KVCACHE_SPACE`. `scripts/vllm-kind-gate.sh` repeats this run.
+
 ## Troubleshooting
 
 Check what Sindri answers for the model, with the token vLLM uses:
@@ -429,6 +496,9 @@ curl -sf -H "Authorization: Bearer $SINDRI_TOKEN" \
 - **The server tries `huggingface.co` anyway.** `HF_ENDPOINT` was not set in the process that
   imports `huggingface_hub`. In Python, set `os.environ` before the import. In a container,
   use `-e`, not a shell variable that is not exported.
+- **`Invalid HF URI: ... Unrecognized host` from `hf upload`.** The upload went to an
+  address other than Sindri's `publicUrl`, a port-forward for example. Set `HF_ENDPOINT` to
+  `<publicUrl>/huggingface/<repository>`.
 - **A long wait on an air-gapped start.** vLLM is retrying a host it cannot reach, usually
   `stats.vllm.ai`. Set `VLLM_NO_USAGE_STATS=1`.
 - **`Connection refused` to Sindri from the container.** `host.docker.internal` reaches a
