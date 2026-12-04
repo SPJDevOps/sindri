@@ -841,7 +841,7 @@ publish is scanned, and promotion is refused above a severity.
 | 14, Nov 16–22 | Notifications ✅ | SIN-117, 112 | v1.6.0 ✅ |
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
 | 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
-| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111 | v1.10.0 |
+| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111, 137; 139 | v1.10.0 ✅ |
 | 18, Dec 21–Jan 10 | M15 Xet upload | SIN-136 | v1.11.0 |
 | 19, Jan 11–17 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
 
@@ -1616,6 +1616,67 @@ CI on main and the release workflow passed on 7992a98, and v1.9.0 is published w
 binaries, the 1.9.0 and 1.9.0-trivy images (amd64 and arm64), the 1.9.0 chart, and the docs
 site, which now has the signatures page.
 
+### v1.10.0 — Hugging Face as the fourth protocol ✅
+
+**Goal.** M15 without Xet upload: models and datasets behind `HF_ENDPOINT`, in hosted,
+proxy, and virtual repositories, with hosted names that a proxy cannot shadow, and proof
+that vLLM serves models from Sindri, air-gapped included. Five PRs: #99, #100, #101, #102,
+#103.
+
+**Scope.**
+- [x] Protocol presenters in the UI, so a fourth protocol adds no template branches (SIN-111)
+- [x] ADR 37: the Hub routes, one commit per lifecycle subject, mutable refs, and Xet as an
+  upload transfer only, from a client spike (SIN-129)
+- [x] Downloads through `huggingface_hub`, `transformers` and `datasets`, from hosted, proxy
+  (huggingface.co) and virtual repositories. One hosted name claims its whole organisation.
+  Proxied bytes are verified and filled single-flight, and gated or private upstreams are
+  opt-in per repository with `allowGated` (SIN-47)
+- [x] Upload over LFS: `create_repo`, `upload_file`, `upload_folder`, `create_commit`,
+  branches and tags. Signed byte routes stage hash-checked bytes and only the authorized
+  commit places them, the second rule 7 exception (SIN-130)
+- [x] Multi-GB files through upload, the proxy cache and garbage collection. S3 part sizes
+  follow the object's size, which removes an ~84 GB ceiling and fixes S3 uploads over 5 GiB
+  for every protocol (SIN-131)
+- [x] `scripts/huggingface-gate.sh`, `docs/clients/huggingface.md` with runnable Python
+  examples, and a quickstart example (SIN-132)
+- [x] vLLM serves models from Sindri with only `HF_ENDPOINT` and `HF_TOKEN` set: a proxied
+  model after the upstream is cut, a carried and uploaded model, and a warm offline cache.
+  `scripts/vllm-gate.sh` and `docs/clients/vllm.md`, which the gate runs unchanged
+  (SIN-137)
+
+**Out of scope.** Xet upload, so 2.x clients upload with `HF_HUB_DISABLE_XET=1` until
+v1.11.0 (SIN-136). Spaces.
+
+**Gate.**
+```bash
+make ci
+make test-integration
+make docs
+scripts/huggingface-gate.sh   # real huggingface.co; HF_GATE_LARGE_GIB=3 adds a multi-GB round trip
+scripts/vllm-gate.sh          # manual: CPU vLLM on a network with no route out but Sindri
+git tag v1.10.0 && git push origin v1.10.0   # the release workflow is green
+```
+
+**Gate run, 2026-12-03 and 2026-12-04.** Each PR passed `make ci`, `make test-integration`,
+and `make docs` before review, and had an Opus review whose findings were fixed with tests.
+`scripts/huggingface-gate.sh` passed with `huggingface_hub` 2.5.0, `transformers` 5.25.1
+and `datasets` 5.2.0, without `HF_HUB_DISABLE_XET` for downloads, and with a 3 GiB round
+trip. A 5 GiB single LFS PUT into MinIO peaked at 65 MiB RSS. `scripts/vllm-gate.sh` passed
+all three cases with vLLM 0.34.0 on CPU. The findings that mattered: an OCI blob route that
+served digests placed in non-OCI repositories (it predated M15), a batch that could mint
+millions of signed URLs, a hosted commit changeable through DELETE, `/api/v1` bypassing
+`allowGated`, and `POST api/validate-yaml` missing, which made `hf upload` of any model with
+a model card fail.
+
+Known limits: a proxy's `refs` answers `main` only. The vLLM gate has run on macOS with
+Docker Desktop only, with one 135M-parameter model on CPU; a real sharded model end to end
+and the page's Kubernetes manifests on a cluster are SIN-139. GPU images and gated models
+through a proxy are not yet verified.
+
+CI on main and the release workflow passed on 96ce4fe, and v1.10.0 is published with
+binaries, the 1.10.0 and 1.10.0-trivy images (amd64 and arm64), the 1.10.0 chart, and the
+docs site, which now has the Hugging Face and vLLM pages.
+
 ---
 
 ### Later
@@ -1642,7 +1703,7 @@ of work, ships as v1.11.0 in Sprint 18 (Dec 21–Jan 10, one three-week sprint, 
 high availability, which moves to Sprint 19 (Jan 11–17) as v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
 admission webhook (SIN-40) follows M13.
 
-**M15, Hugging Face as the fourth protocol.** Committed on 2026-11-16: the Hub download
+**M15, Hugging Face as the fourth protocol.** Shipped in v1.10.0 apart from Xet upload, which follows in v1.11.0 (SIN-136). Committed on 2026-11-16: the Hub download
 protocol for models and datasets behind `HF_ENDPOINT`, hosted, proxy, and virtual, proxying
 huggingface.co with hosted names that proxies cannot shadow. An organisation can then keep
 models on its own infrastructure, air-gapped included, behind the same lifecycle gates and
