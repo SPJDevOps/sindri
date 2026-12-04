@@ -1,6 +1,7 @@
 # Serving models to vLLM from Sindri (air-gapped)
 
-<!-- commands checked by: scripts/vllm-gate.sh, and on kind by scripts/vllm-kind-gate.sh -->
+<!-- commands checked by: scripts/vllm-gate.sh -->
+<!-- commands checked by: scripts/vllm-kind-gate.sh -->
 <!-- The gate runs every block below that sits between vllm markers exactly as written, -->
 <!-- in a Docker network with no route to the internet, and parses the Kubernetes YAML. -->
 
