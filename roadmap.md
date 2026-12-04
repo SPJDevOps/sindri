@@ -841,7 +841,7 @@ publish is scanned, and promotion is refused above a severity.
 | 14, Nov 16–22 | Notifications ✅ | SIN-117, 112 | v1.6.0 ✅ |
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
 | 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
-| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111, 137; 139 | v1.10.0 ✅ |
+| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111, 137; 139 ✅ | v1.10.0 ✅ |
 | 18, Dec 21–Jan 10 | M15 Xet upload | SIN-136 | v1.11.0 |
 | 19, Jan 11–17 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
 
@@ -1668,10 +1668,28 @@ millions of signed URLs, a hosted commit changeable through DELETE, `/api/v1` by
 `allowGated`, and `POST api/validate-yaml` missing, which made `hf upload` of any model with
 a model card fail.
 
-Known limits: a proxy's `refs` answers `main` only. The vLLM gate has run on macOS with
-Docker Desktop only, with one 135M-parameter model on CPU; a real sharded model end to end
-and the page's Kubernetes manifests on a cluster are SIN-139. GPU images and gated models
-through a proxy are not yet verified.
+Known limits: a proxy's `refs` answers `main` only. GPU images and gated models through a
+proxy are not yet verified.
+
+**After the release: SIN-139 ✅ (PR #106, 2026-12-04).** The vLLM page is now proven beyond
+the toy model. Every run wiped vLLM's local cache first, and vLLM had no route to the
+internet in any of them.
+- **A team's own server:** a Sindri behind a TLS reverse proxy on the LAN, reached by its
+  internal DNS name. Qwen2.5-3B-Instruct (two shards and an index, 5.8 GB) was uploaded in
+  409 s and served from an empty vLLM cache in 414 s. It was also served through the proxy,
+  including after Sindri's upstream was cut, and Sindri stayed under 90 MiB RSS throughout.
+- **Kubernetes:** `scripts/vllm-kind-gate.sh` (kind, Calico, Sindri from the Helm chart)
+  runs the page's NetworkPolicy and Deployment as written, apart from the CPU-only changes.
+- **Opt-in sharded run:** `VLLM_GATE_SHARDED_MODEL` adds a sharded model to
+  `scripts/vllm-gate.sh`. Its last step has not passed end to end, because huggingface.co
+  throttled the long downloads.
+- **Page fixes:** upload through `publicUrl`, warm a proxy with the whole repository, and
+  `VLLM_CPU_KVCACHE_SPACE` on a cluster with no GPU. They reach the docs site with the next
+  release.
+- **Follow-ups:**
+  - SIN-142: a proxy cache fill reconnects with a range request when the upstream stalls,
+    and possibly an upstream Hub token. Its acceptance is that full sharded run.
+  - SIN-140 and SIN-141: LiteLLM and LM Studio. Both are unscheduled.
 
 CI on main and the release workflow passed on 96ce4fe, and v1.10.0 is published with
 binaries, the 1.10.0 and 1.10.0-trivy images (amd64 and arm64), the 1.10.0 chart, and the
