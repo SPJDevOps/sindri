@@ -46,12 +46,24 @@ test:
 ## test-integration: Run tests tagged `integration` (needs Docker for testcontainers).
 .PHONY: test-integration
 test-integration:
-	go test -race -count=1 -tags=integration -timeout=20m ./...
+	go test -race -count=1 -tags=integration -timeout=20m -coverprofile=coverage-integration.out ./...
 
 ## cover: Run tests and write an HTML coverage report.
 .PHONY: cover
 cover:
 	go test -count=1 -coverprofile=coverage.out ./...
+	python3 scripts/coverage_gate.py coverage.out --aggregate=0
+	go tool cover -html=coverage.out -o coverage.html
+	@echo "report: coverage.html"
+
+## coverage-gate: Fail unless aggregate statement coverage reaches 64 percent.
+.PHONY: coverage-gate
+coverage-gate:
+	python3 scripts/coverage_gate.py coverage.out coverage-integration.out --aggregate=64 --exclude=github.com/spj/sindri/internal/db --output=coverage.merged.out
+
+## cover-html: Write HTML coverage from an existing coverage profile.
+.PHONY: cover-html
+cover-html:
 	go tool cover -html=coverage.out -o coverage.html
 	@echo "report: coverage.html"
 
