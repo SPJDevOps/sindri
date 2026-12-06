@@ -1,0 +1,32 @@
+name: Set up Go with a per-job cache
+description: >
+  actions/setup-go with a module and build cache keyed by job. setup-go's own
+  cache uses one key for every job, so whichever job finished first saved it
+  and the rest restored a build cache for a different build: the integration
+  job recompiled everything with -race and the integration tag on every run.
+inputs:
+  go-version:
+    description: Go version to install.
+    required: true
+  cache-key:
+    description: >
+      What this job compiles, for example `unit` or `integration-2`. Jobs that
+      build the same thing may share one; jobs that do not should not.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version: ${{ inputs.go-version }}
+        cache: false
+    # Keyed by go.sum, so a cache is saved once per dependency set rather than
+    # once per commit; the dependencies are most of what it saves compiling.
+    - uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.go-version }}-${{ inputs.cache-key }}-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.go-version }}-${{ inputs.cache-key }}-

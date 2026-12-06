@@ -77,7 +77,11 @@ blob store, and the identity provider. The stub provider is `internal/auth/oidct
 only under the `integration` tag and starts real Postgres and real MinIO through
 testcontainers. Prefer `testsupport.MigratedDB(t)`, a fresh migrated database on one
 container shared by the test binary, or `DatabaseURL(t)` when `serve` migrates;
-`StartPostgres` costs a container per test. Container images are pinned there; MinIO
+`StartPostgres` costs a container per test. `MigratedDB` clones a template migrated
+once per binary; `TemplateDB(t, name, tracer, build)` does the same for a template
+that `build` fills, for fixtures too slow to write per test (the UI's large seed).
+CI splits the integration packages across four jobs (`scripts/integration_shard.py`,
+ADR 38); every package lands in one, so a new one needs no listing. Container images are pinned there; MinIO
 comes from `bitnamilegacy/minio` because neither Docker Hub nor `quay.io` serves MinIO's
 own images to anonymous pulls any more. See ADR 11 before changing that pin.
 
