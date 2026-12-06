@@ -127,6 +127,10 @@ type fixtureOptions struct {
 	logs io.Writer
 	// noPublicURL leaves publicUrl unset.
 	noPublicURL bool
+	// stallFloor and stallWindow replace a fill's stall rule, so a test can stall
+	// an upstream in a fraction of a second.
+	stallFloor  int64
+	stallWindow time.Duration
 }
 
 // countingStore counts the whole-blob reads of a store, by digest.
@@ -180,15 +184,22 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 	store := cas.New(blobs, cas.WithReserver(db.NewBlobReserver(database, "memory")))
 	reg := registry.New(database, store, "memory")
 	clock := &fakeClock{t: time.Now()}
+	remoteLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if opts.logs != nil {
+		remoteLogger = slog.New(slog.NewTextHandler(opts.logs, nil))
+	}
 	rem := remote.New(remote.Options{
 		Registry:    reg,
-		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:      remoteLogger,
 		Credentials: remote.StaticCredentials{"hub-cred": {Token: hubToken}},
 		HFRedirects: opts.redirects,
 		Now:         clock.Now,
 		Timeout:     10 * time.Second,
 
-		HFFollowerWait: opts.followerWait,
+		HFFollowerWait:     opts.followerWait,
+		HFStallFloor:       opts.stallFloor,
+		HFStallWindow:      opts.stallWindow,
+		HFReconnectBackoff: time.Millisecond,
 	})
 	resolver := resolve.New(reg, rem)
 	lc := lifecycle.New(database)
@@ -375,8 +386,15 @@ type hubStub struct {
 
 	// corrupt names a file path the CDN serves with its first byte changed.
 	corrupt string
-	// cut names a file path the CDN serves half of and then drops.
+	// cut names a file path the CDN serves half of and then drops, every time.
 	cut string
+	// cutFirst is cut for the first CDN answer only.
+	cutFirst string
+	// slowFirst, when positive, makes the first CDN answer send that many bytes
+	// and then trickle, as the Hub's CDN did in SIN-139.
+	slowFirst int
+	// ignoreRange makes the CDN answer 200 with the whole file whatever Range says.
+	ignoreRange bool
 	// delay slows every CDN answer, so concurrent requests overlap.
 	delay time.Duration
 	// delayFirst slows only the first CDN answer, so a slow leader can be
@@ -619,6 +637,27 @@ func (h *hubStub) snapshot() []*hubRepo {
 	return out
 }
 
+// trickle answers the whole body, sending fast bytes at full speed and the rest
+// at about 12 KiB/s until the client hangs up.
+func trickle(w http.ResponseWriter, r *http.Request, body []byte, fast int) {
+	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+	fl := w.(http.Flusher)
+	fast = min(fast, len(body))
+	_, _ = w.Write(body[:fast])
+	fl.Flush()
+	for off := fast; off < len(body); off += 256 {
+		if _, err := w.Write(body[off:min(off+256, len(body))]); err != nil {
+			return
+		}
+		fl.Flush()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 func (h *hubStub) serveCDN(w http.ResponseWriter, r *http.Request) {
 	h.record("cdn", r)
 	h.mu.Lock()
@@ -626,8 +665,19 @@ func (h *hubStub) serveCDN(w http.ResponseWriter, r *http.Request) {
 		h.ranges = append(h.ranges, rg)
 	}
 	delay, corrupt, cut := h.delay, h.corrupt, h.cut
-	if h.delayFirst > 0 && h.cdnServed == 0 {
+	first := h.cdnServed == 0
+	if h.delayFirst > 0 && first {
 		delay = h.delayFirst
+	}
+	if first && h.cutFirst != "" {
+		cut = h.cutFirst
+	}
+	slow := 0
+	if first {
+		slow = h.slowFirst
+	}
+	if h.ignoreRange {
+		r.Header.Del("Range")
 	}
 	h.cdnServed++
 	h.mu.Unlock()
@@ -649,6 +699,10 @@ func (h *hubStub) serveCDN(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write(body[:len(body)/2])
 				w.(http.Flusher).Flush()
 				panic(http.ErrAbortHandler)
+			}
+			if slow > 0 {
+				trickle(w, r, body, slow)
+				return
 			}
 			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 			return

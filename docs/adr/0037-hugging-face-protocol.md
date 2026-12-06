@@ -931,6 +931,49 @@ Made while building hosted upload (PR 4 of M15, 2026-12-03).
   package row, which is the claim. Bytes stay for the collector. After the release the id can be
   created again.
 
+Made for SIN-142 (v1.10.1, 2026-12-06), after the SIN-139 sharded run stalled.
+
+- **Decision 13, a cache fill resumes.** In SIN-139 the Hub's CDN slowed one fill's connection to
+  65 KB/s while a fresh connection to the same file ran at 5.7 MB/s. A fill now drops a connection
+  and asks again from the byte received when:
+  - throughput stays under a floor for a window of time spent waiting on upstream (1 MiB/s for
+    30 s). The time the consumer spends elsewhere is not counted, so a slow client's
+    backpressure is never a stall;
+  - the connection is silent for the stream timeout;
+  - the connection breaks;
+  - the connection ends before the tree's size.
+
+  How a resume works:
+  - Each resume is a new request to `resolve`, because signed CDN URLs expire, with
+    `Range: bytes=<received>-`.
+  - A `206` must carry exactly `bytes <received>-<size-1>/<size>`. Its commit and
+    `X-Linked-ETag` are held to the tree as on the first answer. A mismatch ends the fill and
+    is not retried.
+  - A `200` means the upstream ignored the range. The fill then starts again from byte zero
+    upstream, and the bytes already received are read past, not appended twice.
+
+  Bytes delivered and staged form one stream into one staging upload, so the whole-file hash
+  still decides what is cached, and a client streaming the fill sees no break.
+
+  Limits:
+  - There are eight reconnects per fill. A failed open waits 1 s, doubling to 30 s.
+  - Once the reconnects are spent, a stall keeps its slow connection, since slowness is
+    never a failure. A broken connection fails the fill, as before.
+  - The limits are fixed defaults in `remote.Options`, not operator settings.
+
+  Each reconnect is logged with the request id, file, offset, reason and measured rate, and
+  never a URL.
+
+  Rejected:
+  - *Parallel ranges of one file.* They would be faster on a CDN that throttles per
+    connection. But they need several staging objects stitched together, or ordered
+    buffering in memory, for a problem that one fresh connection already solves. This can
+    come later.
+  - *A fixed rate limit or a whole-file deadline.* Either would fail a slow mirror that
+    works.
+  - *An upstream Hub token for higher limits.* It is a separate lever, and it overlaps with
+    gated models through a proxy (decision 8). It is out of SIN-142's scope.
+
 ## Consequences
 
 - Hugging Face needs one new adapter, `internal/proto/huggingface`, on the existing resolution,

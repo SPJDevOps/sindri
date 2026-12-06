@@ -174,6 +174,11 @@ type Client struct {
 	// hfFollowerWait is how long a reader waits for another request's fill of
 	// the same file before it fetches the file itself.
 	hfFollowerWait time.Duration
+	// The reconnect rule of a Hugging Face fill (SIN-142); see the Options.
+	hfStallFloor       int64
+	hfStallWindow      time.Duration
+	hfMaxReconnects    int
+	hfReconnectBackoff time.Duration
 	// hfRevisions and hfTrees hold decoded documents by the digest of their
 	// stored blob, so a file request does not decode a whole tree. Bounded in bytes.
 	hfRevisions *sizedLRU[model.HFRevision]
@@ -212,6 +217,19 @@ type Options struct {
 	// request leads, before it streams the file from upstream itself, verified and
 	// uncached (ADR 37 decision 13). Zero means five seconds.
 	HFFollowerWait time.Duration
+	// HFStallFloor and HFStallWindow are when a Hugging Face fill counts its
+	// upstream connection as stalled: under the floor, in bytes per second, for a
+	// window of waiting on upstream. A stalled connection is dropped and the file
+	// asked for again from the byte received (SIN-142). Zero means 1 MiB/s and 30
+	// seconds. Fixed defaults, not an operator setting; tests lower them.
+	HFStallFloor  int64
+	HFStallWindow time.Duration
+	// HFMaxReconnects bounds the reconnects of one fill; zero means 8. Once they
+	// are spent a stalled connection is kept, and a broken one fails the fill.
+	HFMaxReconnects int
+	// HFReconnectBackoff is the first wait after a reconnect that failed to
+	// open, doubled for each one after; zero means a second.
+	HFReconnectBackoff time.Duration
 	// HFIndexBytes bounds the decoded revision documents and file trees kept in
 	// memory, each kind getting half. Zero means 128 MiB.
 	HFIndexBytes int64
@@ -252,6 +270,18 @@ func New(opts Options) *Client {
 	if opts.HFFollowerWait <= 0 {
 		opts.HFFollowerWait = 5 * time.Second
 	}
+	if opts.HFStallFloor <= 0 {
+		opts.HFStallFloor = defaultHFStallFloor
+	}
+	if opts.HFStallWindow <= 0 {
+		opts.HFStallWindow = defaultHFStallWindow
+	}
+	if opts.HFMaxReconnects <= 0 {
+		opts.HFMaxReconnects = defaultHFMaxReconnects
+	}
+	if opts.HFReconnectBackoff <= 0 {
+		opts.HFReconnectBackoff = defaultHFReconnectBackoff
+	}
 	if opts.HFIndexBytes <= 0 {
 		opts.HFIndexBytes = 128 << 20
 	}
@@ -273,8 +303,13 @@ func New(opts Options) *Client {
 		hfFills:         make(map[string]*hfFill),
 		hfRedirects:     opts.HFRedirects,
 		hfFollowerWait:  opts.HFFollowerWait,
-		hfRevisions:     newSizedLRU[model.HFRevision](opts.HFIndexBytes / 2),
-		hfTrees:         newSizedLRU[[]model.HFEntry](opts.HFIndexBytes / 2),
+
+		hfStallFloor:       opts.HFStallFloor,
+		hfStallWindow:      opts.HFStallWindow,
+		hfMaxReconnects:    opts.HFMaxReconnects,
+		hfReconnectBackoff: opts.HFReconnectBackoff,
+		hfRevisions:        newSizedLRU[model.HFRevision](opts.HFIndexBytes / 2),
+		hfTrees:            newSizedLRU[[]model.HFEntry](opts.HFIndexBytes / 2),
 	}
 }
 

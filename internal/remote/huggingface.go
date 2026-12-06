@@ -616,32 +616,14 @@ func (c *Client) startHFFill(ctx context.Context, repoName string, kind model.HF
 		return nil, fmt.Errorf("encoding cached file metadata: %w", err)
 	}
 
-	var hops hfHops
-	resp, streamCtx, cancel, idle, err := c.openStream(ctx, upstreamRequest{
-		method: http.MethodGet,
-		url:    hfResolveURL(remote.UpstreamURL, kind, id, commit, entry.Path),
-		remote: remote, repo: repoName,
-		client: c.hfClient(remote, &hops),
-		header: http.Header{"Accept-Encoding": {"identity"}},
-	})
+	stream, err := c.openHFFill(ctx, repoName, remote, hfResolveURL(remote.UpstreamURL, kind, id, commit, entry.Path), commit, entry)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		herr := hfStatusError(resp)
-		_ = resp.Body.Close()
-		idle.Stop()
-		cancel()
-		return nil, c.refusal(ctx, repoName, resp.StatusCode, herr)
-	}
-	if err := checkHFResponse(resp, commit, entry, hops); err != nil {
-		_ = resp.Body.Close()
-		idle.Stop()
-		cancel()
-		c.log.WarnContext(ctx, "huggingface file response refused", slog.String("repository", repoName), slog.Any("error", err))
-		return nil, err
-	}
-	body := c.newVerifyingBody(streamCtx, repoName, remote, resp, cancel, idle, want, func(ctx context.Context, info storage.BlobInfo) error {
+	// The resuming stream owns the connections and their idle timers; the body
+	// above it hashes, stages and verifies one unbroken stream.
+	resp := &http.Response{Body: stream, ContentLength: entry.Size}
+	body := c.newVerifyingBody(ctx, repoName, remote, resp, func() {}, nil, want, func(ctx context.Context, info storage.BlobInfo) error {
 		_, err := c.reg.PlaceCachedFile(ctx, registry.PlaceCachedFileParams{
 			Repo: repoName, Package: kind.Package(id), Version: commit, Filename: entry.Path,
 			MediaType: hfMediaType, Metadata: meta, Blob: info,
@@ -655,7 +637,9 @@ func (c *Client) startHFFill(ctx context.Context, repoName string, kind model.HF
 }
 
 // checkHFResponse holds the headers of a file answer to what the tree said.
-func checkHFResponse(resp *http.Response, commit string, entry model.HFEntry, hops hfHops) error {
+// length is the Content-Length the answer must carry when it carries one: the
+// file's size, or the rest of it for a range.
+func checkHFResponse(resp *http.Response, commit string, entry model.HFEntry, hops hfHops, length int64) error {
 	if err := hops.checkCommit(commit); err != nil {
 		return err
 	}
@@ -663,8 +647,8 @@ func checkHFResponse(resp *http.Response, commit string, entry model.HFEntry, ho
 		return fmt.Errorf("%w: X-Repo-Commit is not the requested commit", ErrUpstreamUnavailable)
 	}
 	linked := hops.linked
-	if resp.ContentLength >= 0 && resp.ContentLength != entry.Size {
-		return fmt.Errorf("%w: upstream promised %d bytes, the tree says %d", ErrUpstreamUnavailable, resp.ContentLength, entry.Size)
+	if resp.ContentLength >= 0 && resp.ContentLength != length {
+		return fmt.Errorf("%w: upstream promised %d bytes, the tree says %d", ErrUpstreamUnavailable, resp.ContentLength, length)
 	}
 	if linked == "" {
 		return nil
