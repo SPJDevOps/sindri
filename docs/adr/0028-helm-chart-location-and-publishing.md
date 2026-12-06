@@ -72,3 +72,16 @@ Service.
   template would be a second configuration parser, which CLAUDE.md rules out.
 - **A `replicaCount` value that defaults to 1.** A value invites being changed, and the
   failure it causes, a chunked push that breaks intermittently, would be hard to diagnose.
+
+## Addendum, 2026-12-06: Artifact Hub
+
+The chart is listed on Artifact Hub, registered as `oci://ghcr.io/spjdevops/charts/sindri`.
+Artifact Hub wants an OCI URL that names one chart, so a namespace such as
+`oci://ghcr.io/spjdevops/charts/` indexes nothing. Each release pushes
+`charts/sindri/artifacthub-repo.yml` to the tag `artifacthub.io` beside the chart versions.
+That file holds the Artifact Hub repository ID, which earns the Verified Publisher badge.
+`.helmignore` keeps the file out of the chart itself. The `artifacthub.io/images`
+annotation names the image and its `-trivy` variant, so Artifact Hub scans exactly what the
+chart deploys. The release workflow sets those tags along with the version.
+Rejected: a separate GitHub Pages chart repository with `index.yaml`. That would be a second
+place to publish the chart, kept only to suit the listing.

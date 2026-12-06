@@ -3,6 +3,7 @@
 [![CI](https://github.com/SPJDevOps/sindri/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/SPJDevOps/sindri/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SPJDevOps/sindri)](https://github.com/SPJDevOps/sindri/releases)
 [![License](https://img.shields.io/github/license/SPJDevOps/sindri)](LICENSE)
+[![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/sindri)](https://artifacthub.io/packages/search?repo=sindri)
 
 One registry for container images, Python packages, and npm packages, in a single Go
 binary that also runs fully air-gapped.

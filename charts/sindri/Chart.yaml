@@ -1,11 +1,35 @@
 apiVersion: v2
 name: sindri
-description: A registry for container images, Python packages, and npm packages, running as one replica.
+description: A registry for container images, Python and npm packages, and Hugging Face models, running as one replica.
 type: application
-# The release workflow sets both to the release tag when it packages the chart
-# (ADR 28). 0.0.0-dev never reaches the registry.
+# The release workflow sets every 0.0.0-dev in this file, the image annotation
+# included, to the release tag when it packages the chart (ADR 28). 0.0.0-dev
+# never reaches the registry.
 version: 0.0.0-dev
 appVersion: 0.0.0-dev
 home: https://spjdevops.github.io/sindri/
+icon: https://raw.githubusercontent.com/SPJDevOps/sindri/main/web/static/favicon.svg
 sources:
   - https://github.com/SPJDevOps/sindri
+keywords:
+  - registry
+  - oci
+  - pypi
+  - npm
+  - huggingface
+  - supply-chain
+  - air-gapped
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: integration-delivery
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://spjdevops.github.io/sindri/
+    - name: support
+      url: https://github.com/SPJDevOps/sindri/issues
+  # Artifact Hub scans these for vulnerabilities.
+  artifacthub.io/images: |
+    - name: sindri
+      image: ghcr.io/spjdevops/sindri:0.0.0-dev
+    - name: sindri-trivy
+      image: ghcr.io/spjdevops/sindri:0.0.0-dev-trivy

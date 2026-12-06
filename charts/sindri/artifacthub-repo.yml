@@ -1,0 +1,5 @@
+# Artifact Hub repository metadata. The release workflow pushes this file to
+# oci://ghcr.io/spjdevops/charts/sindri under the tag `artifacthub.io`, which is
+# what gives the repository the Verified Publisher badge. The ID is the one on
+# the repository's card in the Artifact Hub control panel.
+repositoryID: f9a34d8d-6c45-4735-aa64-c486733429c4
