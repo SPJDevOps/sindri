@@ -841,7 +841,7 @@ publish is scanned, and promotion is refused above a severity.
 | 14, Nov 16–22 | Notifications ✅ | SIN-117, 112 | v1.6.0 ✅ |
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
 | 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
-| 17, Dec 3–20 | M15 Hugging Face | SIN-129, 47, 130, 131, 132, 111, 137; 139 ✅; 142 | v1.10.0 ✅, v1.10.1 |
+| 17, Dec 3–6 (closed early) | M15 Hugging Face ✅ | SIN-129, 47, 130, 131, 132, 111, 137; 139, 142 | v1.10.0, v1.10.1 ✅ |
 | 18, Dec 21–Jan 10 | M15 Xet upload | SIN-136 | v1.11.0 |
 | 19, Jan 11–17 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
 
@@ -1687,14 +1687,34 @@ internet in any of them.
   `VLLM_CPU_KVCACHE_SPACE` on a cluster with no GPU. They reach the docs site with the next
   release.
 - **Follow-ups:**
-  - SIN-142: a proxy cache fill reconnects with a range request when the upstream stalls.
-    Its acceptance is that full sharded run. Added to Sprint 17 on 2026-12-04 for v1.10.1,
-    which also publishes the page fixes. An upstream Hub token is out of its scope.
+  - SIN-142 ✅ (PR #108, 2026-12-06), below.
   - SIN-140 and SIN-141: LiteLLM and LM Studio. Both are unscheduled.
 
 CI on main and the release workflow passed on 96ce4fe, and v1.10.0 is published with
 binaries, the 1.10.0 and 1.10.0-trivy images (amd64 and arm64), the 1.10.0 chart, and the
 docs site, which now has the Hugging Face and vLLM pages.
+
+**v1.10.1 ✅ (2026-12-06): SIN-142, a stalled proxy fill resumes.** A Hugging Face cache fill
+whose upstream connection does any of the following is dropped and asked for again from the
+byte received, with a fresh resolve and `Range`:
+- stays under 1 MiB/s for 30 s of time spent waiting on upstream;
+- goes silent;
+- breaks;
+- ends early.
+
+The whole-file hash still decides what is cached, and a client streaming the fill sees no
+break. There are eight reconnects per fill. Once they are spent, a stall keeps its slow
+connection. This is recorded as an ADR 37 amendment to decision 13.
+
+The sharded `VLLM_GATE_SHARDED_MODEL=Qwen/Qwen2.5-3B-Instruct` run now passes end to end:
+- the proxy warmed in 182 s, with Sindri at a 44 MiB peak RSS;
+- after the cut, it was served from an empty vLLM cache in 66 s;
+- it was uploaded, then served from hosted in 86 s, with an 81 MiB peak.
+
+The Hub was fast during that run, so the reconnect is proven by the unit and integration
+tests, not by a live throttle. The release also publishes SIN-139's vLLM page fixes. That
+completes Sprint 17, which was closed early. Xet upload (SIN-136) remains for Sprint 18 and
+v1.11.0, so the M15 epic SIN-127 stays open.
 
 ---
 
