@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/testsupport"
 )
 
@@ -94,14 +95,29 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 	}
 }
 
+// seedInfo names the rows of the seeded template, set when the template is
+// built. Every name is deterministic, so it holds for every clone.
+var seedInfo testsupport.SeedInfo
+
+// seededEnv is newEnvTraced on top of the large seed. The seed takes tens of
+// seconds to write, so it is written once per test binary into a template
+// database, base rows included, and each test gets a clone of its own.
 func seededEnv(t *testing.T) (*env, *queryCounter, testsupport.SeedInfo) {
 	t.Helper()
 	counter := &queryCounter{}
-	e := newEnvTraced(t, counter)
 	start := time.Now()
-	info := testsupport.SeedLarge(t, e.pool)
-	t.Logf("seeded in %s", time.Since(start).Round(time.Millisecond))
-	return e, counter, info
+	database := testsupport.TemplateDB(t, "ui-seeded", counter, func(ctx context.Context, database *db.DB) error {
+		_, reg, lc, _ := services(database)
+		// npmjs is pointed at each test's own upstream after cloning.
+		if err := createBaseRows(ctx, reg, lc, "http://upstream.invalid"); err != nil {
+			return err
+		}
+		info, err := testsupport.Seed(ctx, database.Pool())
+		seedInfo = info
+		return err
+	})
+	t.Logf("seeded database ready in %s", time.Since(start).Round(time.Millisecond))
+	return envOn(t, database, true), counter, seedInfo
 }
 
 func TestScale_PagesRenderWithinTheBudget(t *testing.T) {

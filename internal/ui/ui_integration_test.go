@@ -4,7 +4,9 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -65,11 +67,15 @@ func newEnv(t *testing.T) *env {
 // newEnvTraced is newEnv with tracer seeing every query the pages make.
 func newEnvTraced(t *testing.T, tracer pgx.QueryTracer) *env {
 	t.Helper()
-	database := testsupport.MigratedDBTraced(t, tracer)
-	store := cas.New(memstore.New(), cas.WithReserver(db.NewBlobReserver(database, "memory")))
-	reg := registry.New(database, store, "memory")
-	lc := lifecycle.New(database)
-	ev := evidence.New(database, store, "memory")
+	return envOn(t, testsupport.MigratedDBTraced(t, tracer), false)
+}
+
+// envOn wires the UI over database. Unless seeded is set, it first writes the
+// base rows every test starts from; a seeded database is a clone of a
+// template that holds them already (see seededEnv).
+func envOn(t *testing.T, database *db.DB, seeded bool) *env {
+	t.Helper()
+	store, reg, lc, ev := services(database)
 	h, err := newHandler(Options{Registry: reg, Lifecycle: lc, Evidence: ev, NotifyDB: database, SignOut: true})
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
@@ -91,13 +97,38 @@ func newEnvTraced(t *testing.T, tracer pgx.QueryTracer) *env {
 	}))
 	t.Cleanup(silentUpstream.Close)
 
+	if seeded {
+		// The template was built before this test's upstream existed.
+		tag, err := e.pool.Exec(t.Context(),
+			`UPDATE remotes SET upstream_url = $1 WHERE repo_id = (SELECT id FROM repositories WHERE name = 'npmjs')`,
+			silentUpstream.URL)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("pointing npmjs at this test's upstream: %d rows, %v", tag.RowsAffected(), err)
+		}
+		return e
+	}
+	if err := createBaseRows(t.Context(), reg, lc, silentUpstream.URL); err != nil {
+		t.Fatalf("%v", err)
+	}
+	return e
+}
+
+// services builds the stores and services the UI reads through.
+func services(database *db.DB) (*cas.Store, *registry.Registry, *lifecycle.Service, *evidence.Service) {
+	store := cas.New(memstore.New(), cas.WithReserver(db.NewBlobReserver(database, "memory")))
+	return store, registry.New(database, store, "memory"), lifecycle.New(database), evidence.New(database, store, "memory")
+}
+
+// createBaseRows writes the repositories and stages every test starts from,
+// with npmjs proxying upstream.
+func createBaseRows(ctx context.Context, reg *registry.Registry, lc *lifecycle.Service, upstream string) error {
 	for _, repo := range []registry.CreateRepositoryParams{
 		{Name: "team-a", Type: model.RepoTypeHosted, Protocol: model.ProtocolOCI, Access: model.Access{Read: []string{"team:a"}}},
 		{Name: "team-b", Type: model.RepoTypeHosted, Protocol: model.ProtocolOCI, Access: model.Access{Read: []string{"team:b"}}},
 		{Name: "py", Type: model.RepoTypeHosted, Protocol: model.ProtocolPyPI, Access: model.Access{Read: []string{"team:a"}}},
 		{Name: "npm", Type: model.RepoTypeHosted, Protocol: model.ProtocolNPM, Access: model.Access{Read: []string{"team:a"}}},
 		{Name: "npm-other", Type: model.RepoTypeHosted, Protocol: model.ProtocolNPM, Access: model.Access{Read: []string{"team:a"}}},
-		{Name: "npmjs", Type: model.RepoTypeProxy, Protocol: model.ProtocolNPM, UpstreamURL: silentUpstream.URL, TTLSeconds: 60,
+		{Name: "npmjs", Type: model.RepoTypeProxy, Protocol: model.ProtocolNPM, UpstreamURL: upstream, TTLSeconds: 60,
 			Access: model.Access{Read: []string{auth.Authenticated}}},
 		{Name: "npm-all", Type: model.RepoTypeVirtual, Protocol: model.ProtocolNPM, Members: []string{"npm", "npmjs"},
 			Access: model.Access{Read: []string{"team:a"}}},
@@ -106,14 +137,14 @@ func newEnvTraced(t *testing.T, tracer pgx.QueryTracer) *env {
 		{Name: "all", Type: model.RepoTypeVirtual, Protocol: model.ProtocolOCI, Members: []string{"team-a", "team-b", "hub"},
 			Access: model.Access{Read: []string{"team:a"}}},
 	} {
-		if _, err := reg.CreateRepository(t.Context(), repo); err != nil {
-			t.Fatalf("CreateRepository %s: %v", repo.Name, err)
+		if _, err := reg.CreateRepository(ctx, repo); err != nil {
+			return fmt.Errorf("CreateRepository %s: %w", repo.Name, err)
 		}
 	}
-	if _, err := lc.SetStages(t.Context(), []lifecycle.StageSpec{{Name: "dev"}, {Name: "prod"}}); err != nil {
-		t.Fatalf("SetStages: %v", err)
+	if _, err := lc.SetStages(ctx, []lifecycle.StageSpec{{Name: "dev"}, {Name: "prod"}}); err != nil {
+		return fmt.Errorf("SetStages: %w", err)
 	}
-	return e
+	return nil
 }
 
 type resp struct {

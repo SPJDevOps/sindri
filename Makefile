@@ -44,9 +44,13 @@ test:
 	go test -race -count=1 ./...
 
 ## test-integration: Run tests tagged `integration` (needs Docker for testcontainers).
+# CI splits the packages across jobs with scripts/integration_shard.py, setting
+# INTEGRATION_PKGS and INTEGRATION_COVERPROFILE for each.
+INTEGRATION_PKGS ?= ./...
+INTEGRATION_COVERPROFILE ?= coverage-integration.out
 .PHONY: test-integration
 test-integration:
-	go test -race -count=1 -tags=integration -timeout=20m -coverprofile=coverage-integration.out ./...
+	go test -race -count=1 -tags=integration -timeout=20m -coverprofile=$(INTEGRATION_COVERPROFILE) $(INTEGRATION_PKGS)
 
 ## cover: Run tests and write an HTML coverage report.
 .PHONY: cover
