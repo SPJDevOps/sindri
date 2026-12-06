@@ -216,6 +216,13 @@ the cache.
   does not is never cached, and the connection is cut so the client cannot take a bad
   file for a whole one. A miss streams without a `Content-Length`, which the cache's
   answers carry.
+- **A download from the Hub that stalls picks up where it stopped.** If the Hub's CDN slows a
+  connection to under 1 MiB/s for 30 seconds, goes silent, or drops it, Sindri opens a new
+  connection and asks for the rest of the file with a range, up to eight times per file.
+  The client streaming the file sees no break. The whole file is still verified before it
+  is cached. Each reconnect is logged as `huggingface fill reconnecting`, with the file, the
+  offset, and the reason. An upstream that is slow but keeps sending is never failed for
+  being slow.
 - **A request with `Range` that misses the cache** is passed through to the Hub, not
   verified and not cached, because a part of a file cannot be checked against a whole-file
   hash. Only a full download fills the cache.

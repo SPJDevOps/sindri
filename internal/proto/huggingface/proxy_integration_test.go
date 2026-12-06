@@ -4,6 +4,7 @@ package huggingface
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -218,6 +219,86 @@ func TestProxyHF_AnInterruptedUpstreamCachesNothingAndDoesNotWedgeTheNextRequest
 	ok := f.wantStatus(f.get(proxyPath("/acme/widget/resolve/main/model.bin")), http.StatusOK)
 	if ok.err != nil || !bytes.Equal(ok.body, widgetFiles()[1].body) {
 		t.Errorf("the next request = %v, %d bytes", ok.err, len(ok.body))
+	}
+}
+
+// bigWidgetFiles is widgetFiles with a model large enough to stall partway.
+func bigWidgetFiles() []hubFile {
+	files := widgetFiles()
+	files[1].body = bytes.Repeat([]byte("0123456789abcdef"), 16<<10) // 256 KiB
+	return files
+}
+
+func TestProxyHF_AFillWhoseUpstreamFaltersReconnectsAndCachesTheVerifiedFile(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(h *hubStub)
+		// wantRange checks the Range of the reconnect, given the file size.
+		wantRange func(rg string, size int) bool
+		reason    string
+	}{
+		{
+			name:  "a stalled upstream resumes with a range",
+			setup: func(h *hubStub) { h.slowFirst = 64 << 10 },
+			wantRange: func(rg string, size int) bool {
+				var off int
+				_, err := fmt.Sscanf(rg, "bytes=%d-", &off)
+				return err == nil && off >= 64<<10 && off < size
+			},
+			reason: "reason=stall",
+		},
+		{
+			name: "an upstream that ignores the range restarts from zero",
+			setup: func(h *hubStub) {
+				h.slowFirst = 64 << 10
+				h.ignoreRange = true
+			},
+			wantRange: func(rg string, _ int) bool { return strings.HasPrefix(rg, "bytes=") },
+			reason:    "reason=stall",
+		},
+		{
+			name:      "a cut connection resumes at the byte received",
+			setup:     func(h *hubStub) { h.cutFirst = "model.bin" },
+			wantRange: func(rg string, size int) bool { return rg == fmt.Sprintf("bytes=%d-", size/2) },
+			reason:    "reason=error",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &lockedBuffer{}
+			f := newFixture(t, fixtureOptions{stallFloor: 64 << 10, stallWindow: 150 * time.Millisecond, logs: logs})
+			files := bigWidgetFiles()
+			f.hub.add(model.HFModels, "acme/widget", files...)
+			f.hub.mu.Lock()
+			tc.setup(f.hub)
+			f.hub.mu.Unlock()
+			want := files[1].body
+
+			r := f.wantStatus(f.get(proxyPath("/acme/widget/resolve/main/model.bin")), http.StatusOK)
+			if r.err != nil || !bytes.Equal(r.body, want) {
+				t.Fatalf("the client got %v, %d bytes that are not the file's %d", r.err, len(r.body), len(want))
+			}
+			f.hub.mu.Lock()
+			ranges := append([]string(nil), f.hub.ranges...)
+			f.hub.mu.Unlock()
+			if len(ranges) != 1 || !tc.wantRange(ranges[0], len(want)) {
+				t.Errorf("the CDN saw Range headers %q, want one reconnect from the byte received", ranges)
+			}
+			if n := f.hub.count("cdn GET"); n != 2 {
+				t.Errorf("CDN fetches = %d, want the first and one reconnect", n)
+			}
+			if !strings.Contains(logs.String(), "huggingface fill reconnecting") || !strings.Contains(logs.String(), tc.reason) {
+				t.Errorf("no reconnect line with %s in the log:\n%s", tc.reason, logs.String())
+			}
+			if n := f.cachedFiles(proxyRepo); n != 1 {
+				t.Fatalf("cached files = %d after a resumed fill, want 1", n)
+			}
+			before := f.hub.count("cdn GET")
+			again := f.wantStatus(f.get(proxyPath("/acme/widget/resolve/main/model.bin")), http.StatusOK)
+			if !bytes.Equal(again.body, want) || f.hub.count("cdn GET") != before {
+				t.Errorf("the next request went upstream or got other bytes (%d bytes)", len(again.body))
+			}
+		})
 	}
 }
 

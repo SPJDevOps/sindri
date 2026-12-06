@@ -33,7 +33,7 @@ type cachingBody struct {
 	log         *slog.Logger
 	body        io.ReadCloser
 	cancel      context.CancelFunc
-	idle        *time.Timer
+	idle        *time.Timer // nil when the body below keeps its own
 	idleTimeout time.Duration
 	digester    *model.Digester
 	expected    model.Digest    // zero when upstream promised none
@@ -52,7 +52,9 @@ func (b *cachingBody) Read(p []byte) (int, error) {
 	}
 	n, err := b.body.Read(p)
 	if n > 0 {
-		b.idle.Reset(b.idleTimeout)
+		if b.idle != nil {
+			b.idle.Reset(b.idleTimeout)
+		}
 		_, _ = b.digester.Write(p[:n])
 		if b.integrity != nil {
 			_, _ = b.integrity.hash.Write(p[:n])
@@ -138,7 +140,9 @@ func (b *cachingBody) Close() error {
 		b.err = errClosedEarly
 		b.abandon()
 	}
-	b.idle.Stop()
+	if b.idle != nil {
+		b.idle.Stop()
+	}
 	b.cancel()
 	if err := b.body.Close(); err != nil {
 		return fmt.Errorf("closing upstream body: %w", err)
