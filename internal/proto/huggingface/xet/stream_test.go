@@ -88,3 +88,21 @@ func FuzzHashStreamsMatchBatch(f *testing.F) {
 		requireStreamMatchesBatch(t, "fuzz", refs)
 	})
 }
+
+func TestHashStreams_MatchBatchOnForcedCutPatterns(t *testing.T) {
+	// mod4 is byte 24 & 3. Force every hash to cut, none to cut, or alternate.
+	patterns := map[string]func(i int) byte{
+		"AllCut":      func(int) byte { return 0 },
+		"NoCut":       func(int) byte { return 1 },
+		"Alternating": func(i int) byte { return byte(i % 2 * 3) },
+	}
+	for name, mod := range patterns {
+		for n := 1; n <= 30; n++ {
+			refs := syntheticRefs(n, 11)
+			for i := range refs {
+				refs[i].Hash[24] = refs[i].Hash[24]&^3 | mod(i)
+			}
+			requireStreamMatchesBatch(t, name+" n="+strconv.Itoa(n), refs)
+		}
+	}
+}

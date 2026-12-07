@@ -104,6 +104,8 @@ func TestPlanFile_ManyRepeatedFullXorbTermsKeepMemoryIndependentOfChunkCount(t *
 	}
 	f.Hash = FileHash(all)
 	xorbs := map[Hash]StagedXorb{x.Hash: x}
+	// This measures retained size (heap live after a GC), not allocation churn:
+	// merge hashing allocates per chunk, but nothing may be kept per chunk.
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -130,35 +132,113 @@ func TestPlanFile_ManyRepeatedFullXorbTermsKeepMemoryIndependentOfChunkCount(t *
 	}
 }
 
+func TestPlanFile_RefusesTermsOverTheLimit(t *testing.T) {
+	x := syntheticStaged(t)
+	f := referenceFile(t)
+	xorbs := map[Hash]StagedXorb{x.Hash: x}
+	// maxFileTerms+1 terms, every one short of a verification entry's worth of
+	// work: the count is refused before any term is looked at.
+	big := FileInfo{Terms: make([]Term, maxFileTerms+1), Verification: make([]Hash, maxFileTerms+1)}
+	if _, err := PlanFile(big, xorbs, 1<<40); !errors.Is(err, ErrBadReconstruction) || !strings.Contains(err.Error(), "terms, more than") {
+		t.Fatalf("PlanFile with maxFileTerms+1 terms = %v, want the term-count refusal", err)
+	}
+	// The chunk-step cap counts repeats and is checked before hashing: lower
+	// it so the reference file's chunk count passes it by one.
+	plan, err := PlanFile(f, xorbs, 1<<40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := planLimits{maxSize: 1 << 40, maxTerms: maxFileTerms, maxChunks: plan.Chunks - 1}
+	if _, err := planFile(f, xorbs, lim); !errors.Is(err, ErrBadReconstruction) || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("planFile over the chunk cap = %v, want refusal", err)
+	}
+	lim.maxChunks = plan.Chunks
+	if _, err := planFile(f, xorbs, lim); err != nil {
+		t.Fatalf("planFile at the chunk cap: %v", err)
+	}
+}
+
+func TestPlanFile_ChunkCapIsCheckedBeforeHashingAndCountsRepeats(t *testing.T) {
+	x := syntheticStaged(t)
+	n := len(x.Chunks)
+	xorbs := map[Hash]StagedXorb{x.Hash: x}
+	// A term with a wrong verification hash and size: only a cap checked
+	// before hashing refuses it with the chunk-step message.
+	bad := FileInfo{Terms: []Term{{XorbHash: x.Hash, ChunkStart: 0, ChunkEnd: uint32(n)}}, Verification: make([]Hash, 1)}
+	lim := planLimits{maxSize: 1 << 40, maxTerms: maxFileTerms, maxChunks: int64(n) - 1}
+	if _, err := planFile(bad, xorbs, lim); err == nil || !strings.Contains(err.Error(), "follows more than") {
+		t.Fatalf("error = %v, want the chunk-step refusal", err)
+	}
+	// The same valid term twice costs 2n steps.
+	var refs []ChunkRef
+	var hs []Hash
+	var sum uint32
+	for _, c := range x.Chunks {
+		refs = append(refs, ChunkRef{Hash: c.Hash, Size: uint64(c.UncompressedSize)})
+		hs = append(hs, c.Hash)
+		sum += c.UncompressedSize
+	}
+	term := Term{XorbHash: x.Hash, ChunkEnd: uint32(n), UnpackedBytes: sum}
+	twice := FileInfo{Hash: FileHash(append(append([]ChunkRef(nil), refs...), refs...)),
+		Terms: []Term{term, term}, Verification: []Hash{VerificationHash(hs), VerificationHash(hs)}}
+	lim.maxChunks = int64(n)
+	if _, err := planFile(twice, xorbs, lim); err == nil || !strings.Contains(err.Error(), "follows more than") {
+		t.Fatalf("repeat under cap n: error = %v, want the chunk-step refusal", err)
+	}
+	lim.maxChunks = 2 * int64(n)
+	plan, err := planFile(twice, xorbs, lim)
+	if err != nil || plan.Chunks != 2*int64(n) {
+		t.Fatalf("repeat at cap 2n: plan.Chunks %d, error %v", plan.Chunks, err)
+	}
+}
+
+func TestPlanFile_CopiesTheXorbsItReferences(t *testing.T) {
+	x := syntheticStaged(t)
+	f := referenceFile(t)
+	xorbs := map[Hash]StagedXorb{x.Hash: x}
+	plan, err := PlanFile(f, xorbs, 1<<40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := collectReads(plan)
+	delete(xorbs, x.Hash)
+	xorbs[Hash{1}] = StagedXorb{}
+	if got := collectReads(plan); len(got) != len(want) || got[0] != want[0] {
+		t.Fatal("plan reads changed when the caller's map changed")
+	}
+}
+
 func TestPlanFile_RefusesWhatItCannotVerify(t *testing.T) {
 	tests := []struct {
 		name    string
 		mutate  func(f *FileInfo, x *StagedXorb)
 		maxSize int64
+		rule    string
 	}{
-		{name: "UnstagedXorb", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms[0].XorbHash[0] ^= 1 }},
-		{name: "ChunkEndPastIndex", mutate: func(f *FileInfo, x *StagedXorb) {
+		{name: "UnstagedXorb", rule: "not staged", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms[0].XorbHash[0] ^= 1 }},
+		{name: "ChunkEndPastIndex", rule: "outside", mutate: func(f *FileInfo, x *StagedXorb) {
 			f.Terms[0].ChunkEnd = uint32(len(x.Chunks)) + 1
 		}},
-		{name: "EmptyRange", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms[0].ChunkEnd = f.Terms[0].ChunkStart }},
-		{name: "UnpackedBytesWrong", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms[0].UnpackedBytes++ }},
-		{name: "NoTerms", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms, f.Verification = nil, nil }},
-		{name: "NoVerification", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification = nil }},
-		{name: "VerificationTooShort", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification = f.Verification[1:] }},
-		{name: "VerificationHashWrong", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification[0][0] ^= 1 }},
-		{name: "FileHashWrong", mutate: func(f *FileInfo, _ *StagedXorb) { f.Hash[0] ^= 1 }},
-		{name: "ChunkOverlapsNext", mutate: func(f *FileInfo, x *StagedXorb) {
+		{name: "EmptyRange", rule: "outside", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms[0].ChunkEnd = f.Terms[0].ChunkStart }},
+		{name: "UnpackedBytesWrong", rule: "its chunks hold", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms[0].UnpackedBytes++ }},
+		{name: "NoTerms", rule: "no terms", mutate: func(f *FileInfo, _ *StagedXorb) { f.Terms, f.Verification = nil, nil }},
+		{name: "NoVerification", rule: "verification entries", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification = nil }},
+		{name: "VerificationTooShort", rule: "verification entries", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification = f.Verification[1:] }},
+		{name: "VerificationHashWrong", rule: "verification hash does not", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification[0][0] ^= 1 }},
+		{name: "FileHashWrong", rule: "file hash does not", mutate: func(f *FileInfo, _ *StagedXorb) { f.Hash[0] ^= 1 }},
+		{name: "ChunkOverlapsNext", rule: "overruns", mutate: func(f *FileInfo, x *StagedXorb) {
 			i := f.Terms[0].ChunkStart
 			x.Chunks[i].CompressedSize += 5
 		}},
-		{name: "LastChunkPastBlob", mutate: func(_ *FileInfo, x *StagedXorb) { x.Size-- }},
-		{name: "OffsetsNotIncreasing", mutate: func(f *FileInfo, x *StagedXorb) {
+		{name: "LastChunkPastBlob", rule: "overruns", mutate: func(_ *FileInfo, x *StagedXorb) { x.Size-- }},
+		{name: "OffsetsNotIncreasing", rule: "overruns", mutate: func(f *FileInfo, x *StagedXorb) {
 			i := f.Terms[0].ChunkStart
 			x.Chunks[i+1].Offset = x.Chunks[i].Offset
 		}},
-		{name: "NegativeOffset", mutate: func(f *FileInfo, x *StagedXorb) { x.Chunks[f.Terms[0].ChunkStart].Offset = -1 }},
-		{name: "OverMaxSize", maxSize: referenceFileSize - 1, mutate: func(*FileInfo, *StagedXorb) {}},
-		{name: "KeyMismatch", mutate: func(_ *FileInfo, x *StagedXorb) { x.Hash[0] ^= 1 }},
+		{name: "NegativeOffset", rule: "negative offset", mutate: func(f *FileInfo, x *StagedXorb) { x.Chunks[f.Terms[0].ChunkStart].Offset = -1 }},
+		{name: "OverMaxSize", rule: "file exceeds", maxSize: referenceFileSize - 1, mutate: func(*FileInfo, *StagedXorb) {}},
+		{name: "NegativeBlobSize", rule: "negative size", mutate: func(_ *FileInfo, x *StagedXorb) { x.Size = -1 }},
+		{name: "KeyMismatch", rule: "filed under", mutate: func(_ *FileInfo, x *StagedXorb) { x.Hash[0] ^= 1 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -174,6 +254,9 @@ func TestPlanFile_RefusesWhatItCannotVerify(t *testing.T) {
 			_, err := PlanFile(f, map[Hash]StagedXorb{key: x}, max)
 			if !errors.Is(err, ErrBadReconstruction) {
 				t.Fatalf("PlanFile error = %v, want ErrBadReconstruction", err)
+			}
+			if !strings.Contains(err.Error(), tt.rule) {
+				t.Fatalf("PlanFile error = %q, want the %q rule", err, tt.rule)
 			}
 		})
 	}
@@ -274,6 +357,34 @@ func TestDecodeChunkAt_ReadsEveryIndexedChunkOfCommittedPrefix(t *testing.T) {
 		if ChunkHash(data) != c.Hash {
 			t.Errorf("chunk %d decodes to hash %s, want %s", i, ChunkHash(data), c.Hash)
 		}
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestDecodeChunkAt_ConsumesExactlyHeaderPlusPayload(t *testing.T) {
+	raw := readShardFile(t, "reference-xorb-prefix-3.xorb")
+	x, err := ParseXorb(bytes.NewReader(raw), DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := x.Chunks[1]
+	cr := &countingReader{r: bytes.NewReader(raw[c.Offset:])}
+	want := ChunkRead{Hash: c.Hash, Offset: c.Offset, CompressedSize: c.CompressedSize, UncompressedSize: c.UncompressedSize, Scheme: c.Scheme}
+	if _, err := DecodeChunkAt(cr, want); err != nil {
+		t.Fatal(err)
+	}
+	if wantN := ChunkHeaderSize + int(c.CompressedSize); cr.n != wantN {
+		t.Errorf("consumed %d bytes, want %d", cr.n, wantN)
 	}
 }
 

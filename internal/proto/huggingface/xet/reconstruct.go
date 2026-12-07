@@ -39,6 +39,18 @@ type TermRead struct {
 	Start, End uint32
 }
 
+// Chunk-step budgets. A chunk step is one chunk of one term, counting a
+// repeated term each time it is followed.
+const (
+	// MaxFileChunks bounds the chunk steps of one file: 2^25, twice what a 1 TiB
+	// file needs at the 64 KiB target chunk size.
+	MaxFileChunks = 1 << 25
+	// MaxShardChunks is the budget for all files of one shard, 2^26. PlanFile
+	// reports each file's steps in FilePlan.Chunks; the handler sums them and
+	// refuses a shard over this budget.
+	MaxShardChunks = 1 << 26
+)
+
 // FilePlan is a verified plan to rebuild one file. It holds one entry per
 // term, never one per chunk, so its memory is bounded by the shard's size
 // whatever the terms repeat.
@@ -46,7 +58,12 @@ type FilePlan struct {
 	// Terms are the file's terms in order.
 	Terms []TermRead
 	// Size is the rebuilt file's length in bytes.
-	Size  int64
+	Size int64
+	// Chunks is the chunk-step count: chunks summed over all terms, repeats
+	// counted each time. Sum it over a shard's files against MaxShardChunks.
+	Chunks int64
+	// xorbs holds the referenced staged xorbs, copied from the caller's map.
+	// Their Chunks slices are shared and must not be mutated.
 	xorbs map[Hash]StagedXorb
 }
 
@@ -74,6 +91,9 @@ func refuse(format string, args ...any) error {
 // every chunk, header included, ends at or before the next chunk (or the
 // blob's end), so no read reaches into a neighbour or past the blob.
 func (x StagedXorb) checkLayout() error {
+	if x.Size < 0 {
+		return refuse("xorb %s has a negative size", x.Hash)
+	}
 	for i, c := range x.Chunks {
 		if c.Offset < 0 {
 			return refuse("xorb %s chunk %d has a negative offset", x.Hash, i)
@@ -110,21 +130,32 @@ type termCheck struct {
 // staged and returns the plan that rebuilds it. Terms may overlap and repeat.
 // Every verification hash and the file hash are recomputed; none is trusted.
 // A file with no terms is refused: a Xet file must have content. maxSize
-// bounds the rebuilt size. Memory is O(terms plus distinct ranges), never
+// bounds the rebuilt size, and MaxFileChunks the chunk steps. Memory is O(terms plus distinct ranges), never
 // O(chunks of the file).
 func PlanFile(f FileInfo, xorbs map[Hash]StagedXorb, maxSize int64) (FilePlan, error) {
+	return planFile(f, xorbs, planLimits{maxSize: maxSize, maxTerms: maxFileTerms, maxChunks: MaxFileChunks})
+}
+
+// planLimits are PlanFile's bounds; tests pass smaller ones.
+type planLimits struct {
+	maxSize   int64
+	maxTerms  int
+	maxChunks int64
+}
+
+func planFile(f FileInfo, xorbs map[Hash]StagedXorb, lim planLimits) (FilePlan, error) {
 	if len(f.Terms) == 0 {
 		return FilePlan{}, refuse("file has no terms")
 	}
 	if len(f.Verification) != len(f.Terms) {
 		return FilePlan{}, refuse("file has %d terms but %d verification entries", len(f.Terms), len(f.Verification))
 	}
-	if len(f.Terms) > maxFileTerms {
-		return FilePlan{}, refuse("file has %d terms, more than %d", len(f.Terms), maxFileTerms)
+	if len(f.Terms) > lim.maxTerms {
+		return FilePlan{}, refuse("file has %d terms, more than %d", len(f.Terms), lim.maxTerms)
 	}
 	checked := make(map[Hash]bool)
 	ranges := make(map[termKey]termCheck)
-	plan := FilePlan{Terms: make([]TermRead, 0, len(f.Terms)), xorbs: xorbs}
+	plan := FilePlan{Terms: make([]TermRead, 0, len(f.Terms)), xorbs: make(map[Hash]StagedXorb)}
 	var hashes []Hash
 	var fh FileHashStream
 	for i, t := range f.Terms {
@@ -145,6 +176,11 @@ func PlanFile(f FileInfo, xorbs map[Hash]StagedXorb, maxSize int64) (FilePlan, e
 			return FilePlan{}, refuse("term %d range [%d,%d) is outside xorb %s's %d chunks",
 				i, t.ChunkStart, t.ChunkEnd, x.Hash, len(x.Chunks))
 		}
+		plan.Chunks += int64(t.ChunkEnd - t.ChunkStart)
+		if plan.Chunks > lim.maxChunks {
+			return FilePlan{}, refuse("file follows more than %d chunks", lim.maxChunks)
+		}
+		plan.xorbs[x.Hash] = x
 		chunks := x.Chunks[t.ChunkStart:t.ChunkEnd]
 		key := termKey{x.Hash, t.ChunkStart, t.ChunkEnd}
 		tc, seen := ranges[key]
@@ -164,8 +200,8 @@ func PlanFile(f FileInfo, xorbs map[Hash]StagedXorb, maxSize int64) (FilePlan, e
 			return FilePlan{}, refuse("term %d verification hash does not match its chunks", i)
 		}
 		plan.Size += tc.size
-		if plan.Size > maxSize {
-			return FilePlan{}, refuse("file exceeds %d bytes", maxSize)
+		if plan.Size > lim.maxSize {
+			return FilePlan{}, refuse("file exceeds %d bytes", lim.maxSize)
 		}
 		for _, c := range chunks {
 			fh.Add(ChunkRef{Hash: c.Hash, Size: uint64(c.UncompressedSize)})
