@@ -129,6 +129,13 @@ type fixtureOptions struct {
 	noPublicURL bool
 	// enableXet makes xet-write-token mint a token.
 	enableXet bool
+	// bodyStall, minBodyRate, chunkBudget, xorbSlots and shardSlots replace the
+	// CAS upload bounds (Options).
+	bodyStall   time.Duration
+	minBodyRate int64
+	chunkBudget int64
+	xorbSlots   int
+	shardSlots  int
 	// stallFloor and stallWindow replace a fill's stall rule, so a test can stall
 	// an upstream in a fraction of a second.
 	stallFloor  int64
@@ -245,7 +252,8 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 		Blobs:    blobs,
 		HuggingFace: Handler(Options{
 			Resolver: resolver, Auth: principals, PublicURL: publicURL,
-			Now: clock.Now, ChunkSize: opts.chunkSize, EnableXet: opts.enableXet, Logger: logger, RequestID: server.RequestIDFromContext,
+			Now: clock.Now, ChunkSize: opts.chunkSize, EnableXet: opts.enableXet,
+			bodyStall: opts.bodyStall, minBodyRate: opts.minBodyRate, chunkBudget: opts.chunkBudget, xorbSlots: opts.xorbSlots, shardSlots: opts.shardSlots, Logger: logger, RequestID: server.RequestIDFromContext,
 		}),
 		OCI: oci.Handler(oci.Options{Resolver: resolver, CAS: store, Auth: principals}),
 		API: api.Handler(api.Options{

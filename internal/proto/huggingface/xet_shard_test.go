@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -71,7 +72,7 @@ func TestVerifyShard_PlansEveryFileAndReportsProgress(t *testing.T) {
 	f2, _ := newTestFile(span{a, 1, 2}, span{a, 1, 2}, span{a, 0, 1})
 	shard := xet.Shard{Files: []xet.FileInfo{f1, f2}, Xorbs: []xet.CASInfo{casInfoOf(a)}}
 	var seen [][2]int
-	plans, err := verifyShard(shard, stagedFor(a), func(done, total int) { seen = append(seen, [2]int{done, total}) })
+	plans, err := verifyShard(shard, stagedFor(a), xet.MaxShardChunks, func(done, total int) { seen = append(seen, [2]int{done, total}) })
 	if err != nil {
 		t.Fatalf("verifyShard: %v", err)
 	}
@@ -101,7 +102,7 @@ func TestVerifyShard_IgnoresCASInfoForAnUnstagedXorbButChecksAStagedOne(t *testi
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := verifyShard(xet.Shard{Files: []xet.FileInfo{f}, Xorbs: tc.xorbs}, stagedFor(a), nil)
+			_, err := verifyShard(xet.Shard{Files: []xet.FileInfo{f}, Xorbs: tc.xorbs}, stagedFor(a), xet.MaxShardChunks, nil)
 			if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, xet.ErrBadReconstruction)) {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -127,7 +128,7 @@ func TestVerifyShard_RefusesWhatDoesNotVerify(t *testing.T) {
 			f.Terms = append([]xet.Term(nil), good.Terms...)
 			f.Verification = append([]xet.Hash(nil), good.Verification...)
 			tc.mutate(&f)
-			_, err := verifyShard(xet.Shard{Files: []xet.FileInfo{f}}, stagedFor(a), nil)
+			_, err := verifyShard(xet.Shard{Files: []xet.FileInfo{f}}, stagedFor(a), xet.MaxShardChunks, nil)
 			if !errors.Is(err, xet.ErrBadReconstruction) {
 				t.Fatalf("err = %v, want ErrBadReconstruction", err)
 			}
@@ -305,5 +306,110 @@ func TestAcquire_AnswersBusyWhenTheRequestEndsWhileWaiting(t *testing.T) {
 	release()
 	if len(sem) != 0 {
 		t.Errorf("slot not given back: %d", len(sem))
+	}
+}
+
+type fakeBody struct {
+	now  *time.Time
+	step time.Duration // time that passes per Read
+	n    int           // bytes per Read
+	err  error
+}
+
+func (b *fakeBody) Read(p []byte) (int, error) {
+	*b.now = b.now.Add(b.step)
+	if b.err != nil {
+		return 0, b.err
+	}
+	return min(b.n, len(p)), nil
+}
+
+func TestStallReader_RefusesASlowBodyAndAStalledOne(t *testing.T) {
+	tests := []struct {
+		name    string
+		step    time.Duration
+		n       int
+		err     error
+		reads   int
+		wantErr bool
+	}{
+		{"FastBodyIsAccepted", time.Second, 1 << 20, nil, 60, false},
+		{"CrawlingBodyIsRefusedAfterTheGrace", time.Second, 1 << 10, nil, 60, true},
+		{"CrawlingBodyWithinTheGraceIsAccepted", time.Second, 1 << 10, nil, 20, false},
+		{"DeadlineErrorIsAStall", time.Second, 0, os.ErrDeadlineExceeded, 1, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1000, 0)
+			var deadlines []time.Time
+			body := &fakeBody{now: &now, step: tc.step, n: tc.n, err: tc.err}
+			r := newStallReader(body, func(d time.Time) error { deadlines = append(deadlines, d); return nil }, 30*time.Second, 64<<10)
+			r.now = func() time.Time { return now }
+			var err error
+			for range tc.reads {
+				if _, err = r.Read(make([]byte, 1<<20)); err != nil {
+					break
+				}
+			}
+			if got := errors.Is(err, errBodyStalled); got != tc.wantErr {
+				t.Fatalf("err = %v, stalled %v, want %v", err, got, tc.wantErr)
+			}
+			if len(deadlines) == 0 || deadlines[0].Sub(time.Unix(1000, 0)) != 30*time.Second {
+				t.Errorf("first deadline = %v, want 30s ahead", deadlines)
+			}
+			if last := deadlines[len(deadlines)-1]; tc.wantErr && last.After(now) {
+				t.Errorf("the deadline %v is still ahead after a failure", last)
+			}
+		})
+	}
+}
+
+func TestActorSlots_CapPerKeyAndLeaveNothingBehind(t *testing.T) {
+	var a actorSlots
+	k1, k2 := actorKey{"r", "alice", false}, actorKey{"r", "alice", true}
+	var releases []func()
+	for range 2 {
+		rel, ok := a.take(k1, 2)
+		if !ok {
+			t.Fatal("refused under the cap")
+		}
+		releases = append(releases, rel)
+	}
+	if _, ok := a.take(k1, 2); ok {
+		t.Error("took a slot over the cap")
+	}
+	if rel, ok := a.take(k2, 1); !ok {
+		t.Error("another kind shares the cap")
+	} else {
+		releases = append(releases, rel)
+	}
+	for _, rel := range releases {
+		rel()
+	}
+	if len(a.n) != 0 {
+		t.Errorf("entries remain: %v", a.n)
+	}
+}
+
+func TestVerifyShard_RefusesAShardOverTheChunkBudget(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2), chunkOf(300, 3))
+	f, _ := newTestFile(span{a, 0, 3}, span{a, 0, 3}, span{a, 0, 3}) // 9 steps a file
+	shard := xet.Shard{Files: []xet.FileInfo{f, f}}
+	tests := []struct {
+		name    string
+		budget  int64
+		wantErr bool
+	}{
+		{"BudgetCoversBothFiles", 18, false},
+		{"OneStepShort", 17, true},
+		{"FirstFileAloneIsOver", 8, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := verifyShard(shard, stagedFor(a), tc.budget, nil)
+			if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, xet.ErrLimit)) {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
 	}
 }

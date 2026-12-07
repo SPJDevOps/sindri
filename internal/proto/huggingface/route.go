@@ -48,8 +48,9 @@ const (
 	routeLFSPut
 	routeLFSPart
 	routeLFSComplete
-	// The Xet CAS routes under cas/v1: a xorb upload, and the chunk and grant
-	// routes, which always answer 404 after a valid token (ADR 37). They carry a
+	// The Xet CAS routes under cas: a xorb upload, and the chunk and grant
+	// routes, which always answer 404 after a valid token (ADR 37). With the
+	// shard route below they carry a
 	// Sindri-signed Xet token in the bearer header and no OIDC credential.
 	routeCASXorb
 	routeCASChunk

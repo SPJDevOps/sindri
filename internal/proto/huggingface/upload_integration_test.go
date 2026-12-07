@@ -821,8 +821,8 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 	complete := up.Href
 
 	// Every route kind answers 401 with no credential, except the three that carry
-	// a signature and the CAS routes that carry a Xet token (walked in
-	// TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken). A new kind is
+	// a signature and the four CAS routes (xorb, chunk, grant, shard) that carry
+	// a Xet token (walked in TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken). A new kind is
 	// bearer-protected unless it says otherwise, and this fails if one is added
 	// without a case here.
 	base := "/huggingface/" + hostedRepo

@@ -3,11 +3,15 @@
 package huggingface
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spj/sindri/internal/proto/huggingface/xet"
 )
@@ -60,7 +64,13 @@ type shardEnv struct {
 
 func newShardEnv(t *testing.T) shardEnv {
 	t.Helper()
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	return newShardEnvWith(t, fixtureOptions{})
+}
+
+func newShardEnvWith(t *testing.T, opts fixtureOptions) shardEnv {
+	t.Helper()
+	opts.enableXet = true
+	f := newFixture(t, opts)
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	e := shardEnv{
 		f: f, token: f.xetToken(writerToken, hostedRepo),
@@ -328,4 +338,164 @@ func TestHFXetShard_ADeletedRepositoryAnswers404AfterAValidToken(t *testing.T) {
 	if r := e.f.postShard(e.token, hostedRepo, 1, e.shard(file)); r.status != http.StatusNotFound {
 		t.Fatalf("= %d %s, want 404", r.status, r.body)
 	}
+}
+
+// stalledPost opens a connection, sends a POST that declares the whole body and
+// only the first sent bytes of it, and leaves it there.
+func (f *fixture) stalledPost(path, token string, body []byte, sent int) net.Conn {
+	f.t.Helper()
+	conn, err := (&net.Dialer{}).DialContext(f.t.Context(), "tcp", strings.TrimPrefix(f.ts.URL, "http://"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = conn.Close() })
+	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n", path, token, len(body)); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := conn.Write(body[:sent]); err != nil {
+		f.t.Fatal(err)
+	}
+	return conn
+}
+
+func statusOn(t *testing.T, conn net.Conn) int {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("reading the answer: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	return res.StatusCode
+}
+
+func TestHFXetShard_AStalledBodyIsCutOffAndFreesItsSlot(t *testing.T) {
+	e := newShardEnvWith(t, fixtureOptions{bodyStall: time.Second})
+	f := e.f
+	file, _ := newTestFile(span{e.a, 0, 2})
+	shard := e.shard(file)
+	stalled := f.stalledPost(casShardPath(hostedRepo, 1), e.token, shard, 40)
+	time.Sleep(150 * time.Millisecond) // the slot is taken before the body is read
+
+	// The actor is at its cap of one shard: told at once, not made to wait.
+	start := time.Now()
+	r := f.postShard(e.token, hostedRepo, 1, shard)
+	if r.status != http.StatusServiceUnavailable || r.header.Get("Retry-After") != "1" || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("second shard = %d %s after %s, want an immediate 503 with Retry-After", r.status, r.body, time.Since(start))
+	}
+	if got := statusOn(t, stalled); got != http.StatusRequestTimeout {
+		t.Fatalf("stalled shard = %d, want 408", got)
+	}
+	f.wantNothingStaged()
+	f.wantStatus(f.postShard(e.token, hostedRepo, 1, shard), http.StatusOK)
+}
+
+func TestHFXetShard_AFullGlobalSetMakesAnotherActorWaitForAStalledBody(t *testing.T) {
+	e := newShardEnvWith(t, fixtureOptions{bodyStall: time.Second, shardSlots: 1})
+	f := e.f
+	admin := f.xetToken(adminToken, hostedRepo)
+	f.postXorb(admin, hostedRepo, e.a)
+	f.postXorb(admin, hostedRepo, e.b)
+	file, _ := newTestFile(span{e.a, 0, 2})
+	shard := e.shard(file)
+	stalled := f.stalledPost(casShardPath(hostedRepo, 1), e.token, shard, 40)
+	time.Sleep(150 * time.Millisecond)
+	start := time.Now()
+	f.wantStatus(f.postShard(admin, hostedRepo, 1, shard), http.StatusOK)
+	if time.Since(start) < 500*time.Millisecond {
+		t.Errorf("another actor's shard did not wait for the one global slot")
+	}
+	if got := statusOn(t, stalled); got != http.StatusRequestTimeout {
+		t.Errorf("stalled shard = %d, want 408", got)
+	}
+}
+
+func TestHFXetXorb_AStalledBodyIs408AndTheActorCapIs503(t *testing.T) {
+	e := newShardEnvWith(t, fixtureOptions{bodyStall: time.Second})
+	f := e.f
+	x := newTestXorb(t, chunkOf(5000, 31))
+	path := casXorbPath(hostedRepo, x.hash().String())
+	var stalled []net.Conn
+	for range 4 {
+		stalled = append(stalled, f.stalledPost(path, e.token, x.raw, 20))
+	}
+	time.Sleep(150 * time.Millisecond)
+	if r := f.do(e.token, http.MethodPost, path, x.raw); r.status != http.StatusServiceUnavailable || r.header.Get("Retry-After") != "1" {
+		t.Fatalf("fifth xorb = %d %s, want 503 with Retry-After", r.status, r.body)
+	}
+	for i, c := range stalled {
+		if got := statusOn(t, c); got != http.StatusRequestTimeout {
+			t.Errorf("stalled xorb %d = %d, want 408", i, got)
+		}
+	}
+	if n := f.staged(); n != 2 {
+		t.Errorf("staged xorbs = %d, want the 2 from setup", n)
+	}
+	f.wantStatus(f.do(e.token, http.MethodPost, path, x.raw), http.StatusOK)
+}
+
+func TestHFXetShard_RefusesAShardOverTheChunkStepBudget(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(map[int]string{1: "V1", 2: "V2"}[version], func(t *testing.T) {
+			e := newShardEnvWith(t, fixtureOptions{chunkBudget: 5})
+			// Repeated terms: 3 chunk steps in each of two files, 6 over a budget of 5.
+			f1, _ := newTestFile(span{e.a, 0, 3})
+			f2, _ := newTestFile(span{e.b, 0, 2}, span{e.b, 0, 1})
+			r := e.f.postShard(e.token, hostedRepo, version, e.shard(f1, f2))
+			if version == 1 {
+				if r.status != http.StatusRequestEntityTooLarge {
+					t.Fatalf("= %d %s, want 413", r.status, r.body)
+				}
+			} else {
+				e.f.wantStatus(r, http.StatusOK)
+				ev := events(t, r)
+				if last := ev[len(ev)-1]; last["type"] != "error" || last["retryable"] != false {
+					t.Fatalf("events = %s, want a terminal non-retryable error", r.body)
+				}
+			}
+			e.f.wantNothingStaged()
+		})
+	}
+}
+
+// Verification covers every file before any is rebuilt, so a file that fails it
+// leaves its neighbours unstaged. A file that fails during the rebuild (a wrong
+// sha256) leaves the files rebuilt before it staged: they are verified, scoped
+// to the actor and expire on their own, and the client's retry skips them.
+func TestHFXetShard_ARefusedFileDecidesWhatHappensToItsNeighbours(t *testing.T) {
+	t.Run("FailingVerificationStagesNoFile", func(t *testing.T) {
+		e := newShardEnv(t)
+		f1, _ := newTestFile(span{e.a, 0, 2})
+		f2, _ := newTestFile(span{e.b, 0, 2})
+		f2.Hash[0] ^= 1
+		e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, e.shard(f1, f2)), http.StatusBadRequest)
+		e.f.wantNothingStaged()
+		if n := e.f.staged(); n != 2 {
+			t.Errorf("staged xorbs = %d, want 2: a refused shard consumes none", n)
+		}
+	})
+	t.Run("FailingTheRebuildKeepsTheFilesBeforeItAndARetrySkipsThem", func(t *testing.T) {
+		e := newShardEnv(t)
+		f1, _ := newTestFile(span{e.a, 0, 2})
+		f2, _ := newTestFile(span{e.b, 0, 2})
+		bad := f2
+		s := *f2.SHA256
+		s[0] ^= 1
+		bad.SHA256 = &s
+		e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, e.shard(f1, bad)), http.StatusBadRequest)
+		if n := e.f.count("SELECT count(*) FROM hf_staged_blobs"); n != 1 {
+			t.Fatalf("staged blobs = %d, want 1 (the file before the refused one)", n)
+		}
+		if n := e.f.count("SELECT count(*) FROM hf_staged_xorb_leases"); n != 0 {
+			t.Errorf("%d leases remain", n)
+		}
+		reads := e.f.blobs.rangeReads()
+		e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, e.shard(f1, f2)), http.StatusOK)
+		if n := e.f.count("SELECT count(*) FROM hf_staged_blobs"); n != 2 {
+			t.Errorf("staged blobs after the retry = %d, want 2", n)
+		}
+		if got := e.f.blobs.rangeReads() - reads; got != 2 {
+			t.Errorf("the retry read %d ranges, want only the second file's 2", got)
+		}
+	})
 }

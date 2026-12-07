@@ -18,6 +18,7 @@ import (
 	"iter"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -35,8 +36,18 @@ const (
 	// whole file, so shards get the smaller bound.
 	maxConcurrentXorbs  = 16
 	maxConcurrentShards = 4
-	// xorbLease is how long a shard holds its xorbs: as long as a rebuild may run.
-	xorbLease = completionTimeout
+	// maxXorbsPerActor and maxShardsPerActor cap one actor's uploads in one
+	// repository, so a writer that trickles bodies cannot take every global slot.
+	maxXorbsPerActor  = 4
+	maxShardsPerActor = 1
+	// bodyStallTimeout is how long a CAS body may go without a byte, and the
+	// grace before the average rate is held to minBodyRate (64 KiB/s).
+	bodyStallTimeout = 30 * time.Second
+	minBodyRate      = 64 << 10
+	// xorbLease is how long a shard holds its xorbs: the rebuild's timeout and an
+	// hour for the verification before it, so a slow verification cannot let the
+	// rebuild outlast its lease.
+	xorbLease = completionTimeout + time.Hour
 	// shardHeartbeat is how often a v2 stream repeats its last event while a
 	// rebuild runs, so the client's read timeout never fires.
 	shardHeartbeat = 10 * time.Second
@@ -59,6 +70,125 @@ func (h *handler) acquire(w http.ResponseWriter, r *http.Request, sem chan struc
 	}
 }
 
+// errBodyStalled marks a request body that stopped or crawled. It is the
+// client's fault, a 408, and never a storage fault.
+var errBodyStalled = errors.New("request body stalled")
+
+// actorKey names the uploads one actor makes of one kind in one repository.
+type actorKey struct {
+	repo, actor string
+	shard       bool
+}
+
+// actorSlots counts uploads in flight per actorKey. Entries leave at zero, so
+// the map is as large as the uploads in flight.
+type actorSlots struct {
+	mu sync.Mutex
+	n  map[actorKey]int
+}
+
+func (a *actorSlots) take(k actorKey, limit int) (release func(), ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.n[k] >= limit {
+		return nil, false
+	}
+	if a.n == nil {
+		a.n = map[actorKey]int{}
+	}
+	a.n[k]++
+	return func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.n[k]--; a.n[k] <= 0 {
+			delete(a.n, k)
+		}
+	}, true
+}
+
+func (h *handler) busy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeAPIError(w, hubError{http.StatusServiceUnavailable, "", "the server is busy: retry"})
+}
+
+// takeSlots takes the actor's slot, without waiting (503 at once when the actor
+// is at its cap), and then a global slot, waiting under the request context.
+func (h *handler) takeSlots(w http.ResponseWriter, r *http.Request, sem chan struct{}, k actorKey, limit int) (release func(), ok bool) {
+	releaseActor, ok := h.actors.take(k, limit)
+	if !ok {
+		h.busy(w)
+		return nil, false
+	}
+	releaseGlobal, ok := h.acquire(w, r, sem)
+	if !ok {
+		releaseActor()
+		return nil, false
+	}
+	return func() { releaseGlobal(); releaseActor() }, true
+}
+
+// stallReader enforces a minimum transfer rate on a request body. Each Read
+// pushes the connection's read deadline stall ahead, so a body that stops
+// fails its read. After the first stall of reading, an average below minRate
+// bytes a second is refused as well. Both surface as errBodyStalled.
+type stallReader struct {
+	r           io.Reader
+	setDeadline func(time.Time) error
+	stall       time.Duration
+	minRate     int64
+	now         func() time.Time
+	start       time.Time
+	n           int64
+	aborted     bool
+}
+
+func newStallReader(r io.Reader, setDeadline func(time.Time) error, stall time.Duration, minRate int64) *stallReader {
+	return &stallReader{r: r, setDeadline: setDeadline, stall: stall, minRate: minRate, now: time.Now}
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	now := s.now()
+	if s.start.IsZero() {
+		s.start = now
+	}
+	if el := now.Sub(s.start); el >= s.stall && float64(s.n) < float64(s.minRate)*el.Seconds() {
+		s.abort()
+		return 0, fmt.Errorf("%w: %d bytes in %s", errBodyStalled, s.n, el.Round(time.Millisecond))
+	}
+	_ = s.setDeadline(now.Add(s.stall))
+	n, err := s.r.Read(p)
+	s.n += int64(n)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		err = fmt.Errorf("%w: no bytes for %s", errBodyStalled, s.stall)
+	}
+	switch {
+	case errors.Is(err, io.EOF):
+		s.finish()
+	case err != nil:
+		s.abort()
+	}
+	return n, err
+}
+
+// finish clears the read deadline once the body is done. A deadline left
+// behind would fire on the server's background read long after, and cut the
+// connection under a stream that is still running. After an abort it does
+// nothing.
+func (s *stallReader) finish() {
+	if !s.aborted {
+		_ = s.setDeadline(time.Time{})
+	}
+}
+
+// abort expires the deadline. The server drains what is left of an unread body
+// before it answers; with the deadline past, that drain fails at once and the
+// connection closes after the answer, where a cleared deadline would make the
+// answer wait for a client that has stopped sending.
+func (s *stallReader) abort() {
+	s.aborted = true
+	_ = s.setDeadline(s.now())
+}
+
 // shardXorbs are the staged xorbs a shard may use: what this actor staged in
 // this repository, unexpired, and now leased to this request.
 type shardXorbs struct {
@@ -76,15 +206,17 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		writeAPIError(w, hubError{http.StatusBadRequest, "", "a shard needs a Content-Length between 1 and the shard size limit"})
 		return
 	}
-	release, ok := h.acquire(w, r, h.shardSem)
+	release, ok := h.takeSlots(w, r, h.shardSem, actorKey{rt.repo, g.actor, true}, maxShardsPerActor)
 	if !ok {
 		return
 	}
 	defer release()
 
-	shard, err := xet.ParseShard(r.Body)
+	body := newStallReader(r.Body, http.NewResponseController(w).SetReadDeadline, h.bodyStall, h.minBodyRate)
+	shard, err := xet.ParseShard(body)
+	body.finish()
 	if err != nil {
-		if !errors.Is(err, xet.ErrLimit) && !errors.Is(err, xet.ErrMalformedShard) {
+		if !errors.Is(err, xet.ErrLimit) && !errors.Is(err, xet.ErrMalformedShard) && !errors.Is(err, errBodyStalled) {
 			// The body ended or failed before the declared length: the client's fault.
 			err = fmt.Errorf("%w: %w", xet.ErrMalformedShard, err)
 		}
@@ -134,7 +266,7 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		h.streamShard(w, r, rt, g, shard, xorbs, releaseLease)
 		return
 	}
-	plans, err := verifyShard(shard, xorbs, nil)
+	plans, err := verifyShard(shard, xorbs, h.chunkBudget, nil)
 	if err == nil {
 		err = h.rebuildShard(r.Context(), rt.repo, g.actor, shard, plans, xorbs)
 	}
@@ -153,7 +285,7 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 func (h *handler) streamShard(w http.ResponseWriter, r *http.Request, rt route, g grant, shard xet.Shard, xorbs shardXorbs, releaseLease func()) {
 	s := newEventStream(w)
 	s.start()
-	plans, err := verifyShard(shard, xorbs, func(done, total int) {
+	plans, err := verifyShard(shard, xorbs, h.chunkBudget, func(done, total int) {
 		s.send(map[string]any{"type": "validating", "verified": done, "total": total})
 	})
 	if err == nil {
@@ -221,7 +353,7 @@ func stagedXorbs(leased map[string]registry.HFStagedXorb) (shardXorbs, error) {
 // progress, when set, hears of each planned file. A CAS-info entry for a xorb
 // that is not staged is ignored: it lists a new xorb, and only a staged one can
 // be a term.
-func verifyShard(shard xet.Shard, xorbs shardXorbs, progress func(done, total int)) ([]xet.FilePlan, error) {
+func verifyShard(shard xet.Shard, xorbs shardXorbs, budget int64, progress func(done, total int)) ([]xet.FilePlan, error) {
 	for _, c := range shard.Xorbs {
 		if sx, ok := xorbs.staged[c.Hash]; ok {
 			if err := xet.CheckCASInfo(c, sx); err != nil {
@@ -232,7 +364,7 @@ func verifyShard(shard xet.Shard, xorbs shardXorbs, progress func(done, total in
 	plans := make([]xet.FilePlan, 0, len(shard.Files))
 	var steps int64
 	for i, f := range shard.Files {
-		if steps > xet.MaxShardChunks {
+		if steps > budget {
 			break
 		}
 		p, err := xet.PlanFile(f, xorbs.staged, maxObjectBytes)
@@ -241,12 +373,12 @@ func verifyShard(shard xet.Shard, xorbs shardXorbs, progress func(done, total in
 		}
 		steps += p.Chunks
 		plans = append(plans, p)
-		if progress != nil && steps <= xet.MaxShardChunks {
+		if progress != nil && steps <= budget {
 			progress(i+1, len(shard.Files))
 		}
 	}
-	if steps > xet.MaxShardChunks {
-		return nil, fmt.Errorf("%w: the shard follows more than %d chunks", xet.ErrLimit, int64(xet.MaxShardChunks))
+	if steps > budget {
+		return nil, fmt.Errorf("%w: the shard follows more than %d chunks", xet.ErrLimit, budget)
 	}
 	return plans, nil
 }
@@ -270,7 +402,10 @@ func (h *handler) rebuildFile(ctx context.Context, repo, actor string, f xet.Fil
 	var want model.Digest
 	if f.SHA256 != nil {
 		want = model.NewDigest(model.AlgorithmSHA256, f.SHA256[:])
-		// A retry: the file is already staged, so only the links are missing.
+		// A retry: the file is already staged, so only the links are missing. The
+		// link rests on the sha256 claim alone, which is safe: it joins this
+		// caller's own staged blob to this caller's own leased xorbs, in rows
+		// scoped to the caller. It places nothing and reveals nothing.
 		size, staged, err := h.reg.HFBlobStaged(ctx, repo, actor, want)
 		if err != nil {
 			return err
@@ -364,6 +499,8 @@ func (r *rebuildReader) chunk(cr xet.ChunkRead) ([]byte, error) {
 func (h *handler) shardAnswer(r *http.Request, err error) (hubError, bool) {
 	var e hubError
 	switch {
+	case errors.Is(err, errBodyStalled):
+		e = hubError{http.StatusRequestTimeout, "", "the request body arrived too slowly"}
 	case errors.Is(err, registry.ErrStagingStorage), errors.Is(err, cas.ErrSizeMismatch):
 		// The store failed, or the staged bytes disagree with the plan that
 		// checked them: Sindri's fault whatever the client sent.

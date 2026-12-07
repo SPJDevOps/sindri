@@ -10,6 +10,7 @@ package huggingface
 // (xet_upload.go). A route-walk test keeps the list to those.
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/spj/sindri/internal/auth"
 	"github.com/spj/sindri/internal/model"
+	"github.com/spj/sindri/internal/proto/huggingface/xet"
 	"github.com/spj/sindri/internal/registry"
 	"github.com/spj/sindri/internal/resolve"
 )
@@ -47,6 +49,16 @@ type Options struct {
 	// clients to set HF_HUB_DISABLE_XET=1 (ADR 37 decision 4); the Xet release
 	// turns it on.
 	EnableXet bool
+
+	// The fields below are seams for tests in this package; zero is the default.
+	// bodyStall and minBodyRate replace the CAS body's stall rule, chunkBudget
+	// the shard's chunk-step budget, and xorbSlots and shardSlots the global
+	// concurrency bounds.
+	bodyStall   time.Duration
+	minBodyRate int64
+	chunkBudget int64
+	xorbSlots   int
+	shardSlots  int
 }
 
 // Handler returns the /huggingface handler. Mount it with
@@ -75,9 +87,12 @@ func Handler(opts Options) http.Handler {
 		h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	h.keys = newKeyring(h.reg, h.now)
-	h.xorbSem = make(chan struct{}, maxConcurrentXorbs)
-	h.shardSem = make(chan struct{}, maxConcurrentShards)
+	h.xorbSem = make(chan struct{}, cmp.Or(opts.xorbSlots, maxConcurrentXorbs))
+	h.shardSem = make(chan struct{}, cmp.Or(opts.shardSlots, maxConcurrentShards))
 	h.heartbeat = shardHeartbeat
+	h.bodyStall = cmp.Or(opts.bodyStall, bodyStallTimeout)
+	h.minBodyRate = cmp.Or(opts.minBodyRate, minBodyRate)
+	h.chunkBudget = cmp.Or(opts.chunkBudget, int64(xet.MaxShardChunks))
 	h.authenticate = auth.Middleware(opts.Auth, denyUnauthenticated)
 	return http.HandlerFunc(h.serve)
 }
@@ -96,7 +111,13 @@ type handler struct {
 	xorbSem, shardSem chan struct{}
 	// heartbeat is how often a v2 shard stream repeats its last event.
 	heartbeat time.Duration
-	requestID func(context.Context) string
+	// actors caps the CAS uploads of one actor in one repository.
+	actors actorSlots
+	// bodyStall, minBodyRate and chunkBudget are the Options seams, defaulted.
+	bodyStall   time.Duration
+	minBodyRate int64
+	chunkBudget int64
+	requestID   func(context.Context) string
 	// xetEnabled is Options.EnableXet.
 	xetEnabled bool
 }
