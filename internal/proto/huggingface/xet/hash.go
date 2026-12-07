@@ -205,3 +205,80 @@ func VerificationHash(chunkHashes []Hash) Hash {
 	}
 	return keyed(&verificationKey, buf)
 }
+
+// merkleStream computes the same root as aggregate without holding the chunk
+// list: each tree level keeps at most maxGroup pending nodes, decides cuts with
+// the nextCut rule (a group ends after its first node from index 2 whose hash
+// mod 4 is 0, or at maxGroup nodes, or at the end of the level), and feeds
+// each merged node to the level above. Memory is O(log n) in the chunk count.
+type merkleStream struct {
+	levels []streamLevel
+}
+
+type streamLevel struct {
+	buf     []ChunkRef
+	emitted int // groups already merged out of this level
+}
+
+// Add appends the next node.
+func (m *merkleStream) Add(n ChunkRef) { m.push(0, n) }
+
+func (m *merkleStream) push(l int, n ChunkRef) {
+	if l == len(m.levels) {
+		m.levels = append(m.levels, streamLevel{})
+	}
+	lv := &m.levels[l]
+	lv.buf = append(lv.buf, n)
+	if len(lv.buf) == maxGroup || (len(lv.buf) > minGroup && n.Hash.mod4() == 0) {
+		lv.emitted++
+		merged := mergeGroup(lv.buf)
+		lv.buf = lv.buf[:0]
+		m.push(l+1, merged)
+	}
+}
+
+// Root flushes the levels and returns the root; no nodes give the zero hash.
+// The stream must not be used afterwards.
+func (m *merkleStream) Root() Hash {
+	for l := 0; l < len(m.levels); l++ {
+		lv := &m.levels[l]
+		if len(lv.buf) == 0 {
+			continue
+		}
+		if lv.emitted == 0 && len(lv.buf) == 1 {
+			return lv.buf[0].Hash
+		}
+		merged := mergeGroup(lv.buf)
+		lv.buf = lv.buf[:0]
+		lv.emitted++
+		m.push(l+1, merged)
+	}
+	return Hash{}
+}
+
+// XorbHashStream is XorbHash computed incrementally: Add chunks, then Root.
+type XorbHashStream struct{ m merkleStream }
+
+// Add appends the next chunk.
+func (s *XorbHashStream) Add(c ChunkRef) { s.m.Add(c) }
+
+// Root returns what XorbHash returns for the chunks added.
+func (s *XorbHashStream) Root() Hash { return s.m.Root() }
+
+// FileHashStream is FileHash computed incrementally: Add chunks, then Root.
+type FileHashStream struct {
+	m   merkleStream
+	any bool
+}
+
+// Add appends the next chunk.
+func (s *FileHashStream) Add(c ChunkRef) { s.any = true; s.m.Add(c) }
+
+// Root returns what FileHash returns for the chunks added.
+func (s *FileHashStream) Root() Hash {
+	if !s.any {
+		return Hash{}
+	}
+	root := s.m.Root()
+	return keyed(&zeroKey, root[:])
+}

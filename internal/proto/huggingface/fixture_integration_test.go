@@ -127,8 +127,18 @@ type fixtureOptions struct {
 	logs io.Writer
 	// noPublicURL leaves publicUrl unset.
 	noPublicURL bool
-	// enableXet makes xet-write-token mint a token.
-	enableXet bool
+	// bodyStall, minBodyRate, chunkBudget, xorbSlots and shardSlots replace the
+	// CAS upload bounds (Options).
+	bodyStall   time.Duration
+	minBodyRate int64
+	chunkBudget int64
+	xorbSlots   int
+	shardSlots  int
+	// actorWait, maxXorbs and maxIndexChunks replace the actor slot wait and the
+	// shard's work caps.
+	actorWait      time.Duration
+	maxXorbs       int
+	maxIndexChunks int64
 	// stallFloor and stallWindow replace a fill's stall rule, so a test can stall
 	// an upstream in a fraction of a second.
 	stallFloor  int64
@@ -138,8 +148,23 @@ type fixtureOptions struct {
 // countingStore counts the whole-blob reads of a store, by digest.
 type countingStore struct {
 	storage.BlobStore
-	mu   sync.Mutex
-	gets map[string]int
+	mu     sync.Mutex
+	gets   map[string]int
+	ranges int
+}
+
+// GetRange counts the bounded reads of a rebuild.
+func (s *countingStore) GetRange(ctx context.Context, d model.Digest, off, length int64) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.ranges++
+	s.mu.Unlock()
+	return s.BlobStore.GetRange(ctx, d, off, length)
+}
+
+func (s *countingStore) rangeReads() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ranges
 }
 
 func (s *countingStore) Get(ctx context.Context, d model.Digest) (io.ReadCloser, error) {
@@ -230,7 +255,9 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 		Blobs:    blobs,
 		HuggingFace: Handler(Options{
 			Resolver: resolver, Auth: principals, PublicURL: publicURL,
-			Now: clock.Now, ChunkSize: opts.chunkSize, EnableXet: opts.enableXet, Logger: logger, RequestID: server.RequestIDFromContext,
+			Now: clock.Now, ChunkSize: opts.chunkSize,
+			bodyStall: opts.bodyStall, minBodyRate: opts.minBodyRate, chunkBudget: opts.chunkBudget, xorbSlots: opts.xorbSlots, shardSlots: opts.shardSlots,
+			actorWait: opts.actorWait, maxXorbs: opts.maxXorbs, maxIndexChunks: opts.maxIndexChunks, Logger: logger, RequestID: server.RequestIDFromContext,
 		}),
 		OCI: oci.Handler(oci.Options{Resolver: resolver, CAS: store, Auth: principals}),
 		API: api.Handler(api.Options{

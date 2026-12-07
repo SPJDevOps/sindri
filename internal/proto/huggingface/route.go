@@ -48,12 +48,16 @@ const (
 	routeLFSPut
 	routeLFSPart
 	routeLFSComplete
-	// The Xet CAS routes under cas/v1: a xorb upload, and the chunk and grant
-	// routes, which always answer 404 after a valid token (ADR 37). They carry a
+	// The Xet CAS routes under cas: a xorb upload, and the chunk and grant
+	// routes, which always answer 404 after a valid token (ADR 37). With the
+	// shard route below they carry a
 	// Sindri-signed Xet token in the bearer header and no OIDC credential.
 	routeCASXorb
 	routeCASChunk
 	routeCASGrant
+	// The shard upload, cas/v1/shards or cas/v2/shards (route.version): Xet-token
+	// guarded like the xorb route.
+	routeCASShard
 	routeKindCount
 )
 
@@ -65,9 +69,9 @@ func (k routeKind) signed() bool {
 }
 
 // xetToken reports whether a route is guarded by a Sindri-signed Xet token and
-// not by the bearer verifier: the three CAS routes (ADR 37 decision 7).
+// not by the bearer verifier: the CAS routes (ADR 37 decision 7).
 func (k routeKind) xetToken() bool {
-	return k == routeCASXorb || k == routeCASChunk || k == routeCASGrant
+	return k == routeCASXorb || k == routeCASChunk || k == routeCASGrant || k == routeCASShard
 }
 
 // route is one parsed request path. Only the fields its kind uses are set.
@@ -90,6 +94,8 @@ type route struct {
 	word string
 	// hash is the Xet hash a CAS route names, in its 64 lowercase hex form.
 	hash string
+	// version is the CAS API version of a shard route: 1 answers JSON, 2 streams.
+	version int
 }
 
 // apiKeyword is a word that follows a repository id in an /api path, and how
@@ -284,9 +290,18 @@ func parseLFS(segs []string) (route, bool) {
 
 // parseCAS reads the paths under /cas: v1/xorbs/default/{hash},
 // v1/chunks/{default|default-merkledb}/{hash}, v1/xorb-grants/default/{hash}
-// and v1/xorb-commits/default/{hash}/grant/{id}. Every hash must parse. The
-// shard routes are not served yet (SIN-136, PR 3).
+// and v1/xorb-commits/default/{hash}/grant/{id}, and the shard routes
+// v1/shards and v2/shards. Every hash must parse.
 func parseCAS(segs []string) (route, bool) {
+	if len(segs) == 2 && segs[1] == "shards" {
+		switch segs[0] {
+		case "v1":
+			return route{kind: routeCASShard, version: 1}, true
+		case "v2":
+			return route{kind: routeCASShard, version: 2}, true
+		}
+		return route{}, false
+	}
 	if len(segs) < 4 || segs[0] != "v1" {
 		return route{}, false
 	}

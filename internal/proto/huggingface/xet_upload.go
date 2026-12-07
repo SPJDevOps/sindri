@@ -1,6 +1,7 @@
 package huggingface
 
-// The Xet CAS routes under /huggingface/{repo}/cas/v1. With the LFS byte routes
+// The Xet CAS routes under /huggingface/{repo}/cas: the xorb, chunk and grant
+// routes of v1, and the shard routes of v1 and v2 (xet_shard.go). With the LFS byte routes
 // they are the Hugging Face upload-byte exception to rule 7 (ADR 37): they skip
 // the OIDC and machine-token verifier and answer to the Sindri-signed Xet token
 // that xet-write-token minted after auth.Authorize (ADR 37 decision 7). They
@@ -53,6 +54,8 @@ func (h *handler) serveCAS(w http.ResponseWriter, r *http.Request, rt route) {
 	switch rt.kind {
 	case routeCASXorb:
 		h.handleCASXorb(w, r, rt, g)
+	case routeCASShard:
+		h.handleCASShard(w, r, rt, g)
 	default:
 		// No dedup oracle and no grants (ADR 37): a chunk is never reported as
 		// held, and a grant is never issued.
@@ -71,8 +74,15 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 		writeAPIError(w, hubError{http.StatusBadRequest, "", "a xorb needs a Content-Length between 1 and the xorb size limit"})
 		return
 	}
+	release, ok := h.takeSlots(w, r, h.xorbSem, actorKey{rt.repo, g.actor, false}, maxXorbsPerActor, 0)
+	if !ok {
+		return
+	}
+	defer release()
+	body := newStallReader(r.Body, h.deadlineSetter(w), h.bodyStall, h.minBodyRate)
+	defer body.finish()
 	inserted, err := h.reg.StageHFXorb(r.Context(), registry.StageHFXorbParams{
-		Repo: rt.repo, Actor: g.actor, XorbHash: rt.hash, Size: r.ContentLength, Body: r.Body,
+		Repo: rt.repo, Actor: g.actor, XorbHash: rt.hash, Size: r.ContentLength, Body: body,
 		Expires: h.now().Add(registry.HFStagedBlobTTL),
 		Verify: func(rd io.Reader) (registry.HFXorbIndex, error) {
 			x, err := xet.ParseXorb(bufio.NewReader(rd), limits)
@@ -95,6 +105,8 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 // failCAS maps what staging a xorb refuses to the answers a Xet client reads.
 func (h *handler) failCAS(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, errBodyStalled):
+		writeAPIError(w, hubError{http.StatusRequestTimeout, "", "the request body arrived too slowly"})
 	case errors.Is(err, registry.ErrStagingStorage):
 		// The store failed, whatever it wrapped (a transport error can wrap
 		// io.ErrUnexpectedEOF): a 5xx, not a bad request, so the client retries.

@@ -4,21 +4,24 @@ package huggingface
 // caller who may not read a repository is told it does not exist (ADR 37 decision
 // 7). Three routes answer without a bearer credential: the single PUT, a part PUT
 // and the completion of an upload, because huggingface_hub sends none on them.
-// They and the three Xet CAS routes are the Hugging Face upload-byte exception to
+// They and the Xet CAS routes are the Hugging Face upload-byte exception to
 // rule 7: the LFS routes are guarded by a signed URL (sign.go), the CAS routes by
 // a Sindri-signed Xet token in the bearer header instead of an OIDC credential
-// (xet_upload.go). A route-walk test keeps the list at those six.
+// (xet_upload.go). A route-walk test keeps the list to those.
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spj/sindri/internal/auth"
 	"github.com/spj/sindri/internal/model"
+	"github.com/spj/sindri/internal/proto/huggingface/xet"
 	"github.com/spj/sindri/internal/registry"
 	"github.com/spj/sindri/internal/resolve"
 )
@@ -43,10 +46,21 @@ type Options struct {
 	// RequestID names a request in those logs, as the other adapters' do. Nil logs
 	// none.
 	RequestID func(context.Context) string
-	// EnableXet makes xet-write-token mint a token. Off, the route keeps telling
-	// clients to set HF_HUB_DISABLE_XET=1 (ADR 37 decision 4); the Xet release
-	// turns it on.
-	EnableXet bool
+
+	// The fields below are seams for tests in this package; zero is the default.
+	// bodyStall and minBodyRate replace the CAS body's stall rule, chunkBudget
+	// the shard's chunk-step budget, and xorbSlots and shardSlots the global
+	// concurrency bounds.
+	bodyStall   time.Duration
+	minBodyRate int64
+	chunkBudget int64
+	xorbSlots   int
+	shardSlots  int
+	// actorWait replaces actorSlotWait, and maxXorbs and maxIndexChunks the
+	// shard's work caps.
+	actorWait      time.Duration
+	maxXorbs       int
+	maxIndexChunks int64
 }
 
 // Handler returns the /huggingface handler. Mount it with
@@ -60,7 +74,7 @@ func Handler(opts Options) http.Handler {
 	}
 	h := &handler{
 		res: opts.Resolver, reg: opts.Resolver.Registry(),
-		publicURL: strings.TrimRight(opts.PublicURL, "/"), now: opts.Now, chunk: opts.ChunkSize, log: opts.Logger, requestID: opts.RequestID, xetEnabled: opts.EnableXet,
+		publicURL: strings.TrimRight(opts.PublicURL, "/"), now: opts.Now, chunk: opts.ChunkSize, log: opts.Logger, requestID: opts.RequestID,
 	}
 	if h.now == nil {
 		h.now = time.Now
@@ -75,6 +89,15 @@ func Handler(opts Options) http.Handler {
 		h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	h.keys = newKeyring(h.reg, h.now)
+	h.xorbSem = make(chan struct{}, cmp.Or(opts.xorbSlots, maxConcurrentXorbs))
+	h.shardSem = make(chan struct{}, cmp.Or(opts.shardSlots, maxConcurrentShards))
+	h.heartbeat = shardHeartbeat
+	h.bodyStall = cmp.Or(opts.bodyStall, bodyStallTimeout)
+	h.minBodyRate = cmp.Or(opts.minBodyRate, minBodyRate)
+	h.chunkBudget = cmp.Or(opts.chunkBudget, int64(xet.MaxShardChunks))
+	h.actorWait = cmp.Or(opts.actorWait, actorSlotWait)
+	h.maxXorbs = cmp.Or(opts.maxXorbs, maxShardXorbs)
+	h.maxIndexChunks = cmp.Or(opts.maxIndexChunks, int64(maxShardIndexChunks))
 	h.authenticate = auth.Middleware(opts.Auth, denyUnauthenticated)
 	return http.HandlerFunc(h.serve)
 }
@@ -89,9 +112,23 @@ type handler struct {
 	chunk     int64
 	log       *slog.Logger
 	keys      *keyring
-	requestID func(context.Context) string
-	// xetEnabled is Options.EnableXet.
-	xetEnabled bool
+	// xorbSem and shardSem bound the Xet uploads in flight (xet_shard.go).
+	xorbSem, shardSem chan struct{}
+	// heartbeat is how often a v2 shard stream repeats its last event.
+	heartbeat time.Duration
+	// actors caps the CAS uploads of one actor in one repository.
+	actors actorSlots
+	// bodyStall, minBodyRate and chunkBudget are the Options seams, defaulted.
+	bodyStall   time.Duration
+	minBodyRate int64
+	chunkBudget int64
+	// actorWait, maxXorbs and maxIndexChunks are the Options seams, defaulted.
+	actorWait      time.Duration
+	maxXorbs       int
+	maxIndexChunks int64
+	// noDeadline logs once that read deadlines are unsupported.
+	noDeadline sync.Once
+	requestID  func(context.Context) string
 }
 
 // denyUnauthenticated answers a missing or bad credential. The client reads the

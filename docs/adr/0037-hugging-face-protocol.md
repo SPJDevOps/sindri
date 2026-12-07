@@ -315,7 +315,7 @@ that variable. Nothing in v1.10.0 depends on Xet.
    | POST | `/{prefix}{id}.git/info/lfs/objects/batch` | hosted upload; `prefix` is `datasets/` or empty |
    | PUT, POST | signed URLs under `/huggingface/{repo}/lfs/...` | hosted upload: file, part, completion; verify uses the bearer token |
    | POST | `/api/{type}s/{id}/commit/{rev}` | hosted upload |
-   | GET | `/api/{type}s/{id}/xet-write-token/{rev}`, and `/cas/v1/...`, `/cas/v2/shards` | Xet upload, in its own PR (decision 4) |
+   | GET | `/api/{type}s/{id}/xet-write-token/{rev}`, and `/cas/v1/...`, `/cas/v2/shards` | Xet upload (decision 4, amended 2026-12-07) |
 
    The routes marked "source" were read from the client, not exercised by the spike; the read
    PR verifies them against the real clients before they are called done. Spaces, `create_pr`,
@@ -495,9 +495,10 @@ that variable. Nothing in v1.10.0 depends on Xet.
      - The commit's `lfsFile` oid for a Xet file is the sha256 (observed), so it enters the same
        rule as an LFS file (decision 9).
    - **Open risk.** `hf_xet` keeps local state and may name a xorb it uploaded earlier. Because
-     staging is scoped to (repository, actor) and kept until expiry, an earlier upload by the
-     same actor to the same repository still resolves, and one from another actor, repository
-     or after expiry is refused. The Xet PR must test a second upload of the same bytes from
+     staging is scoped to (repository, actor) and kept until expiry or until a commit consumes
+     it, an earlier upload by the same actor to the same repository still resolves until then,
+     and one from another actor, repository, after expiry or after the consuming commit is
+     refused. The Xet PR must test a second upload of the same bytes from
      the same machine with the real client, and after the expiry, and if it fails say what to
      set.
    - **Dependencies.** BLAKE3 keyed hashing and an LZ4 frame reader are new modules (for
@@ -923,8 +924,8 @@ Made while building hosted upload (PR 4 of M15, 2026-12-03).
   - *Removing an id* is refused with `409` when any commit of it has ledger history, and writes a row
     to `hf_repo_deletions`. A multipart copy abandoned on a content addressed key is aborted by the
     staging purge.
-- **Decision 4, the Xet token** still answers `405`, and the message now says to set
-  `HF_HUB_DISABLE_XET=1`.
+- **Decision 4, the Xet token** still answered `405` at this point, and the message said to set
+  `HF_HUB_DISABLE_XET=1`. It no longer does: Xet upload is on (amendments of 2026-12-07).
 - **Decision 6, releasing a claim.** `ReleaseClaim` and `DELETE .../claims/{name}` serve hosted
   Hugging Face repositories. A name with no slash is an organisation and releases every package it
   claims across models and datasets, root-level names included; a name such as `models/acme/x`
@@ -989,9 +990,10 @@ Made for SIN-142 (v1.10.1, 2026-12-06), after the SIN-139 sharded run stalled.
 - Older and newer `huggingface_hub` behave differently for resume, Xet and tree use, so the
   integration test runs 0.36.0 and the current release, with and without `HF_HUB_DISABLE_XET`.
   The spike's proxy and stubs are the starting point; the coordinator decides where they are kept.
-- Until the Xet PR, users of `huggingface_hub` 2.x with `hf_xet` must set `HF_HUB_DISABLE_XET=1`
-  to upload; downloads need nothing. After it, Xet upload works without a variable, and LFS
-  upload remains for older clients and for `HF_HUB_DISABLE_XET`.
+- Before the Xet work, users of `huggingface_hub` 2.x with `hf_xet` had to set `HF_HUB_DISABLE_XET=1`
+  to upload; downloads need nothing. Xet upload is now on, so no variable is needed, and LFS
+  upload remains for older clients and for `HF_HUB_DISABLE_XET`. The client-facing docs and the
+  UI hint still say to set the variable until the real-client proof (amendment 2 of 2026-12-07).
 - The Xet PR adds a parser surface for hostile binary input (xorbs, shards, LZ4) behind a signed
   token. It is bounded in size, chunk count and decompressed output, fuzzed, and writes only to
   staging.
@@ -1056,8 +1058,82 @@ Amended 2026-12-07, while building Xet upload staging (SIN-136, PR 2 of the Xet 
   `Content-Length`, from 1 byte up to the xorb size limit, and answers `400` otherwise, so the
   body is bounded before any byte is stored. `GET /cas/v1/chunks/...` and `xorb-grants` and
   `xorb-commits` always answer `404`, as decided.
-- **Decision 4, not live yet.** The xorb route stays dark until PR 3. `xet-write-token` mints
-  only when `Options.EnableXet` is set, and `wire.go` does not set it, so the token still
-  answers as before and no client is sent to the CAS routes. **The shard routes are not served
-  yet** (`/cas/v2/shards` and `/cas/v1/shards`); staged xorbs have no consumer until they are,
-  and expire after 24 hours.
+- **Decision 4, not live yet.** *Superseded by the next amendment: the gate is gone.* The xorb
+  route was dark until PR 3 of the Xet work, and the shard routes were not served.
+
+Amended 2026-12-07, while building the Xet shard routes (SIN-136, PR 3 of the Xet work). Xet
+upload is on: `Options.EnableXet` is removed, `xet-write-token` always mints, and the xorb and
+shard routes are served.
+
+- **Decision 4, the shard flow.** `POST /cas/v2/shards` and `/cas/v1/shards` need a
+  `Content-Length` from 1 byte up to the shard size limit. The handler parses the shard, leases
+  every xorb it names (below), checks that each term's xorb is staged for this actor and
+  repository, verifies every file against the staged indexes, and only then rebuilds. A
+  CAS-info entry for a xorb that is not staged is ignored, since only a staged xorb can be a
+  term; one for a staged xorb must equal the staged index (`CheckCASInfo`). Verification writes
+  nothing. A rebuild streams each file through `cas` under `StageHFRebuilt`, which records a
+  staged blob whose sha256 Sindri computed itself; a sha256 in the shard's metadata must equal it.
+  The rebuild runs on a context detached from the request, bounded by `completionTimeout`, so a
+  client that gave up leaves the work done for its retry.
+- **Decision 4, what a file must satisfy.** `PlanFile` refuses a file with no terms (a Xet file
+  must have content), a file whose verification entries are not one per term, and a term
+  whose range is empty or outside its xorb. It recomputes each term's size and verification
+  hash, and the file hash, from the staged chunk hashes, and compares them with the shard;
+  none is trusted. Terms may overlap and repeat. Work is bounded by `MaxFileChunks` (2^25 chunk
+  steps for one file, counting repeats) and `MaxShardChunks` (2^26 for a shard, summed by the
+  handler), and the plan holds one entry per term, never per chunk. The rebuild reads each chunk
+  by a bounded range read, decodes it and **re-hashes it against the staged chunk hash** before
+  its bytes reach `cas`, so a staged blob that changed under its index fails the rebuild.
+- **Decision 4, the lease.** A shard leases the xorbs it names before it reads them
+  (`LeaseHFXorbs`), under a fresh **lease id**, in `hf_staged_xorb_leases` (migration 00026), and
+  releases that id when it is done (`ReleaseHFXorbs`), also on a context detached from the
+  request. A lease lifts the xorb's `expires_at` so the row stays a collector root, and lasts
+  `completionTimeout` plus an hour. A commit never consumes a xorb with an unexpired lease.
+  Releasing ends only its own lease, and the lifted expiry stays, so a released xorb waits for
+  its commit like any staged one. A v2 stream releases the lease before its terminal event, so a
+  commit the client sends on seeing the event finds the xorbs free.
+- **Decision 4, consume at commit.** *This was the user's decision.* A commit that places a Xet
+  file consumes the xorbs it was rebuilt from. `StageHFRebuilt` records, in
+  `hf_staged_blob_xorbs` (migration 00026), which xorbs each staged blob came from, and
+  `LinkHFBlobXorbs` adds the links when a retry finds the file already staged.
+  `ConsumeHFStaged` deletes, in the transaction that deletes the staged blobs, the xorbs those
+  blobs link that no other staged blob of the scope still links and no shard still leases. The
+  link rows root nothing; the xorb rows and staged blob rows do, and dropping a staged blob,
+  consumed or expired, drops its links. A xorb the shard names that no file reads has no link and
+  waits for its expiry.
+  - *Lock, then check.* The consume first locks the candidate xorb rows, in hash order, and
+    then deletes the unleased ones in a second statement. That statement's snapshot is taken
+    after the locks are held, so it sees every lease committed before them, and a lease taken
+    later waits on the row lock and finds the row gone.
+  - *Rejected: letting xorbs expire.* The xorb is already inside the placed file, so keeping it
+    for up to a day is double storage for every Xet upload, paid by the registry's operator for
+    nothing the client can use.
+  - *Rejected: one lease timestamp on the xorb row.* Two overlapping leases (a retry, a parallel
+    shard) would overwrite each other's expiry, and the first to finish would release the
+    second's protection. One row per lease id means a release ends only its own.
+  - *Rejected: one `DELETE` for the whole consume.* Under READ COMMITTED a statement that waits
+    on a row lock re-checks that row but not a subquery on another table. A lease committed while
+    the `DELETE` waited went unseen, and the cascade dropped it. A test proves it, and the
+    two statements above are the fix.
+- **Decision 4, the answers.** v1 answers `200` with `{"result":1}` and leaves out `shard_hash`,
+  which the spec allows. v2 answers `application/x-ndjson`: events `validating` (`verified`,
+  `total`), `committing` (`stage: "uploading"`), then a terminal `result` or `error` with
+  `message` and `retryable`. The stream starts only after the body is read, the shard parsed and
+  its xorbs leased, so those faults keep ordinary status codes; after that the terminal event
+  carries success or failure. The last event repeats every 10 seconds while the rebuild runs,
+  so a client's read timeout does not fire. `retryable` is true only for faults on Sindri's side
+  (status 500 and above, logged with the request id); a malformed shard, a refused
+  reconstruction or a wrong sha256 are `400`, an exceeded limit `413`, and none is retryable.
+  A retried shard whose file is already staged with the same size only adds the missing links.
+- **Decision 4, concurrency and slow bodies.** Xorb uploads hold at most 16 global slots and 4
+  per (repository, actor); shards at most 4 and 1. The actor's slot is taken first, without
+  waiting, and answers `503` with `Retry-After` at its cap, so a writer that trickles bodies
+  cannot take every global slot. A CAS body must keep sending: each read extends a 30-second
+  deadline, and after 30 seconds an average below 64 KiB/s is refused. Both answer `408`.
+- **Decision 4, revocation.** A token is checked against the stored key set, so a revoked key
+  stops working on every replica. A positive answer is reused for 1 second
+  (`revocationRecheck`), so a CAS upload of many requests does not read the key table on each; a
+  revoked key may keep verifying for up to that second. Only positive answers are cached.
+- **Decision 4, now live, and the docs wait.** Xet upload is on. `docs/clients/huggingface.md`
+  and the UI hint still tell users of `huggingface_hub` 2.x to set `HF_HUB_DISABLE_XET=1`; both
+  change in PR 4, after the real-client proof, not before it.

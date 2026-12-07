@@ -821,8 +821,8 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 	complete := up.Href
 
 	// Every route kind answers 401 with no credential, except the three that carry
-	// a signature and the three CAS routes that carry a Xet token (walked in
-	// TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken). A new kind is
+	// a signature and the four CAS routes (xorb, chunk, grant, shard) that carry
+	// a Xet token (walked in TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken). A new kind is
 	// bearer-protected unless it says otherwise, and this fails if one is added
 	// without a case here.
 	base := "/huggingface/" + hostedRepo
@@ -863,7 +863,7 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 			t.Errorf("kind %d (%s %s) with no credential = %d, want 401", kind, c.method, c.path, r.status)
 		}
 	}
-	if want := []routeKind{routeLFSPut, routeLFSPart, routeLFSComplete, routeCASXorb, routeCASChunk, routeCASGrant}; fmt.Sprint(skipped) != fmt.Sprint(want) {
+	if want := []routeKind{routeLFSPut, routeLFSPart, routeLFSComplete, routeCASXorb, routeCASChunk, routeCASGrant, routeCASShard}; fmt.Sprint(skipped) != fmt.Sprint(want) {
 		t.Fatalf("the routes that skip bearer auth are %v, want exactly %v", skipped, want)
 	}
 
@@ -1046,15 +1046,17 @@ func TestHFRefs_BranchesAndTagsAreCreatedAndDeletedAndBadNamesRefused(t *testing
 	}
 }
 
-// ---- Xet: off unless enabled ----
+// ---- Xet: the token is served; the rest of the Hub surface is not ----
 
-func TestHFUpload_TheXetTokenSaysToDisableXetUntilItIsEnabled(t *testing.T) {
+func TestHFUpload_TheXetWriteTokenIsServedAndTheReadTokenIsNot(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+"/api/models/acme/widget/xet-write-token/main", nil)
-	if r.status != http.StatusMethodNotAllowed || !strings.Contains(r.header.Get("X-Error-Message"), "HF_HUB_DISABLE_XET=1") ||
-		!strings.Contains(string(r.body), "HF_HUB_DISABLE_XET=1") {
-		t.Fatalf("xet-write-token = %d %s (%q), want 405 naming HF_HUB_DISABLE_XET=1", r.status, r.body, r.header.Get("X-Error-Message"))
+	if r.status != http.StatusOK || r.header.Get("X-Xet-Access-Token") == "" {
+		t.Fatalf("xet-write-token = %d %s, want 200 and a token", r.status, r.body)
+	}
+	if r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+"/api/models/acme/widget/xet-read-token/main", nil); r.status != http.StatusMethodNotAllowed {
+		t.Fatalf("xet-read-token = %d, want 405", r.status)
 	}
 	for _, path := range []string{"/cas/v1/xorbs/default/abc", "/api/agent-harnesses", "/api/spaces/acme/x", "/lfs/objects/abc"} {
 		if r := f.get("/huggingface/" + hostedRepo + path); r.status != http.StatusNotFound || r.header.Get("X-Error-Code") != "EntryNotFound" {

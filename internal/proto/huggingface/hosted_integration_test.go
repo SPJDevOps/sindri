@@ -273,7 +273,7 @@ type authCase struct {
 // TestHuggingFace_EveryRouteHasAnAuthorizationCase fails when a route kind is
 // added without a case saying how it answers a caller with no credential, one
 // who may only read, and one who may not read the repository. The three signed
-// byte routes are the exception, covered by the route-walk test for rule 7
+// byte routes and the Xet CAS routes are the exception, covered by the route-walk test for rule 7
 // (ADR 37 decision 7).
 func TestHuggingFace_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})

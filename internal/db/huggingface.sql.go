@@ -20,8 +20,10 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_parts WHERE expires_at <= now() RETURNING 1
 ), xorbs_gone AS (
     DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
+), leases_gone AS (
+    DELETE FROM hf_staged_xorb_leases WHERE leased_until <= now() RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone))::bigint AS removed
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone))::bigint AS removed
 `
 
 // Rows only, never bytes: an expired row stops being a root, and the garbage
@@ -85,20 +87,31 @@ func (q *Queries) DeleteHFStagedParts(ctx context.Context, arg DeleteHFStagedPar
 	return err
 }
 
-const deleteHFStagedXorbs = `-- name: DeleteHFStagedXorbs :exec
-DELETE FROM hf_staged_xorbs
-WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY($3::text[])
+const deleteLockedHFStagedXorbs = `-- name: DeleteLockedHFStagedXorbs :exec
+DELETE FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND x.xorb_hash = ANY($3::text[])
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_xorb_leases z
+      WHERE z.repo_id = x.repo_id AND z.actor = x.actor AND z.xorb_hash = x.xorb_hash
+        AND z.leased_until > now())
 `
 
-type DeleteHFStagedXorbsParams struct {
+type DeleteLockedHFStagedXorbsParams struct {
 	RepoID uuid.UUID `json:"repo_id"`
 	Actor  string    `json:"actor"`
 	Hashes []string  `json:"hashes"`
 }
 
-// The commit consumed these: the files that reference them root the blobs now.
-func (q *Queries) DeleteHFStagedXorbs(ctx context.Context, arg DeleteHFStagedXorbsParams) error {
-	_, err := q.db.Exec(ctx, deleteHFStagedXorbs, arg.RepoID, arg.Actor, arg.Hashes)
+// Step two: deletes the xorbs step one locked that no unexpired lease
+// protects. Under READ COMMITTED a statement that waits on a row lock re-checks
+// the row but not a subquery on another table, so the lease test must not share
+// a statement with the wait. This statement starts after the locks are held, so
+// its snapshot sees every lease that committed before them, and a lease that
+// comes later blocks on the row lock until the consume commits and then finds
+// no row.
+func (q *Queries) DeleteLockedHFStagedXorbs(ctx context.Context, arg DeleteLockedHFStagedXorbsParams) error {
+	_, err := q.db.Exec(ctx, deleteLockedHFStagedXorbs, arg.RepoID, arg.Actor, arg.Hashes)
 	return err
 }
 
@@ -127,6 +140,33 @@ WHERE (SELECT min(n.created_at) FROM hf_signing_keys n WHERE n.seq > k.seq)
 // with it has expired by then. The newest key has no successor and stays.
 func (q *Queries) DeleteSupersededHFSigningKeys(ctx context.Context, overlapSeconds int64) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteSupersededHFSigningKeys, overlapSeconds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const extendHFStagedBlob = `-- name: ExtendHFStagedBlob :execrows
+UPDATE hf_staged_blobs SET expires_at = GREATEST(expires_at, $4::timestamptz)
+WHERE repo_id = $1 AND blob_digest = $2 AND actor = $3 AND expires_at > now()
+`
+
+type ExtendHFStagedBlobParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	BlobDigest string    `json:"blob_digest"`
+	Actor      string    `json:"actor"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// Extends the expiry of an unexpired staged blob of this scope, and says by the
+// row count whether there was one.
+func (q *Queries) ExtendHFStagedBlob(ctx context.Context, arg ExtendHFStagedBlobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, extendHFStagedBlob,
+		arg.RepoID,
+		arg.BlobDigest,
+		arg.Actor,
+		arg.ExpiresAt,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -328,6 +368,31 @@ func (q *Queries) HFPackageHasLedgerHistory(ctx context.Context, packageID uuid.
 	return has_history, err
 }
 
+const insertHFBlobXorbs = `-- name: InsertHFBlobXorbs :exec
+INSERT INTO hf_staged_blob_xorbs (repo_id, actor, blob_digest, xorb_hash)
+SELECT $1, $2, $3, unnest($4::text[])
+ON CONFLICT DO NOTHING
+`
+
+type InsertHFBlobXorbsParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Actor      string    `json:"actor"`
+	BlobDigest string    `json:"blob_digest"`
+	Hashes     []string  `json:"hashes"`
+}
+
+// Links a staged blob to the xorbs it was rebuilt from. The staged blob row must
+// exist: the foreign key says so.
+func (q *Queries) InsertHFBlobXorbs(ctx context.Context, arg InsertHFBlobXorbsParams) error {
+	_, err := q.db.Exec(ctx, insertHFBlobXorbs,
+		arg.RepoID,
+		arg.Actor,
+		arg.BlobDigest,
+		arg.Hashes,
+	)
+	return err
+}
+
 const insertHFRefEvent = `-- name: InsertHFRefEvent :exec
 INSERT INTO hf_ref_events (repository, package, ref, kind, from_commit, to_commit, actor, message)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -418,6 +483,73 @@ func (q *Queries) LatestHFRevisionDoc(ctx context.Context, arg LatestHFRevisionD
 	var blob_digest pgtype.Text
 	err := row.Scan(&blob_digest)
 	return blob_digest, err
+}
+
+const leaseHFStagedXorbs = `-- name: LeaseHFStagedXorbs :many
+WITH touched AS (
+    UPDATE hf_staged_xorbs AS x
+    SET expires_at = GREATEST(x.expires_at, $3::timestamptz)
+    WHERE x.repo_id = $1 AND x.actor = $2 AND x.expires_at > now()
+      AND x.xorb_hash = ANY($4::text[])
+    RETURNING x.xorb_hash, x.blob_digest, x.size, x.uncompressed_size, x.chunk_count, x.chunk_index
+), leased AS (
+    INSERT INTO hf_staged_xorb_leases (repo_id, actor, xorb_hash, lease_id, leased_until)
+    SELECT $1, $2, t.xorb_hash, $5::uuid, $3::timestamptz FROM touched t
+)
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM touched
+`
+
+type LeaseHFStagedXorbsParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	Until   time.Time `json:"until"`
+	Hashes  []string  `json:"hashes"`
+	LeaseID uuid.UUID `json:"lease_id"`
+}
+
+type LeaseHFStagedXorbsRow struct {
+	XorbHash         string `json:"xorb_hash"`
+	BlobDigest       string `json:"blob_digest"`
+	Size             int64  `json:"size"`
+	UncompressedSize int64  `json:"uncompressed_size"`
+	ChunkCount       int32  `json:"chunk_count"`
+	ChunkIndex       []byte `json:"chunk_index"`
+}
+
+// Leases the unexpired xorbs of this scope for a shard rebuild under one lease
+// id, and lifts their expiry to cover the lease so the rows stay roots. Expired
+// rows are skipped. Other leases of the same xorbs are untouched.
+func (q *Queries) LeaseHFStagedXorbs(ctx context.Context, arg LeaseHFStagedXorbsParams) ([]LeaseHFStagedXorbsRow, error) {
+	rows, err := q.db.Query(ctx, leaseHFStagedXorbs,
+		arg.RepoID,
+		arg.Actor,
+		arg.Until,
+		arg.Hashes,
+		arg.LeaseID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LeaseHFStagedXorbsRow{}
+	for rows.Next() {
+		var i LeaseHFStagedXorbsRow
+		if err := rows.Scan(
+			&i.XorbHash,
+			&i.BlobDigest,
+			&i.Size,
+			&i.UncompressedSize,
+			&i.ChunkCount,
+			&i.ChunkIndex,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listHFCommitFiles = `-- name: ListHFCommitFiles :many
@@ -673,6 +805,45 @@ func (q *Queries) ListHFStagedParts(ctx context.Context, arg ListHFStagedPartsPa
 	return items, nil
 }
 
+const listHFStagedXorbChunkCounts = `-- name: ListHFStagedXorbChunkCounts :many
+SELECT xorb_hash, chunk_count FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY($3::text[])
+`
+
+type ListHFStagedXorbChunkCountsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Hashes []string  `json:"hashes"`
+}
+
+type ListHFStagedXorbChunkCountsRow struct {
+	XorbHash   string `json:"xorb_hash"`
+	ChunkCount int32  `json:"chunk_count"`
+}
+
+// The chunk count of each unexpired xorb of this scope among the hashes, without
+// the index, so a shard's work can be capped before any index is read.
+func (q *Queries) ListHFStagedXorbChunkCounts(ctx context.Context, arg ListHFStagedXorbChunkCountsParams) ([]ListHFStagedXorbChunkCountsRow, error) {
+	rows, err := q.db.Query(ctx, listHFStagedXorbChunkCounts, arg.RepoID, arg.Actor, arg.Hashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFStagedXorbChunkCountsRow{}
+	for rows.Next() {
+		var i ListHFStagedXorbChunkCountsRow
+		if err := rows.Scan(&i.XorbHash, &i.ChunkCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHFStagedXorbs = `-- name: ListHFStagedXorbs :many
 SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
 WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
@@ -715,6 +886,53 @@ func (q *Queries) ListHFStagedXorbs(ctx context.Context, arg ListHFStagedXorbsPa
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockConsumedHFStagedXorbs = `-- name: LockConsumedHFStagedXorbs :many
+SELECT x.xorb_hash FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND l.blob_digest = ANY($3::text[]))
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND NOT (l.blob_digest = ANY($3::text[])))
+ORDER BY x.xorb_hash
+FOR UPDATE OF x
+`
+
+type LockConsumedHFStagedXorbsParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	Digests []string  `json:"digests"`
+}
+
+// Step one of consuming xorbs, in the transaction that deletes the consumed
+// staged blobs and before it, so the links are still there. Locks, in hash
+// order so two consumes cannot deadlock, the xorbs of the scope that those
+// blobs were rebuilt from and that no other staged blob still links. Whether a
+// shard leases them is NOT decided here: DeleteLockedHFStagedXorbs decides it
+// in a later statement, with a snapshot taken after these locks are held.
+func (q *Queries) LockConsumedHFStagedXorbs(ctx context.Context, arg LockConsumedHFStagedXorbsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, lockConsumedHFStagedXorbs, arg.RepoID, arg.Actor, arg.Digests)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var xorb_hash string
+		if err := rows.Scan(&xorb_hash); err != nil {
+			return nil, err
+		}
+		items = append(items, xorb_hash)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -800,6 +1018,23 @@ func (q *Queries) LockHFStagedXorb(ctx context.Context, arg LockHFStagedXorbPara
 	var expired bool
 	err := row.Scan(&expired)
 	return expired, err
+}
+
+const releaseHFStagedXorbs = `-- name: ReleaseHFStagedXorbs :exec
+DELETE FROM hf_staged_xorb_leases
+WHERE repo_id = $1 AND actor = $2 AND lease_id = $3
+`
+
+type ReleaseHFStagedXorbsParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	LeaseID uuid.UUID `json:"lease_id"`
+}
+
+// Ends one lease and no other.
+func (q *Queries) ReleaseHFStagedXorbs(ctx context.Context, arg ReleaseHFStagedXorbsParams) error {
+	_, err := q.db.Exec(ctx, releaseHFStagedXorbs, arg.RepoID, arg.Actor, arg.LeaseID)
+	return err
 }
 
 const setVersionManifest = `-- name: SetVersionManifest :exec

@@ -105,6 +105,13 @@ type HfStagedBlob struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
+type HfStagedBlobXorb struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Actor      string    `json:"actor"`
+	BlobDigest string    `json:"blob_digest"`
+	XorbHash   string    `json:"xorb_hash"`
+}
+
 type HfStagedPart struct {
 	RepoID     uuid.UUID `json:"repo_id"`
 	Actor      string    `json:"actor"`
@@ -125,6 +132,14 @@ type HfStagedXorb struct {
 	ChunkCount       int32     `json:"chunk_count"`
 	ChunkIndex       []byte    `json:"chunk_index"`
 	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+type HfStagedXorbLease struct {
+	RepoID      uuid.UUID `json:"repo_id"`
+	Actor       string    `json:"actor"`
+	XorbHash    string    `json:"xorb_hash"`
+	LeaseID     uuid.UUID `json:"lease_id"`
+	LeasedUntil time.Time `json:"leased_until"`
 }
 
 type Job struct {

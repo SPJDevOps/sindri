@@ -118,6 +118,7 @@ func TestSignedURL_ARevocationOnAnotherReplicaStopsItsURLsOnTheNextRequest(t *te
 	if _, err := k.verify(t.Context(), f.method, f.action, f.repo, f.oid, f.part, v); err != nil {
 		t.Fatalf("verify before revocation: %v", err)
 	}
+	now = now.Add(revocationRecheck) // the positive answer above is no longer reused
 
 	// Another replica rotates with --revoke-previous: the database now holds only
 	// a new key, while this keyring's cache is still fresh and holds the old one.
@@ -302,5 +303,45 @@ func TestXetToken_NoActorMintsNothing(t *testing.T) {
 	k := testKeyring(&now, registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")})
 	if token, _, err := k.mintXetToken(t.Context(), "hosted", ""); err == nil || token != "" {
 		t.Fatalf("mintXetToken with no actor = %q, %v; want an error", token, err)
+	}
+}
+
+func TestKeyring_ARevokedKeyIsAcceptedWithinTheRecheckWindowAndRefusedAfter(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, key)
+	token, _, err := k.mintXetToken(t.Context(), "hosted", "token:alice")
+	if err != nil {
+		t.Fatalf("mintXetToken: %v", err)
+	}
+	reads := 0
+	k.read = func(context.Context) ([]registry.HFSigningKey, error) {
+		reads++
+		return []registry.HFSigningKey{key}, nil
+	}
+	if _, err := k.verifyXetToken(t.Context(), "hosted", token); err != nil {
+		t.Fatalf("verify before revocation: %v", err)
+	}
+	// The key is revoked in the store.
+	k.read = func(context.Context) ([]registry.HFSigningKey, error) {
+		reads++
+		return []registry.HFSigningKey{{ID: "k2", Secret: []byte("fedcba9876543210fedcba9876543210")}}, nil
+	}
+	reads = 0
+	now = now.Add(revocationRecheck - time.Millisecond)
+	if _, err := k.verifyXetToken(t.Context(), "hosted", token); err != nil {
+		t.Fatalf("verify inside the window: %v, want accepted from the cached answer", err)
+	}
+	if reads != 0 {
+		t.Fatalf("verify inside the window read the store %d times, want 0", reads)
+	}
+	now = now.Add(time.Millisecond)
+	if _, err := k.verifyXetToken(t.Context(), "hosted", token); !errors.Is(err, errBadSignature) {
+		t.Fatalf("verify after the window = %v, want errBadSignature", err)
+	}
+	// A negative answer is not cached: the next request reloads again.
+	reads = 0
+	if _, err := k.verifyXetToken(t.Context(), "hosted", token); !errors.Is(err, errBadSignature) {
+		t.Fatalf("second verify = %v, want errBadSignature", err)
 	}
 }
