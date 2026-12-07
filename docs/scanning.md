@@ -178,7 +178,7 @@ curl -fsS -H "Authorization: Bearer $SINDRI_TOKEN" \
   "metadata": {
     "producer": "sindri",
     "scanner": "trivy",
-    "scanner_version": "0.76.2",
+    "scanner_version": "0.77.0",
     "db_updated_at": "2026-11-10T18:34:12.5Z",
     "severity_counts": {"CRITICAL": 1, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0},
     "vulnerabilities": [{"id": "CVE-2021-36159", "severity": "CRITICAL", "package": "apk-tools", "installed": "2.10.6-r0", "fixed": "2.10.7-r0"}],
@@ -438,14 +438,14 @@ newest vulnerabilities the database does not know yet.
 
 If you cannot run a registry, fill the cache directly and tell Trivy never to download.
 On a machine with internet access, use the same Trivy version as the `-trivy` image
-(0.76.2 at the time of writing; the version is in `scanner_version` on any scan):
+(0.77.0 at the time of writing; the version is in `scanner_version` on any scan):
 
 <!-- scan:preseed -->
 ```bash
 mkdir -p trivy-cache
-docker run --rm -v "$PWD/trivy-cache:/cache" aquasec/trivy:0.76.2 \
+docker run --rm -v "$PWD/trivy-cache:/cache" aquasec/trivy:0.77.0 \
   image --download-db-only --cache-dir /cache
-docker run --rm -v "$PWD/trivy-cache:/cache" aquasec/trivy:0.76.2 \
+docker run --rm -v "$PWD/trivy-cache:/cache" aquasec/trivy:0.77.0 \
   image --download-java-db-only --cache-dir /cache
 tar -C trivy-cache -czf trivy-cache.tar.gz .
 ```
