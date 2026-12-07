@@ -855,3 +855,28 @@ func TestHFXetShard_AnotherRepoIDInTheSameRepositoryReusesTheKnowledge(t *testin
 		t.Errorf("downloaded %d bytes, want %d, and they differ", len(got.body), len(content))
 	}
 }
+
+// The query is not counted: the status alone shows the shard was refused, and
+// the registry tests show the query itself returns nothing beyond a kept list.
+func TestHFXetShard_ATermPastTheKeptChunkListIsRefusedBeforeAnyRangeIsRead(t *testing.T) {
+	e := newShardEnv(t)
+	e.consumed()
+	file, _ := newTestFile(span{e.a, 0, 3})
+	file.Terms[0].ChunkEnd = 1 << 30
+	r := e.f.postShard(e.token, hostedRepo, 1, e.shard(file))
+	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "HF_XET_CACHE") {
+		t.Fatalf("a term past the list = %d %s, want 400 with the cache hint", r.status, r.body)
+	}
+	e.f.wantNothingStaged()
+}
+
+func TestHFXetShard_MoreDistinctKnownTermsThanTheCapIsRefused(t *testing.T) {
+	e := newShardEnvWith(t, fixtureOptions{maxKnownTerms: 2})
+	e.consumed()
+	file, _ := newTestFile(span{e.a, 0, 1}, span{e.a, 1, 2}, span{e.a, 2, 3})
+	r := e.f.postShard(e.token, hostedRepo, 1, e.shard(file))
+	if r.status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("= %d %s, want 413", r.status, r.body)
+	}
+	e.f.wantNothingStaged()
+}

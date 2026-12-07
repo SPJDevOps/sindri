@@ -1333,6 +1333,8 @@ func TestHFXorbKnowledge_ReturnsEveryRangeATermNeedsHoweverManyThereAre(t *testi
 			body := []byte("a xorb fragmented by sparse edits")
 			d := f.consumeWithRanges("alice", "a file", body)
 			f.addSingleChunkRanges(xorbHash(body), d, 100, 40)
+			// The read clamps a term to the kept list, so the list must reach the ranges.
+			f.exec(`UPDATE hf_xorb_chunks SET chunk_count = 200`)
 			got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []registry.HFXorbTerm{{Xorb: xorbHash(body), ChunkStart: tc.start, ChunkEnd: tc.end}})
 			if err != nil {
 				t.Fatal(err)
@@ -1378,9 +1380,36 @@ func TestHFXorbKnowledge_AnUnplacedBlobsRangesAreNotReturnedForATerm(t *testing.
 	body := []byte("a xorb whose file is unplaced")
 	d := f.consumeWithRanges("alice", "a file", body)
 	f.addSingleChunkRanges(xorbHash(body), d, 100, 3)
+	f.exec(`UPDATE hf_xorb_chunks SET chunk_count = 200`)
 	f.exec(`DELETE FROM repository_blobs`)
 	got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []registry.HFXorbTerm{{Xorb: xorbHash(body), ChunkStart: 100, ChunkEnd: 103}})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("knowledge = %v, %v, want none", got, err)
+	}
+}
+
+func TestHFXorbKnowledge_ATermOverAXorbWithNoChunkListReturnsNoRows(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb whose list is gone")
+	d := f.consumeWithRanges("alice", "a file", body)
+	f.exec(`DELETE FROM hf_xorb_chunks`)
+	got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []registry.HFXorbTerm{{Xorb: xorbHash(body), ChunkStart: 0, ChunkEnd: 3}})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("knowledge = %v, %v, want none", got, err)
+	}
+	_ = d
+}
+
+func TestHFXorbKnowledge_AHugeTermIsLimitedToTheKeptListNotTheClaimedWidth(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb with many ranges and a short list")
+	d := f.consumeWithRanges("alice", "a file", body) // list of 3 chunks
+	f.addSingleChunkRanges(xorbHash(body), d, 0, 40)
+	got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []registry.HFXorbTerm{{Xorb: xorbHash(body), ChunkStart: 1, ChunkEnd: 1 << 30}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(got[xorbHash(body)].Ranges); n > 2 {
+		t.Fatalf("%d ranges for a term spanning 2 chunks of the list, want at most 2", n)
 	}
 }

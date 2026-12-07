@@ -60,6 +60,11 @@ const (
 	// hold, which is what the leased indexes' memory is made of.
 	maxShardXorbs       = 1 << 14
 	maxShardIndexChunks = 1 << 21
+	// maxShardKnownTerms caps the distinct terms of known xorbs one shard may
+	// carry. The knowledge read runs a lookup per term, so this bounds its
+	// round of lookups; the rows it returns are at most the sum of the terms'
+	// validated spans, which maxShardIndexChunks bounds.
+	maxShardKnownTerms = 1 << 16
 	// leaseTimeout bounds leasing and releasing, which run detached from the
 	// request so a client that gave up cannot leave a lease behind.
 	leaseTimeout = 30 * time.Second
@@ -449,7 +454,17 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		}
 	}
 	if len(unstaged) > 0 {
-		known, err := h.reg.HFXorbKnowledge(r.Context(), rt.repo, shardTerms(shard, unstaged))
+		// Refuse terms the kept chunk lists cannot hold before the query, so what it
+		// is given is already inside each list.
+		terms, err := h.validKnownTerms(r.Context(), rt.repo, shardTerms(shard, unstaged), unstaged)
+		if errors.Is(err, errBadKnownTerm) {
+			writeAPIError(w, hubError{http.StatusBadRequest, "", errUnstagedXorb})
+			return
+		}
+		var known map[string]registry.HFKnownXorb
+		if err == nil {
+			known, err = h.reg.HFXorbKnowledge(r.Context(), rt.repo, terms)
+		}
 		if err == nil {
 			err = xorbs.addKnown(known, h.maxIndexChunks)
 		}
@@ -540,6 +555,27 @@ func shardTerms(s xet.Shard, names []string) []registry.HFXorbTerm {
 	return out
 }
 
+// errBadKnownTerm marks a term over a xorb whose kept chunk list is missing, or
+// whose chunks are not inside it.
+var errBadKnownTerm = errors.New("a term the kept chunk list cannot hold")
+
+// validKnownTerms checks every term of a known xorb against the kept chunk
+// count: the xorb must have a list, and the term must be a non-empty range
+// inside it. A term outside would be refused by PlanFile anyway.
+func (h *handler) validKnownTerms(ctx context.Context, repo string, terms []registry.HFXorbTerm, unstaged []string) ([]registry.HFXorbTerm, error) {
+	counts, err := h.reg.HFXorbKnowledgeCounts(ctx, repo, unstaged)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range terms {
+		n, ok := counts[t.Xorb]
+		if !ok || t.ChunkStart >= t.ChunkEnd || int64(t.ChunkEnd) > n {
+			return nil, errBadKnownTerm
+		}
+	}
+	return terms, nil
+}
+
 // shardTermXorbNames lists the xorbs a shard's terms name, once each. Only these
 // are ever read, so only these are leased.
 func shardTermXorbNames(s xet.Shard) []string {
@@ -597,6 +633,9 @@ func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names 
 		}
 		seen[t] = true
 		span += min(int64(t.ChunkEnd), n) - min(int64(t.ChunkStart), n)
+	}
+	if len(seen) > h.maxKnownTerms {
+		return fmt.Errorf("%w: the shard has %d distinct terms of known xorbs, more than %d", xet.ErrLimit, len(seen), h.maxKnownTerms)
 	}
 	if span > h.maxIndexChunks {
 		return fmt.Errorf("%w: the shard's terms of known xorbs span %d chunks, more than %d", xet.ErrLimit, span, h.maxIndexChunks)

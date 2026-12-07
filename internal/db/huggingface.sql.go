@@ -1087,6 +1087,7 @@ FROM (
     JOIN unnest($3::int[]) WITH ORDINALITY AS s(chunk_start, n) ON s.n = h.n
     JOIN unnest($4::int[]) WITH ORDINALITY AS e(chunk_end, n) ON e.n = h.n
 ) t
+JOIN hf_xorb_chunks c ON c.repo_id = $1 AND c.xorb_hash = t.xorb_hash
 CROSS JOIN LATERAL (
     SELECT x.chunk_start, x.chunk_end, x.blob_digest, x.file_offset
     FROM hf_xorb_ranges x
@@ -1095,7 +1096,7 @@ CROSS JOIN LATERAL (
       AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = x.repo_id AND pb.digest = x.blob_digest)
     ORDER BY (least(x.chunk_end, t.chunk_end) - greatest(x.chunk_start, t.chunk_start)) DESC,
              x.created_at DESC, x.chunk_start, x.file_offset
-    LIMIT (t.chunk_end - t.chunk_start)
+    LIMIT (least(t.chunk_end, c.chunk_count) - least(t.chunk_start, c.chunk_count))
 ) r
 `
 
@@ -1120,6 +1121,9 @@ type ListHFXorbPlacedRangesRow struct {
 // than it has chunks, so each is limited to that many: the widest overlap
 // first, then the newest. The rows are bounded by the chunks the terms span. A
 // range two terms share comes back once per term; the caller merges.
+// The kept chunk list bounds each term, whatever the caller sent: a xorb with
+// no list yields no rows, and a term is limited to the chunks it spans inside
+// the list, not to the width the client claimed.
 func (q *Queries) ListHFXorbPlacedRanges(ctx context.Context, arg ListHFXorbPlacedRangesParams) ([]ListHFXorbPlacedRangesRow, error) {
 	rows, err := q.db.Query(ctx, listHFXorbPlacedRanges,
 		arg.RepoID,

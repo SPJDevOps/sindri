@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -877,6 +878,9 @@ func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, terms [
 		if t.ChunkStart >= t.ChunkEnd || seenTerm[t] {
 			continue
 		}
+		if t.ChunkEnd > math.MaxInt32 {
+			return nil, fmt.Errorf("%w: a term ends at chunk %d", ErrInvalidInput, t.ChunkEnd)
+		}
 		seenTerm[t] = true
 		p.XorbHashes = append(p.XorbHashes, t.Xorb)
 		p.Starts = append(p.Starts, int32(t.ChunkStart)) //nolint:gosec // G115: a chunk index is bounded by the xorb's chunk cap
@@ -929,8 +933,8 @@ func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, terms [
 }
 
 // HFXorbKnowledgeCounts returns the chunk count of each of these xorbs that
-// HFXorbKnowledge would return for a term of them, without reading an index, so a caller can bound
-// its work first.
+// HFXorbKnowledge would return for a term of them, without reading an index,
+// so a caller can bound its work first.
 func (r *Registry) HFXorbKnowledgeCounts(ctx context.Context, repoName string, hashes []string) (map[string]int64, error) {
 	out := map[string]int64{}
 	if len(hashes) == 0 {
@@ -1091,8 +1095,8 @@ func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (
 // since consumption only deletes xorb rows that a link names and nothing reads a
 // link otherwise. It takes no ranges, by design: the staged bytes were never
 // checked against these terms, so only a rebuild Sindri produced from them
-// (StageHFRebuilt) may say where they landed. If the staged blob row does not exist or has expired it fails
-// with ErrHFNotStaged and writes nothing.
+// (StageHFRebuilt) may say where they landed. If the staged blob row does not
+// exist or has expired it fails with ErrHFNotStaged and writes nothing.
 func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string, expires time.Time) error {
 	if len(xorbHashes) == 0 {
 		return nil

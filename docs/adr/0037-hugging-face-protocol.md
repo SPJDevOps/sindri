@@ -1202,7 +1202,12 @@ work). Consume at commit, as decided above, breaks a client that trusts its own 
   read is bounded by the same cap. The adapter merges the ranges of all terms of a xorb into
   one set that `cover` and the reader use. After the lists are fetched, `addKnown` re-sums the
   chunks of every staged and known xorb against the cap and refuses with 413 if they exceed it,
-  which closes the race between counting and fetching. `checkShardWork` counts a known xorb's chunks (`HFXorbKnowledgeCounts`, no index read) toward
+  which closes the race between counting and fetching. The terms are validated
+  before the query: a term over a xorb with no kept list, or with `start >= end` or
+  `end > chunk_count`, is refused with the 400 cache hint, and the query itself joins
+  `hf_xorb_chunks` and limits each term to `least(end, chunk_count) - least(start, chunk_count)`,
+  so a client-claimed width never sets the row limit. A shard with more than
+  `maxShardKnownTerms` (65536) distinct known terms is refused with 413. `checkShardWork` counts a known xorb's chunks (`HFXorbKnowledgeCounts`, no index read) toward
   `MaxShardChunks` like a staged one, so reusing a cache costs what uploading it would. A xorb
   that is staged by this actor wins over the kept knowledge: one source per xorb.
 - **Decision 4, defence against poisoned knowledge.**
