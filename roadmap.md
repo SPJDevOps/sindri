@@ -1716,6 +1716,22 @@ tests, not by a live throttle. The release also publishes SIN-139's vLLM page fi
 completes Sprint 17, which was closed early. Xet upload (SIN-136) remains for Sprint 18 and
 v1.11.0, so the M15 epic SIN-127 stays open.
 
+**v1.10.2 ✅ (2026-12-07): dependency updates and the Artifact Hub listing.** A patch release
+with no behaviour change, cut so that the following reach deployments:
+- The `-trivy` image moves to Trivy 0.77.0 (#113). Its index digest was checked against the
+  tag, and its cosign signature verified against `aquasecurity/trivy`'s
+  `reusable-release.yaml` at `refs/tags/v0.77.0`. The pins in `Dockerfile.trivy` and
+  `internal/testsupport/trivy.go` moved together, so the tests ran the Trivy that ships.
+- aws-sdk-go-v2 (#115) and goose 3.30.2 (#116) are updated in the binary.
+- The chart's Artifact Hub repository metadata (#110) is pushed for the first time, as the
+  `artifacthub.io` tag beside the chart, which the verified-publisher listing needs.
+
+Also in the release: the postgres `18-alpine` pins all move to one digest (#114, #117);
+CI moves to `actions/download-artifact@v8` (#112) and runs in four integration shards (#111);
+and an accidentally committed coverage profile is no longer tracked (#118). CI on main and
+the release workflow passed on 9629b56. v1.10.2 is published with binaries, the 1.10.2 and
+1.10.2-trivy images (amd64 and arm64), the 1.10.2 chart, and the docs site.
+
 ---
 
 ### Later
