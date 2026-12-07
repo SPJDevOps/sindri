@@ -1,6 +1,7 @@
 package xet
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -83,14 +84,59 @@ func (p FilePlan) Reads(yield func(ChunkRead) bool) {
 	}
 }
 
+// TermReads is one term of a plan with its place in the xorb blob: the chunks
+// of a term are contiguous, so a reader fetches [Offset, Offset+Length) once and
+// decodes its chunks one after another.
+type TermReads struct {
+	Term TermRead
+	// Offset is where the term's first chunk header starts in the xorb blob.
+	Offset int64
+	// Length is the bytes from Offset to the end of the term's last chunk, which
+	// the layout check bounded by the blob's size.
+	Length int64
+	xorb   Hash
+	chunks []XorbChunk
+}
+
+// Len is the number of chunks of the term.
+func (t TermReads) Len() int { return len(t.chunks) }
+
+// At is the i-th chunk read of the term.
+func (t TermReads) At(i int) ChunkRead {
+	c := t.chunks[i]
+	return ChunkRead{
+		Xorb: t.xorb, Hash: c.Hash, Offset: c.Offset, CompressedSize: c.CompressedSize,
+		UncompressedSize: c.UncompressedSize, Scheme: c.Scheme,
+	}
+}
+
+// TermReads yields every term of the file in order with its single byte range.
+// It allocates nothing per chunk.
+func (p FilePlan) TermReads(yield func(TermReads) bool) {
+	for _, t := range p.Terms {
+		x := p.xorbs[t.Xorb]
+		chunks := x.Chunks[t.Start:t.End]
+		last := chunks[len(chunks)-1]
+		first := chunks[0]
+		if !yield(TermReads{
+			Term: t, Offset: first.Offset, Length: last.Offset + ChunkHeaderSize + int64(last.CompressedSize) - first.Offset,
+			xorb: x.Hash, chunks: chunks,
+		}) {
+			return
+		}
+	}
+}
+
 func refuse(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrBadReconstruction, fmt.Sprintf(format, args...))
 }
 
-// checkLayout verifies the index fits the blob: offsets are non-negative and
+// CheckLayout verifies the index fits the blob: offsets are non-negative and
 // every chunk, header included, ends at or before the next chunk (or the
-// blob's end), so no read reaches into a neighbour or past the blob.
-func (x StagedXorb) checkLayout() error {
+// blob's end), so no read reaches into a neighbour or past the blob. A caller
+// runs it once per xorb when it decodes the index, before PlanFile, which relies
+// on it and does not repeat it per file.
+func (x StagedXorb) CheckLayout() error {
 	if x.Size < 0 {
 		return refuse("xorb %s has a negative size", x.Hash)
 	}
@@ -130,10 +176,17 @@ type termCheck struct {
 // staged and returns the plan that rebuilds it. Terms may overlap and repeat.
 // Every verification hash and the file hash are recomputed; none is trusted.
 // A file with no terms is refused: a Xet file must have content. maxSize
-// bounds the rebuilt size, and MaxFileChunks the chunk steps. Memory is O(terms plus distinct ranges), never
-// O(chunks of the file).
+// bounds the rebuilt size, and MaxFileChunks the chunk steps. Memory is O(terms
+// plus distinct ranges), never O(chunks of the file). Every xorb in xorbs must
+// have passed StagedXorb.CheckLayout.
 func PlanFile(f FileInfo, xorbs map[Hash]StagedXorb, maxSize int64) (FilePlan, error) {
 	return planFile(f, xorbs, planLimits{maxSize: maxSize, maxTerms: maxFileTerms, maxChunks: MaxFileChunks})
+}
+
+// PlanFileContext is PlanFile that looks at ctx every cancelCheckSteps chunk
+// steps and stops with its error once it ends.
+func PlanFileContext(ctx context.Context, f FileInfo, xorbs map[Hash]StagedXorb, maxSize int64) (FilePlan, error) {
+	return planFile(f, xorbs, planLimits{maxSize: maxSize, maxTerms: maxFileTerms, maxChunks: MaxFileChunks, check: ctx.Err})
 }
 
 // planLimits are PlanFile's bounds; tests pass smaller ones.
@@ -141,7 +194,14 @@ type planLimits struct {
 	maxSize   int64
 	maxTerms  int
 	maxChunks int64
+	// check, when set, is called every cancelCheckSteps chunk steps; an error
+	// stops the plan.
+	check func() error
 }
+
+// cancelCheckSteps is how many chunk steps PlanFileContext follows between
+// looks at its context.
+const cancelCheckSteps = 4096
 
 func planFile(f FileInfo, xorbs map[Hash]StagedXorb, lim planLimits) (FilePlan, error) {
 	if len(f.Terms) == 0 {
@@ -153,10 +213,10 @@ func planFile(f FileInfo, xorbs map[Hash]StagedXorb, lim planLimits) (FilePlan, 
 	if len(f.Terms) > lim.maxTerms {
 		return FilePlan{}, refuse("file has %d terms, more than %d", len(f.Terms), lim.maxTerms)
 	}
-	checked := make(map[Hash]bool)
 	ranges := make(map[termKey]termCheck)
 	plan := FilePlan{Terms: make([]TermRead, 0, len(f.Terms)), xorbs: make(map[Hash]StagedXorb)}
 	var hashes []Hash
+	var nextCheck int64
 	var fh FileHashStream
 	for i, t := range f.Terms {
 		x, ok := xorbs[t.XorbHash]
@@ -166,12 +226,6 @@ func planFile(f FileInfo, xorbs map[Hash]StagedXorb, lim planLimits) (FilePlan, 
 		if x.Hash != t.XorbHash {
 			return FilePlan{}, refuse("staged xorb filed under %s is %s", t.XorbHash, x.Hash)
 		}
-		if !checked[x.Hash] {
-			if err := x.checkLayout(); err != nil {
-				return FilePlan{}, err
-			}
-			checked[x.Hash] = true
-		}
 		if t.ChunkStart >= t.ChunkEnd || uint64(t.ChunkEnd) > uint64(len(x.Chunks)) {
 			return FilePlan{}, refuse("term %d range [%d,%d) is outside xorb %s's %d chunks",
 				i, t.ChunkStart, t.ChunkEnd, x.Hash, len(x.Chunks))
@@ -179,6 +233,12 @@ func planFile(f FileInfo, xorbs map[Hash]StagedXorb, lim planLimits) (FilePlan, 
 		plan.Chunks += int64(t.ChunkEnd - t.ChunkStart)
 		if plan.Chunks > lim.maxChunks {
 			return FilePlan{}, refuse("file follows more than %d chunks", lim.maxChunks)
+		}
+		if lim.check != nil && plan.Chunks >= nextCheck {
+			nextCheck = plan.Chunks + cancelCheckSteps
+			if err := lim.check(); err != nil {
+				return FilePlan{}, fmt.Errorf("planning a file: %w", err)
+			}
 		}
 		plan.xorbs[x.Hash] = x
 		chunks := x.Chunks[t.ChunkStart:t.ChunkEnd]

@@ -51,6 +51,15 @@ const (
 	// shardHeartbeat is how often a v2 stream repeats its last event while a
 	// rebuild runs, so the client's read timeout never fires.
 	shardHeartbeat = 10 * time.Second
+	// actorSlotWait is how long a shard waits for its actor's slot before it
+	// answers 503: a retry of a shard still running waits for the first attempt
+	// instead of being refused, since hf_xet gives up after five refusals.
+	actorSlotWait = 2 * time.Minute
+	// maxShardXorbs and maxShardIndexChunks cap the work a shard may lease before
+	// any index is read: the distinct xorbs its terms name, and the chunks they
+	// hold, which is what the leased indexes' memory is made of.
+	maxShardXorbs       = 1 << 14
+	maxShardIndexChunks = 1 << 21
 	// leaseTimeout bounds leasing and releasing, which run detached from the
 	// request so a client that gave up cannot leave a lease behind.
 	leaseTimeout = 30 * time.Second
@@ -80,30 +89,59 @@ type actorKey struct {
 	shard       bool
 }
 
-// actorSlots counts uploads in flight per actorKey. Entries leave at zero, so
-// the map is as large as the uploads in flight.
+// actorSlots counts uploads in flight per actorKey. Entries leave when no
+// upload holds or waits for one, so the map is as large as the uploads in
+// flight.
 type actorSlots struct {
 	mu sync.Mutex
-	n  map[actorKey]int
+	n  map[actorKey]*actorSem
 }
 
-func (a *actorSlots) take(k actorKey, limit int) (release func(), ok bool) {
+// actorSem is the slots of one key. users counts holders and waiters.
+type actorSem struct {
+	slots chan struct{}
+	users int
+}
+
+// take gets one of limit slots of k. With wait zero it never blocks and refuses
+// at once when the actor is at its cap; otherwise it waits for a slot, bounded
+// by ctx and by wait.
+func (a *actorSlots) take(ctx context.Context, k actorKey, limit int, wait time.Duration) (release func(), ok bool) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.n[k] >= limit {
-		return nil, false
-	}
 	if a.n == nil {
-		a.n = map[actorKey]int{}
+		a.n = map[actorKey]*actorSem{}
 	}
-	a.n[k]++
-	return func() {
+	sem := a.n[k]
+	if sem == nil {
+		sem = &actorSem{slots: make(chan struct{}, limit)}
+		a.n[k] = sem
+	}
+	sem.users++
+	a.mu.Unlock()
+	leave := func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.n[k]--; a.n[k] <= 0 {
+		if sem.users--; sem.users <= 0 {
 			delete(a.n, k)
 		}
-	}, true
+	}
+	select {
+	case sem.slots <- struct{}{}:
+		return func() { <-sem.slots; leave() }, true
+	default:
+	}
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case sem.slots <- struct{}{}:
+			return func() { <-sem.slots; leave() }, true
+		case <-t.C:
+		case <-ctx.Done():
+		}
+	}
+	leave()
+	return nil, false
 }
 
 func (h *handler) busy(w http.ResponseWriter) {
@@ -111,10 +149,12 @@ func (h *handler) busy(w http.ResponseWriter) {
 	writeAPIError(w, hubError{http.StatusServiceUnavailable, "", "the server is busy: retry"})
 }
 
-// takeSlots takes the actor's slot, without waiting (503 at once when the actor
-// is at its cap), and then a global slot, waiting under the request context.
-func (h *handler) takeSlots(w http.ResponseWriter, r *http.Request, sem chan struct{}, k actorKey, limit int) (release func(), ok bool) {
-	releaseActor, ok := h.actors.take(k, limit)
+// takeSlots takes the actor's slot and then a global slot, waiting for the
+// global one under the request context. A shard (wait > 0) waits for its
+// actor's slot too, holding no global slot meanwhile, and is told 503 only when
+// the wait ends; a xorb (wait 0) is refused at once when the actor is at its cap.
+func (h *handler) takeSlots(w http.ResponseWriter, r *http.Request, sem chan struct{}, k actorKey, limit int, wait time.Duration) (release func(), ok bool) {
+	releaseActor, ok := h.actors.take(r.Context(), k, limit, wait)
 	if !ok {
 		h.busy(w)
 		return nil, false
@@ -125,6 +165,22 @@ func (h *handler) takeSlots(w http.ResponseWriter, r *http.Request, sem chan str
 		return nil, false
 	}
 	return func() { releaseGlobal(); releaseActor() }, true
+}
+
+// deadlineSetter is the body's SetReadDeadline for w. A writer that cannot set
+// one (http.ErrNotSupported) leaves the stall rule to the rate check alone;
+// that is logged once, at debug level.
+func (h *handler) deadlineSetter(w http.ResponseWriter) func(time.Time) error {
+	rc := http.NewResponseController(w)
+	return func(t time.Time) error {
+		err := rc.SetReadDeadline(t)
+		if errors.Is(err, http.ErrNotSupported) {
+			h.noDeadline.Do(func() {
+				h.log.Debug("hugging face upload: the response writer cannot set a read deadline, so a body that stops is not cut until the server's own timeouts")
+			})
+		}
+		return err
+	}
 }
 
 // stallReader enforces a minimum transfer rate on a request body. Each Read
@@ -206,13 +262,13 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		writeAPIError(w, hubError{http.StatusBadRequest, "", "a shard needs a Content-Length between 1 and the shard size limit"})
 		return
 	}
-	release, ok := h.takeSlots(w, r, h.shardSem, actorKey{rt.repo, g.actor, true}, maxShardsPerActor)
+	release, ok := h.takeSlots(w, r, h.shardSem, actorKey{rt.repo, g.actor, true}, maxShardsPerActor, h.actorWait)
 	if !ok {
 		return
 	}
 	defer release()
 
-	body := newStallReader(r.Body, http.NewResponseController(w).SetReadDeadline, h.bodyStall, h.minBodyRate)
+	body := newStallReader(r.Body, h.deadlineSetter(w), h.bodyStall, h.minBodyRate)
 	shard, err := xet.ParseShard(body)
 	body.finish()
 	if err != nil {
@@ -224,10 +280,19 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		return
 	}
 
-	// Lease every xorb the shard names, detached so that a request that ends
-	// mid-call cannot leave a lease nobody releases.
+	// Cap the work before any index is read: the distinct xorbs its terms name,
+	// and the chunks they hold. Only term xorbs are read, so only they are
+	// leased; a xorb named by CAS info alone is never used.
+	names := shardTermXorbNames(shard)
+	if err := h.checkShardWork(r.Context(), rt.repo, g.actor, names); err != nil {
+		h.writeShardFault(w, r, err)
+		return
+	}
+
+	// Lease them, detached so that a request that ends mid-call cannot leave a
+	// lease nobody releases.
 	leaseCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), leaseTimeout)
-	leaseID, leased, err := h.reg.LeaseHFXorbs(leaseCtx, rt.repo, g.actor, shardXorbNames(shard), h.now().Add(xorbLease))
+	leaseID, leased, err := h.reg.LeaseHFXorbs(leaseCtx, rt.repo, g.actor, names, h.now().Add(xorbLease))
 	cancel()
 	if err != nil {
 		h.writeShardFault(w, r, err)
@@ -256,7 +321,7 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 	for _, f := range shard.Files {
 		for _, t := range f.Terms {
 			if _, ok := xorbs.staged[t.XorbHash]; !ok {
-				writeAPIError(w, hubError{http.StatusBadRequest, "", "a referenced xorb was not uploaded"})
+				writeAPIError(w, hubError{http.StatusBadRequest, "", errUnstagedXorb})
 				return
 			}
 		}
@@ -266,7 +331,7 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		h.streamShard(w, r, rt, g, shard, xorbs, releaseLease)
 		return
 	}
-	plans, err := verifyShard(shard, xorbs, h.chunkBudget, nil)
+	plans, err := verifyShard(r.Context(), shard, xorbs, h.chunkBudget, nil)
 	if err == nil {
 		err = h.rebuildShard(r.Context(), rt.repo, g.actor, shard, plans, xorbs)
 	}
@@ -285,7 +350,7 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 func (h *handler) streamShard(w http.ResponseWriter, r *http.Request, rt route, g grant, shard xet.Shard, xorbs shardXorbs, releaseLease func()) {
 	s := newEventStream(w)
 	s.start()
-	plans, err := verifyShard(shard, xorbs, h.chunkBudget, func(done, total int) {
+	plans, err := verifyShard(r.Context(), shard, xorbs, h.chunkBudget, func(done, total int) {
 		s.send(map[string]any{"type": "validating", "verified": done, "total": total})
 	})
 	if err == nil {
@@ -305,25 +370,45 @@ func (h *handler) streamShard(w http.ResponseWriter, r *http.Request, rt route, 
 	s.send(map[string]string{"type": "result"})
 }
 
-// shardXorbNames lists every xorb a shard names, in terms and CAS info, once.
-func shardXorbNames(s xet.Shard) []string {
+// errUnstagedXorb is the 400 for a term naming a xorb this actor did not stage
+// here. A client that reused a local xorb cache can send one.
+const errUnstagedXorb = "a referenced xorb was not uploaded to this repository by this user; " +
+	"if the client reused a local cache, clear HF_XET_CACHE and upload again"
+
+// shardTermXorbNames lists the xorbs a shard's terms name, once each. Only these
+// are ever read, so only these are leased.
+func shardTermXorbNames(s xet.Shard) []string {
 	seen := map[xet.Hash]bool{}
 	var names []string
-	add := func(h xet.Hash) {
-		if !seen[h] {
-			seen[h] = true
-			names = append(names, h.String())
-		}
-	}
 	for _, f := range s.Files {
 		for _, t := range f.Terms {
-			add(t.XorbHash)
+			if !seen[t.XorbHash] {
+				seen[t.XorbHash] = true
+				names = append(names, t.XorbHash.String())
+			}
 		}
 	}
-	for _, c := range s.Xorbs {
-		add(c.Hash)
-	}
 	return names
+}
+
+// checkShardWork refuses a shard that names too many xorbs, or whose staged
+// xorbs hold too many chunks, before their indexes are fetched.
+func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names []string) error {
+	if len(names) > h.maxXorbs {
+		return fmt.Errorf("%w: the shard's terms name %d xorbs, more than %d", xet.ErrLimit, len(names), h.maxXorbs)
+	}
+	counts, err := h.reg.HFXorbChunkCounts(ctx, repo, actor, names)
+	if err != nil {
+		return err
+	}
+	var total int64
+	for _, n := range counts {
+		total += n
+	}
+	if total > h.maxIndexChunks {
+		return fmt.Errorf("%w: the shard's xorbs hold %d chunks, more than %d", xet.ErrLimit, total, h.maxIndexChunks)
+	}
+	return nil
 }
 
 // stagedXorbs decodes the leased rows. Sindri wrote these indexes, so one that
@@ -342,7 +427,11 @@ func stagedXorbs(leased map[string]registry.HFStagedXorb) (shardXorbs, error) {
 		if err != nil {
 			return shardXorbs{}, fmt.Errorf("reading the index of staged xorb %s: %w", name, err)
 		}
-		out.staged[hash] = xet.StagedXorb{Hash: hash, Size: row.Size, Chunks: chunks}
+		sx := xet.StagedXorb{Hash: hash, Size: row.Size, Chunks: chunks}
+		if err := sx.CheckLayout(); err != nil {
+			return shardXorbs{}, err
+		}
+		out.staged[hash] = sx
 		out.blobs[hash] = row.BlobDigest
 	}
 	return out, nil
@@ -351,9 +440,10 @@ func stagedXorbs(leased map[string]registry.HFStagedXorb) (shardXorbs, error) {
 // verifyShard checks every CAS-info entry for a staged xorb and plans every
 // file, which recomputes its verification and file hashes. It writes nothing.
 // progress, when set, hears of each planned file. A CAS-info entry for a xorb
-// that is not staged is ignored: it lists a new xorb, and only a staged one can
-// be a term.
-func verifyShard(shard xet.Shard, xorbs shardXorbs, budget int64, progress func(done, total int)) ([]xet.FilePlan, error) {
+// that is not a term xorb is ignored: only term xorbs are leased, and the rest
+// are never read. ctx is checked between files and inside each plan, so a
+// cancelled request stops the work.
+func verifyShard(ctx context.Context, shard xet.Shard, xorbs shardXorbs, budget int64, progress func(done, total int)) ([]xet.FilePlan, error) {
 	for _, c := range shard.Xorbs {
 		if sx, ok := xorbs.staged[c.Hash]; ok {
 			if err := xet.CheckCASInfo(c, sx); err != nil {
@@ -367,7 +457,10 @@ func verifyShard(shard xet.Shard, xorbs shardXorbs, budget int64, progress func(
 		if steps > budget {
 			break
 		}
-		p, err := xet.PlanFile(f, xorbs.staged, maxObjectBytes)
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("verifying the shard: %w", err)
+		}
+		p, err := xet.PlanFileContext(ctx, f, xorbs.staged, maxObjectBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -411,7 +504,7 @@ func (h *handler) rebuildFile(ctx context.Context, repo, actor string, f xet.Fil
 			return err
 		}
 		if staged && size == plan.Size {
-			err := h.reg.LinkHFBlobXorbs(ctx, repo, actor, want, names)
+			err := h.reg.LinkHFBlobXorbs(ctx, repo, actor, want, names, h.now().Add(registry.HFStagedBlobTTL))
 			if err == nil || !errors.Is(err, registry.ErrHFNotStaged) {
 				return err
 			}
@@ -443,21 +536,42 @@ func planXorbNames(p xet.FilePlan) []string {
 type openRange func(ctx context.Context, d model.Digest, off, n int64) (io.ReadCloser, error)
 
 // rebuildReader yields a file's bytes by walking its plan: one bounded range
-// read per chunk, each closed before the next opens, each decoded and
-// re-hashed. It holds at most one chunk.
+// read per term, closed before the next term's opens, with each chunk decoded
+// and re-hashed in turn. It holds at most one chunk.
 type rebuildReader struct {
 	ctx   context.Context
-	next  func() (xet.ChunkRead, bool)
-	stop  func()
+	next  func() (xet.TermReads, bool)
+	halt  func()
 	blobs map[xet.Hash]model.Digest
 	open  openRange
+	term  xet.TermReads
+	i     int
+	rc    io.ReadCloser
 	buf   []byte
 	err   error
 }
 
 func newRebuildReader(ctx context.Context, plan xet.FilePlan, blobs map[xet.Hash]model.Digest, open openRange) *rebuildReader {
-	next, stop := iter.Pull(iter.Seq[xet.ChunkRead](plan.Reads))
-	return &rebuildReader{ctx: ctx, next: next, stop: stop, blobs: blobs, open: open}
+	next, halt := iter.Pull(iter.Seq[xet.TermReads](plan.TermReads))
+	return &rebuildReader{ctx: ctx, next: next, halt: halt, blobs: blobs, open: open}
+}
+
+// stop ends the walk and closes the term's reader still open.
+func (r *rebuildReader) stop() {
+	r.halt()
+	_ = r.closeTerm()
+}
+
+func (r *rebuildReader) closeTerm() error {
+	if r.rc == nil {
+		return nil
+	}
+	err := r.rc.Close()
+	r.rc = nil
+	if err != nil {
+		return fmt.Errorf("closing the read of xorb %s: %w", r.term.At(0).Xorb, err)
+	}
+	return nil
 }
 
 func (r *rebuildReader) Read(p []byte) (int, error) {
@@ -465,30 +579,39 @@ func (r *rebuildReader) Read(p []byte) (int, error) {
 		if r.err != nil {
 			return 0, r.err
 		}
-		cr, ok := r.next()
-		if !ok {
-			r.err = io.EOF
-			return 0, io.EOF
-		}
-		r.buf, r.err = r.chunk(cr)
+		r.buf, r.err = r.chunk()
 	}
 	n := copy(p, r.buf)
 	r.buf = r.buf[n:]
 	return n, nil
 }
 
-func (r *rebuildReader) chunk(cr xet.ChunkRead) ([]byte, error) {
-	blob, ok := r.blobs[cr.Xorb]
-	if !ok {
-		return nil, fmt.Errorf("xorb %s has no staged blob", cr.Xorb)
+// chunk decodes the next chunk, moving to the next term when this one is done.
+func (r *rebuildReader) chunk() ([]byte, error) {
+	if r.rc == nil || r.i >= r.term.Len() {
+		if err := r.closeTerm(); err != nil {
+			return nil, err
+		}
+		t, ok := r.next()
+		if !ok {
+			return nil, io.EOF
+		}
+		blob, ok := r.blobs[t.Term.Xorb]
+		if !ok {
+			return nil, fmt.Errorf("xorb %s has no staged blob", t.Term.Xorb)
+		}
+		rc, err := r.open(r.ctx, blob, t.Offset, t.Length)
+		if err != nil {
+			return nil, err
+		}
+		r.term, r.i, r.rc = t, 0, rc
 	}
-	rc, err := r.open(r.ctx, blob, cr.Offset, xet.ChunkHeaderSize+int64(cr.CompressedSize))
+	cr := r.term.At(r.i)
+	r.i++
+	data, err := xet.DecodeChunkAt(r.rc, cr)
 	if err != nil {
-		return nil, err
-	}
-	data, err := xet.DecodeChunkAt(rc, cr)
-	if cerr := rc.Close(); err == nil && cerr != nil {
-		err = fmt.Errorf("closing the read of xorb %s: %w", cr.Xorb, cerr)
+		// Nothing reads on after a failure, so the term's reader goes now.
+		_ = r.closeTerm()
 	}
 	return data, err
 }
@@ -501,6 +624,10 @@ func (h *handler) shardAnswer(r *http.Request, err error) (hubError, bool) {
 	switch {
 	case errors.Is(err, errBodyStalled):
 		e = hubError{http.StatusRequestTimeout, "", "the request body arrived too slowly"}
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// The request ended during verification: nobody reads the answer, and the
+		// lease is released on the way out.
+		return hubError{http.StatusServiceUnavailable, "", "the request ended"}, false
 	case errors.Is(err, registry.ErrStagingStorage), errors.Is(err, cas.ErrSizeMismatch):
 		// The store failed, or the staged bytes disagree with the plan that
 		// checked them: Sindri's fault whatever the client sent.
@@ -546,6 +673,9 @@ func (s *eventStream) start() {
 	defer s.mu.Unlock()
 	s.w.Header().Set("Content-Type", "application/x-ndjson")
 	s.w.Header().Set("Cache-Control", "no-cache")
+	// A reverse proxy that buffers the stream would hold every event, and the
+	// heartbeat, until the end.
+	s.w.Header().Set("X-Accel-Buffering", "no")
 	s.w.WriteHeader(http.StatusOK)
 	_ = s.rc.Flush()
 }

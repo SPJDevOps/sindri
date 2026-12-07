@@ -2,6 +2,7 @@ package xet
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -226,18 +227,7 @@ func TestPlanFile_RefusesWhatItCannotVerify(t *testing.T) {
 		{name: "VerificationTooShort", rule: "verification entries", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification = f.Verification[1:] }},
 		{name: "VerificationHashWrong", rule: "verification hash does not", mutate: func(f *FileInfo, _ *StagedXorb) { f.Verification[0][0] ^= 1 }},
 		{name: "FileHashWrong", rule: "file hash does not", mutate: func(f *FileInfo, _ *StagedXorb) { f.Hash[0] ^= 1 }},
-		{name: "ChunkOverlapsNext", rule: "overruns", mutate: func(f *FileInfo, x *StagedXorb) {
-			i := f.Terms[0].ChunkStart
-			x.Chunks[i].CompressedSize += 5
-		}},
-		{name: "LastChunkPastBlob", rule: "overruns", mutate: func(_ *FileInfo, x *StagedXorb) { x.Size-- }},
-		{name: "OffsetsNotIncreasing", rule: "overruns", mutate: func(f *FileInfo, x *StagedXorb) {
-			i := f.Terms[0].ChunkStart
-			x.Chunks[i+1].Offset = x.Chunks[i].Offset
-		}},
-		{name: "NegativeOffset", rule: "negative offset", mutate: func(f *FileInfo, x *StagedXorb) { x.Chunks[f.Terms[0].ChunkStart].Offset = -1 }},
 		{name: "OverMaxSize", rule: "file exceeds", maxSize: referenceFileSize - 1, mutate: func(*FileInfo, *StagedXorb) {}},
-		{name: "NegativeBlobSize", rule: "negative size", mutate: func(_ *FileInfo, x *StagedXorb) { x.Size = -1 }},
 		{name: "KeyMismatch", rule: "filed under", mutate: func(_ *FileInfo, x *StagedXorb) { x.Hash[0] ^= 1 }},
 	}
 	for _, tt := range tests {
@@ -475,5 +465,83 @@ func TestPlanFile_RebuildsReferenceFile(t *testing.T) {
 		if got := sha256.Sum256(csv); hex.EncodeToString(got[:]) != referenceSHA256 {
 			t.Errorf("CSV file sha256 %x does not match the constant", got)
 		}
+	}
+}
+
+func TestPlanFileContext_StopsAtACancelledContext(t *testing.T) {
+	x := syntheticStaged(t)
+	n := len(x.Chunks)
+	var hs []Hash
+	var sum uint32
+	for _, c := range x.Chunks {
+		hs = append(hs, c.Hash)
+		sum += c.UncompressedSize
+	}
+	// Enough repeated terms to pass one cancel check; the hashes need not be
+	// right, since the cancel comes first.
+	terms := cancelCheckSteps/n + 2
+	f := FileInfo{}
+	for range terms {
+		f.Terms = append(f.Terms, Term{XorbHash: x.Hash, ChunkStart: 0, ChunkEnd: uint32(n), UnpackedBytes: sum})
+		f.Verification = append(f.Verification, VerificationHash(hs))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := PlanFileContext(ctx, f, map[Hash]StagedXorb{x.Hash: x}, 1<<50)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("PlanFileContext with a cancelled context = %v, want context.Canceled", err)
+	}
+}
+
+func TestFilePlan_TermReadsYieldsOneContiguousRangePerTerm(t *testing.T) {
+	x := syntheticStaged(t)
+	f := referenceFile(t)
+	plan, err := PlanFile(f, map[Hash]StagedXorb{x.Hash: x}, 1<<40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var terms, chunks int
+	for tr := range plan.TermReads {
+		first, last := tr.At(0), tr.At(tr.Len()-1)
+		if tr.Offset != first.Offset || tr.Offset+tr.Length != last.Offset+ChunkHeaderSize+int64(last.CompressedSize) {
+			t.Errorf("term %d range [%d,+%d) does not span chunks %d..%d", terms, tr.Offset, tr.Length, first.Offset, last.Offset)
+		}
+		if tr.Offset+tr.Length > x.Size {
+			t.Errorf("term %d range runs past the blob", terms)
+		}
+		terms++
+		chunks += tr.Len()
+	}
+	if terms != len(plan.Terms) || int64(chunks) != plan.Chunks {
+		t.Errorf("TermReads gave %d terms and %d chunks, want %d and %d", terms, chunks, len(plan.Terms), plan.Chunks)
+	}
+}
+
+func TestStagedXorb_CheckLayoutRefusesIndexesThatDoNotFitTheBlob(t *testing.T) {
+	tests := []struct {
+		name   string
+		rule   string
+		mutate func(x *StagedXorb)
+	}{
+		{"ChunkOverlapsNext", "overruns", func(x *StagedXorb) { x.Chunks[3].CompressedSize += 5 }},
+		{"LastChunkPastBlob", "overruns", func(x *StagedXorb) { x.Size-- }},
+		{"OffsetsNotIncreasing", "overruns", func(x *StagedXorb) { x.Chunks[4].Offset = x.Chunks[3].Offset }},
+		{"NegativeOffset", "negative offset", func(x *StagedXorb) { x.Chunks[0].Offset = -1 }},
+		{"NegativeBlobSize", "negative size", func(x *StagedXorb) { x.Size = -1 }},
+	}
+	good := syntheticStaged(t)
+	if err := good.CheckLayout(); err != nil {
+		t.Fatalf("CheckLayout of a consistent xorb: %v", err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			x := syntheticStaged(t)
+			x.Chunks = append([]XorbChunk(nil), x.Chunks...)
+			tt.mutate(&x)
+			err := x.CheckLayout()
+			if !errors.Is(err, ErrBadReconstruction) || !strings.Contains(err.Error(), tt.rule) {
+				t.Fatalf("CheckLayout = %v, want the %q refusal", err, tt.rule)
+			}
+		})
 	}
 }

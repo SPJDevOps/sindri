@@ -106,6 +106,9 @@ func TestHFXetShard_RebuildsAFileFromTwoXorbsAndACommitPlacesIt(t *testing.T) {
 				if got := r.header.Get("Cache-Control"); got != "no-cache" {
 					t.Errorf("Cache-Control = %q", got)
 				}
+				if got := r.header.Get("X-Accel-Buffering"); got != "no" {
+					t.Errorf("X-Accel-Buffering = %q, want no", got)
+				}
 				ev := events(t, r)
 				if len(ev) != 3 || ev[0]["type"] != "validating" || ev[0]["verified"] != 1.0 || ev[0]["total"] != 1.0 ||
 					ev[1]["type"] != "committing" || ev[1]["stage"] != "uploading" || ev[2]["type"] != "result" || len(ev[2]) != 1 {
@@ -172,7 +175,8 @@ func TestHFXetShard_RefusesAShardNamingAXorbItMayNotUse(t *testing.T) {
 				}
 				file, _ := newTestFile(span{e.a, 0, 1}, span{x, 0, 1})
 				r := e.f.postShard(token, hostedRepo, version, writeShard([]xet.FileInfo{file}, []xet.CASInfo{casInfoOf(x)}))
-				if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "a referenced xorb was not uploaded") {
+				if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "a referenced xorb was not uploaded to this repository by this user") ||
+					!strings.Contains(string(r.body), "HF_XET_CACHE") {
 					t.Fatalf("= %d %s, want 400 naming the xorb", r.status, r.body)
 				}
 				e.f.wantNothingStaged()
@@ -252,8 +256,8 @@ func TestHFXetShard_ARepeatedShardSucceedsAndSkipsTheRebuild(t *testing.T) {
 	shard := e.shard(file)
 	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, shard), http.StatusOK)
 	reads := e.f.blobs.rangeReads()
-	if reads != 5 {
-		t.Fatalf("the first shard read %d ranges, want 5", reads)
+	if reads != 2 {
+		t.Fatalf("the first shard read %d ranges, want 2, one per term", reads)
 	}
 	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 2, shard), http.StatusOK)
 	if got := e.f.blobs.rangeReads(); got != reads {
@@ -368,7 +372,7 @@ func statusOn(t *testing.T, conn net.Conn) int {
 	return res.StatusCode
 }
 
-func TestHFXetShard_AStalledBodyIsCutOffAndFreesItsSlot(t *testing.T) {
+func TestHFXetShard_ARetryWaitsForTheFirstAttemptsSlotInsteadOfBeingRefused(t *testing.T) {
 	e := newShardEnvWith(t, fixtureOptions{bodyStall: time.Second})
 	f := e.f
 	file, _ := newTestFile(span{e.a, 0, 2})
@@ -376,17 +380,75 @@ func TestHFXetShard_AStalledBodyIsCutOffAndFreesItsSlot(t *testing.T) {
 	stalled := f.stalledPost(casShardPath(hostedRepo, 1), e.token, shard, 40)
 	time.Sleep(150 * time.Millisecond) // the slot is taken before the body is read
 
-	// The actor is at its cap of one shard: told at once, not made to wait.
+	// The actor is at its cap of one shard: the retry waits for the slot, which
+	// the stalled body frees by being cut off, and then succeeds.
 	start := time.Now()
-	r := f.postShard(e.token, hostedRepo, 1, shard)
-	if r.status != http.StatusServiceUnavailable || r.header.Get("Retry-After") != "1" || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("second shard = %d %s after %s, want an immediate 503 with Retry-After", r.status, r.body, time.Since(start))
+	f.wantStatus(f.postShard(e.token, hostedRepo, 1, shard), http.StatusOK)
+	if time.Since(start) < 500*time.Millisecond {
+		t.Errorf("the second shard did not wait for the actor's slot")
 	}
 	if got := statusOn(t, stalled); got != http.StatusRequestTimeout {
 		t.Fatalf("stalled shard = %d, want 408", got)
 	}
+}
+
+func TestHFXetShard_ARetryThatWaitsTooLongForTheActorSlotIs503(t *testing.T) {
+	e := newShardEnvWith(t, fixtureOptions{bodyStall: 5 * time.Second, actorWait: 300 * time.Millisecond})
+	f := e.f
+	file, _ := newTestFile(span{e.a, 0, 2})
+	shard := e.shard(file)
+	stalled := f.stalledPost(casShardPath(hostedRepo, 1), e.token, shard, 40)
+	time.Sleep(150 * time.Millisecond)
+	start := time.Now()
+	r := f.postShard(e.token, hostedRepo, 1, shard)
+	if r.status != http.StatusServiceUnavailable || r.header.Get("Retry-After") != "1" || time.Since(start) < 250*time.Millisecond {
+		t.Fatalf("second shard = %d %s after %s, want a 503 with Retry-After once the wait ended", r.status, r.body, time.Since(start))
+	}
+	_ = stalled.Close()
 	f.wantNothingStaged()
-	f.wantStatus(f.postShard(e.token, hostedRepo, 1, shard), http.StatusOK)
+}
+
+func TestHFXetShard_RefusesAShardOverTheWorkCapsBeforeLeasingAnything(t *testing.T) {
+	tests := []struct {
+		name string
+		opts fixtureOptions
+	}{
+		{"MoreTermXorbsThanTheCap", fixtureOptions{maxXorbs: 1}},
+		// Xorb a holds 3 chunks and b 2.
+		{"MoreIndexChunksThanTheCap", fixtureOptions{maxIndexChunks: 4}},
+	}
+	for _, tc := range tests {
+		for _, version := range []int{1, 2} {
+			t.Run(tc.name+map[int]string{1: "V1", 2: "V2"}[version], func(t *testing.T) {
+				e := newShardEnvWith(t, tc.opts)
+				file, _ := newTestFile(span{e.a, 0, 3}, span{e.b, 0, 2})
+				r := e.f.postShard(e.token, hostedRepo, version, e.shard(file))
+				if r.status != http.StatusRequestEntityTooLarge {
+					t.Fatalf("= %d %s, want 413 before the stream starts", r.status, r.body)
+				}
+				e.f.wantNothingStaged()
+				if n := e.f.count("SELECT count(*) FROM hf_staged_xorb_leases"); n != 0 {
+					t.Errorf("%d leases written", n)
+				}
+			})
+		}
+	}
+}
+
+func TestHFXetShard_LeasesOnlyTheXorbsItsTermsName(t *testing.T) {
+	e := newShardEnv(t)
+	// Xorb b is named by CAS info only. It must not be leased, and so not read.
+	e.f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() + interval '1 minute' WHERE xorb_hash = $1`, e.b.hash().String())
+	file, _ := newTestFile(span{e.a, 0, 2})
+	shard := e.shard(file)
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, shard), http.StatusOK)
+	if n := e.f.count("SELECT count(*) FROM hf_staged_blob_xorbs"); n != 1 {
+		t.Errorf("links = %d, want 1: only xorb a is a term xorb", n)
+	}
+	// A lease lifts the expiry of the rows it covers; xorb b was never leased.
+	if n := e.f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE xorb_hash = $1 AND expires_at < now() + interval '1 hour'`, e.b.hash().String()); n != 1 {
+		t.Errorf("xorb b, named only by CAS info, was leased")
+	}
 }
 
 func TestHFXetShard_AFullGlobalSetMakesAnotherActorWaitForAStalledBody(t *testing.T) {
@@ -493,8 +555,8 @@ func TestHFXetShard_ARefusedFileDecidesWhatHappensToItsNeighbours(t *testing.T) 
 		if n := e.f.count("SELECT count(*) FROM hf_staged_blobs"); n != 2 {
 			t.Errorf("staged blobs after the retry = %d, want 2", n)
 		}
-		if got := e.f.blobs.rangeReads() - reads; got != 2 {
-			t.Errorf("the retry read %d ranges, want only the second file's 2", got)
+		if got := e.f.blobs.rangeReads() - reads; got != 1 {
+			t.Errorf("the retry read %d ranges, want only the second file's 1 term", got)
 		}
 	})
 }

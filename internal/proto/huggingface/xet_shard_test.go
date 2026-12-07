@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,7 +73,7 @@ func TestVerifyShard_PlansEveryFileAndReportsProgress(t *testing.T) {
 	f2, _ := newTestFile(span{a, 1, 2}, span{a, 1, 2}, span{a, 0, 1})
 	shard := xet.Shard{Files: []xet.FileInfo{f1, f2}, Xorbs: []xet.CASInfo{casInfoOf(a)}}
 	var seen [][2]int
-	plans, err := verifyShard(shard, stagedFor(a), xet.MaxShardChunks, func(done, total int) { seen = append(seen, [2]int{done, total}) })
+	plans, err := verifyShard(t.Context(), shard, stagedFor(a), xet.MaxShardChunks, func(done, total int) { seen = append(seen, [2]int{done, total}) })
 	if err != nil {
 		t.Fatalf("verifyShard: %v", err)
 	}
@@ -102,7 +103,7 @@ func TestVerifyShard_IgnoresCASInfoForAnUnstagedXorbButChecksAStagedOne(t *testi
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := verifyShard(xet.Shard{Files: []xet.FileInfo{f}, Xorbs: tc.xorbs}, stagedFor(a), xet.MaxShardChunks, nil)
+			_, err := verifyShard(t.Context(), xet.Shard{Files: []xet.FileInfo{f}, Xorbs: tc.xorbs}, stagedFor(a), xet.MaxShardChunks, nil)
 			if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, xet.ErrBadReconstruction)) {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -128,7 +129,7 @@ func TestVerifyShard_RefusesWhatDoesNotVerify(t *testing.T) {
 			f.Terms = append([]xet.Term(nil), good.Terms...)
 			f.Verification = append([]xet.Hash(nil), good.Verification...)
 			tc.mutate(&f)
-			_, err := verifyShard(xet.Shard{Files: []xet.FileInfo{f}}, stagedFor(a), xet.MaxShardChunks, nil)
+			_, err := verifyShard(t.Context(), xet.Shard{Files: []xet.FileInfo{f}}, stagedFor(a), xet.MaxShardChunks, nil)
 			if !errors.Is(err, xet.ErrBadReconstruction) {
 				t.Fatalf("err = %v, want ErrBadReconstruction", err)
 			}
@@ -168,7 +169,7 @@ func (c *closeCounter) Close() error {
 	return nil
 }
 
-func TestRebuildReader_YieldsTheFileOneBoundedRangeAtATime(t *testing.T) {
+func TestRebuildReader_YieldsTheFileWithOneBoundedRangePerTerm(t *testing.T) {
 	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2), chunkOf(300, 3))
 	f, content := newTestFile(span{a, 0, 3}, span{a, 1, 2}, span{a, 1, 2})
 	xs := stagedFor(a)
@@ -195,8 +196,9 @@ func TestRebuildReader_YieldsTheFileOneBoundedRangeAtATime(t *testing.T) {
 	if o.open != 0 {
 		t.Errorf("%d ranges left open", o.open)
 	}
-	// Chunk 0 at 0 is 8+100 bytes; each range is exactly a header and payload.
-	if len(o.ranges) != 5 || o.ranges[0] != [2]int64{0, 108} || o.ranges[1] != [2]int64{108, 208} {
+	// One range per term, not per chunk: chunks 0-2 are 108+208+308 bytes, then
+	// chunk 1 alone twice.
+	if len(o.ranges) != 3 || o.ranges[0] != [2]int64{0, 624} || o.ranges[1] != [2]int64{108, 208} || o.ranges[2] != [2]int64{108, 208} {
 		t.Errorf("ranges = %v", o.ranges)
 	}
 }
@@ -369,16 +371,16 @@ func TestActorSlots_CapPerKeyAndLeaveNothingBehind(t *testing.T) {
 	k1, k2 := actorKey{"r", "alice", false}, actorKey{"r", "alice", true}
 	var releases []func()
 	for range 2 {
-		rel, ok := a.take(k1, 2)
+		rel, ok := a.take(t.Context(), k1, 2, 0)
 		if !ok {
 			t.Fatal("refused under the cap")
 		}
 		releases = append(releases, rel)
 	}
-	if _, ok := a.take(k1, 2); ok {
+	if _, ok := a.take(t.Context(), k1, 2, 0); ok {
 		t.Error("took a slot over the cap")
 	}
-	if rel, ok := a.take(k2, 1); !ok {
+	if rel, ok := a.take(t.Context(), k2, 1, 0); !ok {
 		t.Error("another kind shares the cap")
 	} else {
 		releases = append(releases, rel)
@@ -388,6 +390,57 @@ func TestActorSlots_CapPerKeyAndLeaveNothingBehind(t *testing.T) {
 	}
 	if len(a.n) != 0 {
 		t.Errorf("entries remain: %v", a.n)
+	}
+}
+
+func TestActorSlots_AWaiterTakesTheSlotWhenItIsReleasedAndGivesUpAtTheBound(t *testing.T) {
+	var a actorSlots
+	k := actorKey{"r", "alice", true}
+	first, ok := a.take(t.Context(), k, 1, 0)
+	if !ok {
+		t.Fatal("first take refused")
+	}
+	got := make(chan bool, 1)
+	go func() {
+		rel, ok := a.take(t.Context(), k, 1, time.Minute)
+		if ok {
+			rel()
+		}
+		got <- ok
+	}()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-got:
+		t.Fatal("the waiter did not wait")
+	default:
+	}
+	first()
+	if ok := <-got; !ok {
+		t.Error("the waiter was refused after the slot came free")
+	}
+
+	held, _ := a.take(t.Context(), k, 1, 0)
+	if _, ok := a.take(t.Context(), k, 1, 20*time.Millisecond); ok {
+		t.Error("a waiter took a slot that never came free")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, ok := a.take(ctx, k, 1, time.Minute); ok {
+		t.Error("a waiter with an ended context took a slot")
+	}
+	held()
+	if len(a.n) != 0 {
+		t.Errorf("entries remain: %v", a.n)
+	}
+}
+
+func TestVerifyShard_StopsWhenTheContextEnds(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1))
+	f, _ := newTestFile(span{a, 0, 1})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := verifyShard(ctx, xet.Shard{Files: []xet.FileInfo{f, f}}, stagedFor(a), xet.MaxShardChunks, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
 
@@ -406,10 +459,24 @@ func TestVerifyShard_RefusesAShardOverTheChunkBudget(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := verifyShard(shard, stagedFor(a), tc.budget, nil)
+			_, err := verifyShard(t.Context(), shard, stagedFor(a), tc.budget, nil)
 			if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, xet.ErrLimit)) {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestDeadlineSetter_LogsOnceAtDebugWhenTheWriterCannotSetADeadline(t *testing.T) {
+	var logs bytes.Buffer
+	h := &handler{log: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	set := h.deadlineSetter(httptest.NewRecorder())
+	for range 3 {
+		if err := set(time.Now()); !errors.Is(err, http.ErrNotSupported) {
+			t.Fatalf("err = %v, want http.ErrNotSupported", err)
+		}
+	}
+	if n := strings.Count(logs.String(), "level=DEBUG"); n != 1 {
+		t.Errorf("%d debug lines, want 1: %q", n, logs.String())
 	}
 }

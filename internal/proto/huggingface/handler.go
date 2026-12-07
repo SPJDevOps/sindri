@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spj/sindri/internal/auth"
@@ -55,6 +56,11 @@ type Options struct {
 	chunkBudget int64
 	xorbSlots   int
 	shardSlots  int
+	// actorWait replaces actorSlotWait, and maxXorbs and maxIndexChunks the
+	// shard's work caps.
+	actorWait      time.Duration
+	maxXorbs       int
+	maxIndexChunks int64
 }
 
 // Handler returns the /huggingface handler. Mount it with
@@ -89,6 +95,9 @@ func Handler(opts Options) http.Handler {
 	h.bodyStall = cmp.Or(opts.bodyStall, bodyStallTimeout)
 	h.minBodyRate = cmp.Or(opts.minBodyRate, minBodyRate)
 	h.chunkBudget = cmp.Or(opts.chunkBudget, int64(xet.MaxShardChunks))
+	h.actorWait = cmp.Or(opts.actorWait, actorSlotWait)
+	h.maxXorbs = cmp.Or(opts.maxXorbs, maxShardXorbs)
+	h.maxIndexChunks = cmp.Or(opts.maxIndexChunks, int64(maxShardIndexChunks))
 	h.authenticate = auth.Middleware(opts.Auth, denyUnauthenticated)
 	return http.HandlerFunc(h.serve)
 }
@@ -113,7 +122,13 @@ type handler struct {
 	bodyStall   time.Duration
 	minBodyRate int64
 	chunkBudget int64
-	requestID   func(context.Context) string
+	// actorWait, maxXorbs and maxIndexChunks are the Options seams, defaulted.
+	actorWait      time.Duration
+	maxXorbs       int
+	maxIndexChunks int64
+	// noDeadline logs once that read deadlines are unsupported.
+	noDeadline sync.Once
+	requestID  func(context.Context) string
 }
 
 // denyUnauthenticated answers a missing or bad credential. The client reads the

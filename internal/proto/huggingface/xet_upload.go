@@ -74,12 +74,12 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 		writeAPIError(w, hubError{http.StatusBadRequest, "", "a xorb needs a Content-Length between 1 and the xorb size limit"})
 		return
 	}
-	release, ok := h.takeSlots(w, r, h.xorbSem, actorKey{rt.repo, g.actor, false}, maxXorbsPerActor)
+	release, ok := h.takeSlots(w, r, h.xorbSem, actorKey{rt.repo, g.actor, false}, maxXorbsPerActor, 0)
 	if !ok {
 		return
 	}
 	defer release()
-	body := newStallReader(r.Body, http.NewResponseController(w).SetReadDeadline, h.bodyStall, h.minBodyRate)
+	body := newStallReader(r.Body, h.deadlineSetter(w), h.bodyStall, h.minBodyRate)
 	defer body.finish()
 	inserted, err := h.reg.StageHFXorb(r.Context(), registry.StageHFXorbParams{
 		Repo: rt.repo, Actor: g.actor, XorbHash: rt.hash, Size: r.ContentLength, Body: body,
