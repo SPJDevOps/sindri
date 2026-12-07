@@ -2,10 +2,11 @@ package huggingface
 
 // The Xet CAS routes under /huggingface/{repo}/cas/v1. With the LFS byte routes
 // they are the Hugging Face upload-byte exception to rule 7 (ADR 37): they skip
-// the OIDC and machine-token verifier and answer to the Sindri-signed Xet token that xet-write-token minted after
-// auth.Authorize (ADR 37 decision 7). They stage hash-checked bytes and place
-// nothing; only an authorized commit places. A route-walk test keeps the list of
-// routes that skip bearer auth to the LFS byte routes and these.
+// the OIDC and machine-token verifier and answer to the Sindri-signed Xet token
+// that xet-write-token minted after auth.Authorize (ADR 37 decision 7). They
+// stage hash-checked bytes and place nothing; only an authorized commit places.
+// A route-walk test keeps the list of routes that skip bearer auth to the LFS
+// byte routes and these.
 
 import (
 	"bufio"
