@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -646,8 +647,13 @@ func (r *Registry) streamXorb(ctx context.Context, p StageHFXorbParams) (HFXorbI
 	}
 	pr, pw := io.Pipe()
 	appended := make(chan error, 1)
+	// closing is set just before the verifier's outcome is sent down the pipe, so
+	// an Append error seen with it unset came from the store, not from verr.
+	var closing atomic.Bool
+	var appendFirst bool
 	go func() {
 		_, err := up.Append(ctx, pr)
+		appendFirst = err != nil && !closing.Load()
 		// Whatever ended Append, a verifier still writing must not block.
 		_ = pr.CloseWithError(err)
 		appended <- err
@@ -662,16 +668,19 @@ func (r *Registry) streamXorb(ctx context.Context, p StageHFXorbParams) (HFXorbI
 		// Bytes the verifier did not read are not a xorb of the claimed size.
 		leftover, verr = io.Copy(io.Discard, tee)
 	}
+	closing.Store(true)
 	_ = pw.CloseWithError(verr)
-	appendErr := <-appended
+	appendErr := <-appended // also orders the write of appendFirst before the read below
+	// Append fails with verr when the pipe closes on it, so that is a content
+	// fault. Any other Append error is the store's, and it wins even when it made
+	// the verifier fail too.
+	storageFault := appendErr != nil && (appendFirst || verr == nil || !errors.Is(appendErr, verr))
 	fail := func(err error) (HFXorbIndex, storage.BlobInfo, error) {
 		_ = up.Abort(context.WithoutCancel(ctx))
 		return HFXorbIndex{}, storage.BlobInfo{}, err
 	}
 	switch {
-	// A failed Append comes first: it can make the verifier fail too (it reads
-	// the pipe's error), and a storage fault must not read as a content fault.
-	case appendErr != nil:
+	case storageFault:
 		return fail(fmt.Errorf("staging xorb %s: %w", p.XorbHash, appendErr))
 	case verr != nil:
 		return fail(fmt.Errorf("verifying xorb %s: %w", p.XorbHash, verr))

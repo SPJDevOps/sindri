@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -330,6 +331,23 @@ func TestStageHFXorb_AStorageFailureMidAppendIsReportedAsStorageNotAsABadXorb(t 
 	})
 	if !errors.Is(err, outage) || errors.Is(err, parse) {
 		t.Fatalf("StageHFXorb = %v, want the storage error and not the parse error", err)
+	}
+}
+
+func TestStageHFXorb_AContentErrorFromTheVerifierIsNotReportedAsAStorageError(t *testing.T) {
+	f := newHFFixture(t)
+	malformed := errors.New("malformed xorb")
+	body := bytes.Repeat([]byte("x"), 64)
+	_, err := f.reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+		Repo: "hf-hosted", Actor: "alice", XorbHash: "h", Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour),
+		Verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+			_, _ = io.ReadFull(r, make([]byte, 8))
+			return registry.HFXorbIndex{}, malformed
+		},
+	})
+	if !errors.Is(err, malformed) || !strings.Contains(err.Error(), "verifying xorb") || strings.Contains(err.Error(), "staging xorb") {
+		t.Fatalf("StageHFXorb = %v, want the verifier's error attributed to verification", err)
 	}
 }
 
