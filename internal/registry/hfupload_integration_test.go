@@ -4,14 +4,24 @@ package registry_test
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/spj/sindri/internal/cas"
+	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
+	"github.com/spj/sindri/internal/storage"
+	"github.com/spj/sindri/internal/storage/memstore"
+	"github.com/spj/sindri/internal/testsupport"
 )
 
 // ---- signing keys ----
@@ -112,6 +122,368 @@ func TestStageHFBlob_RefusesBytesThatAreNotTheOIDEvenWhenTheBlobExists(t *testin
 	}
 	if n := f.count(`SELECT count(*) FROM hf_staged_blobs`); n != 0 {
 		t.Fatalf("%d staged rows after a mismatch", n)
+	}
+}
+
+// ---- staged xorbs ----
+
+// xorbHash is a stand-in for the Xet hash: the registry never interprets it.
+func xorbHash(body []byte) string {
+	sum := sha256.Sum256(body)
+	return "xh-" + hex.EncodeToString(sum[:8])
+}
+
+// verifyAll accepts any body and names its stand-in hash.
+func verifyAll(r io.Reader) (registry.HFXorbIndex, error) {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return registry.HFXorbIndex{}, err
+	}
+	return registry.HFXorbIndex{Hash: xorbHash(b), UncompressedSize: int64(len(b)) * 2, ChunkCount: 3, Index: []byte{1, 2, 3}}, nil
+}
+
+func (f *evictFixture) stageXorb(repo, actor string, body []byte, verify func(io.Reader) (registry.HFXorbIndex, error)) (bool, error) {
+	f.t.Helper()
+	return f.reg.StageHFXorb(f.t.Context(), registry.StageHFXorbParams{
+		Repo: repo, Actor: actor, XorbHash: xorbHash(body), Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour), Verify: verify,
+	})
+}
+
+func TestStageHFXorb_StagingTwiceInOneScopeInsertsOnceAndKeepsTheFirstBlob(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a serialized xorb")
+	inserted, err := f.stageXorb("hf-hosted", "alice", body, verifyAll)
+	if err != nil || !inserted {
+		t.Fatalf("first StageHFXorb = %v, %v, want inserted", inserted, err)
+	}
+	var first string
+	if err := f.db.Pool().QueryRow(t.Context(), `SELECT blob_digest FROM hf_staged_xorbs`).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	// The second body is never read, so a verifier that would fail is not run.
+	called := false
+	inserted, err = f.stageXorb("hf-hosted", "alice", body, func(io.Reader) (registry.HFXorbIndex, error) {
+		called = true
+		return registry.HFXorbIndex{}, errors.New("must not run")
+	})
+	if err != nil || inserted || called {
+		t.Fatalf("second StageHFXorb = %v, %v (verified %v), want not inserted and unread", inserted, err, called)
+	}
+	var second string
+	if err := f.db.Pool().QueryRow(t.Context(), `SELECT blob_digest FROM hf_staged_xorbs`).Scan(&second); err != nil || second != first {
+		t.Fatalf("blob after restaging = %q, %v, want %q", second, err, first)
+	}
+	got, err := f.reg.HFXorbsStaged(t.Context(), "hf-hosted", "alice", []string{xorbHash(body), "nope"})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("HFXorbsStaged = %v, %v", got, err)
+	}
+	x := got[xorbHash(body)]
+	if x.BlobDigest.String() != first || x.Size != int64(len(body)) || x.UncompressedSize != 2*int64(len(body)) || x.ChunkCount != 3 || !bytes.Equal(x.Index, []byte{1, 2, 3}) {
+		t.Fatalf("staged xorb = %+v", x)
+	}
+}
+
+func TestStageHFXorb_TheSameHashInAnotherActorOrRepositoryIsInsertedInItsOwnScope(t *testing.T) {
+	f := newHFFixture(t)
+	f.hostedRepo("hf-other", model.ProtocolHuggingFace)
+	body := []byte("shared bytes")
+	for _, c := range []struct{ repo, actor string }{{"hf-hosted", "alice"}, {"hf-hosted", "bob"}, {"hf-other", "alice"}} {
+		inserted, err := f.stageXorb(c.repo, c.actor, body, verifyAll)
+		if err != nil || !inserted {
+			t.Fatalf("StageHFXorb(%s, %s) = %v, %v, want inserted", c.repo, c.actor, inserted, err)
+		}
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs`); n != 3 {
+		t.Fatalf("%d rows, want 3", n)
+	}
+	if n := f.count(`SELECT count(DISTINCT blob_digest) FROM hf_staged_xorbs`); n != 1 {
+		t.Fatalf("%d blobs, want the bytes deduplicated to 1", n)
+	}
+	got, err := f.reg.HFXorbsStaged(t.Context(), "hf-hosted", "mallory", []string{xorbHash(body)})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("another actor sees %v, %v, want nothing", got, err)
+	}
+}
+
+func TestStageHFXorb_ARefusedXorbLeavesNoRow(t *testing.T) {
+	boom := errors.New("not a xorb")
+	body := []byte("0123456789")
+	cases := []struct {
+		name   string
+		body   []byte
+		size   int64
+		verify func(io.Reader) (registry.HFXorbIndex, error)
+		want   error
+	}{
+		{name: "verifier error before reading", body: body, size: 10, want: boom,
+			verify: func(io.Reader) (registry.HFXorbIndex, error) { return registry.HFXorbIndex{}, boom }},
+		{name: "verifier error after a partial read", body: body, size: 10, want: boom,
+			verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+				_, _ = io.ReadFull(r, make([]byte, 4))
+				return registry.HFXorbIndex{}, boom
+			}},
+		{name: "hash mismatch", body: body, size: 10, want: registry.ErrXorbHashMismatch,
+			verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+				_, err := io.Copy(io.Discard, r)
+				return registry.HFXorbIndex{Hash: "other", UncompressedSize: 1, ChunkCount: 1, Index: []byte{1}}, err
+			}},
+		{name: "short body", body: body[:6], size: 10, want: cas.ErrSizeMismatch, verify: verifyAll},
+		{name: "long body", body: append(bytes.Clone(body), 'x'), size: 10, want: cas.ErrSizeMismatch, verify: verifyAll},
+		{name: "verifier leaves bytes unread", body: body, size: 10, want: cas.ErrSizeMismatch,
+			verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+				_, err := io.ReadFull(r, make([]byte, 4))
+				return registry.HFXorbIndex{Hash: xorbHash(body), UncompressedSize: 1, ChunkCount: 1, Index: []byte{1}}, err
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newHFFixture(t)
+			inserted, err := f.reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+				Repo: "hf-hosted", Actor: "alice", XorbHash: xorbHash(body), Size: c.size, Body: bytes.NewReader(c.body),
+				Expires: time.Now().Add(time.Hour), Verify: c.verify,
+			})
+			if !errors.Is(err, c.want) || inserted {
+				t.Fatalf("StageHFXorb = %v, %v, want %v", inserted, err, c.want)
+			}
+			if n := f.count(`SELECT count(*) FROM hf_staged_xorbs`); n != 0 {
+				t.Fatalf("%d rows after a refusal", n)
+			}
+		})
+	}
+}
+
+func TestStageHFXorb_RefusesAProxyRepositoryAndAMissingOne(t *testing.T) {
+	f := newHFFixture(t)
+	f.proxy("hf-proxy", model.ProtocolHuggingFace, 60, 60)
+	for _, repo := range []string{"hf-proxy", "missing"} {
+		want := registry.ErrReadOnly
+		if repo == "missing" {
+			want = registry.ErrNotFound
+		}
+		if _, err := f.stageXorb(repo, "alice", []byte("x"), verifyAll); !errors.Is(err, want) {
+			t.Errorf("StageHFXorb into %s = %v, want %v", repo, err, want)
+		}
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs`); n != 0 {
+		t.Fatalf("%d rows", n)
+	}
+}
+
+func TestStageHFXorb_AnExpiredRowIsNotReturnedIsReplacedByAFreshUploadAndIsPurged(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb that lapses")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 minute'`)
+	got, err := f.reg.HFXorbsStaged(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("an expired row is returned: %v, %v", got, err)
+	}
+	// A fresh upload of the lapsed hash stores its bytes again.
+	inserted, err := f.stageXorb("hf-hosted", "alice", body, verifyAll)
+	if err != nil || !inserted {
+		t.Fatalf("restaging a lapsed xorb = %v, %v, want inserted", inserted, err)
+	}
+	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 minute'`)
+	n, err := f.reg.PurgeExpiredHFStaging(t.Context())
+	if err != nil || n != 1 {
+		t.Fatalf("PurgeExpiredHFStaging = %d, %v, want 1", n, err)
+	}
+	if c := f.count(`SELECT count(*) FROM hf_staged_xorbs`); c != 0 {
+		t.Fatalf("%d rows remain", c)
+	}
+}
+
+// failingAppend is a blob store whose staged upload fails mid-body.
+type failingAppend struct {
+	*memstore.Store
+	err error
+}
+
+func (s failingAppend) Append(ctx context.Context, id storage.UploadID, r io.Reader) (int64, error) {
+	_, _ = io.CopyN(io.Discard, r, 4)
+	return 0, s.err
+}
+
+func TestStageHFXorb_AStorageFailureMidAppendIsReportedAsStorageNotAsABadXorb(t *testing.T) {
+	database := testsupport.MigratedDB(t)
+	outage := errors.New("storage outage")
+	store := cas.New(failingAppend{Store: memstore.New(), err: outage}, cas.WithReserver(db.NewBlobReserver(database, "memory")))
+	reg := registry.New(database, store, "memory")
+	if _, err := reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-hosted", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parse := errors.New("parse error")
+	body := bytes.Repeat([]byte("x"), 64)
+	_, err := reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+		Repo: "hf-hosted", Actor: "alice", XorbHash: "h", Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour),
+		// The verifier reads on, sees the pipe fail, and reports a parse error.
+		Verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				return registry.HFXorbIndex{}, parse
+			}
+			return registry.HFXorbIndex{Hash: "h"}, nil
+		},
+	})
+	if !errors.Is(err, outage) || errors.Is(err, parse) || !errors.Is(err, registry.ErrStagingStorage) {
+		t.Fatalf("StageHFXorb = %v, want the storage error and ErrStagingStorage, not the parse error", err)
+	}
+}
+
+// A transport failure can wrap io.ErrUnexpectedEOF, which also names a client's
+// truncated body. The sentinel is how an adapter tells the two apart.
+func TestStageHFXorb_AStorageFaultWrappingUnexpectedEOFIsStillAStagingStorageError(t *testing.T) {
+	database := testsupport.MigratedDB(t)
+	outage := fmt.Errorf("s3 transport: %w", io.ErrUnexpectedEOF)
+	store := cas.New(failingAppend{Store: memstore.New(), err: outage}, cas.WithReserver(db.NewBlobReserver(database, "memory")))
+	reg := registry.New(database, store, "memory")
+	if _, err := reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-hosted", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("x"), 64)
+	_, err := reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+		Repo: "hf-hosted", Actor: "alice", XorbHash: "h", Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour), Verify: verifyAll,
+	})
+	if !errors.Is(err, registry.ErrStagingStorage) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("StageHFXorb = %v, want ErrStagingStorage wrapping the store's error", err)
+	}
+}
+
+// failingCommit is a blob store whose staged upload fails when it is committed.
+type failingCommit struct {
+	*memstore.Store
+	err error
+}
+
+func (s failingCommit) CommitUpload(context.Context, storage.UploadID, model.Digest) error {
+	return s.err
+}
+
+func TestStageHFXorb_AStoreFailureAtCommitIsReportedAsStorage(t *testing.T) {
+	database := testsupport.MigratedDB(t)
+	outage := errors.New("commit outage")
+	store := cas.New(failingCommit{Store: memstore.New(), err: outage}, cas.WithReserver(db.NewBlobReserver(database, "memory")))
+	reg := registry.New(database, store, "memory")
+	if _, err := reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-hosted", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("x"), 64)
+	_, err := reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+		Repo: "hf-hosted", Actor: "alice", XorbHash: xorbHash(body), Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour), Verify: verifyAll,
+	})
+	if !errors.Is(err, outage) || !errors.Is(err, registry.ErrStagingStorage) {
+		t.Fatalf("StageHFXorb = %v, want the commit error and ErrStagingStorage", err)
+	}
+}
+
+func TestStageHFXorb_AContentErrorFromTheVerifierIsNotReportedAsAStorageError(t *testing.T) {
+	f := newHFFixture(t)
+	malformed := errors.New("malformed xorb")
+	body := bytes.Repeat([]byte("x"), 64)
+	_, err := f.reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+		Repo: "hf-hosted", Actor: "alice", XorbHash: "h", Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour),
+		Verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+			_, _ = io.ReadFull(r, make([]byte, 8))
+			return registry.HFXorbIndex{}, malformed
+		},
+	})
+	if !errors.Is(err, malformed) || !strings.Contains(err.Error(), "verifying xorb") || strings.Contains(err.Error(), "staging xorb") {
+		t.Fatalf("StageHFXorb = %v, want the verifier's error attributed to verification", err)
+	}
+}
+
+func TestStageHFXorb_ALiveRowIsExtendedAndALapsedOneThatAppearsMidUploadIsReplaced(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb whose row changes")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	// The repeat path extends the expiry.
+	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() + interval '1 minute'`)
+	if inserted, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil || inserted {
+		t.Fatalf("restage = %v, %v", inserted, err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE expires_at > now() + interval '30 minutes'`); n != 1 {
+		t.Fatalf("the repeat did not extend expires_at (%d rows extended)", n)
+	}
+
+	// A row that lapses between the touch and the upsert is replaced, not revived.
+	f.exec(`DELETE FROM hf_staged_xorbs`)
+	old, err := f.cas.PutBytes(t.Context(), []byte("the old bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := f.stageXorb("hf-hosted", "alice", body, func(r io.Reader) (registry.HFXorbIndex, error) {
+		f.exec(`INSERT INTO hf_staged_xorbs (repo_id, actor, xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index, expires_at)
+			SELECT id, 'alice', $1, $2, 13, 1, 1, '\x09', now() - interval '1 minute' FROM repositories WHERE name = 'hf-hosted'`, xorbHash(body), old.Digest.String())
+		return verifyAll(r)
+	})
+	if err != nil || !inserted {
+		t.Fatalf("StageHFXorb over a lapsed row = %v, %v, want inserted", inserted, err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE blob_digest <> $1 AND chunk_count = 3 AND expires_at > now()`, old.Digest.String()); n != 1 {
+		t.Fatalf("the lapsed row was not replaced with the new bytes")
+	}
+}
+
+func TestStageHFXorb_ConcurrentUploadsOfOneHashInsertOnce(t *testing.T) {
+	f := newHFFixture(t)
+	body := bytes.Repeat([]byte("concurrent"), 1000)
+	const n = 6
+	results := make(chan bool, n)
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			inserted, err := f.reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+				Repo: "hf-hosted", Actor: "alice", XorbHash: xorbHash(body), Size: int64(len(body)), Body: bytes.NewReader(body),
+				Expires: time.Now().Add(time.Hour), Verify: verifyAll,
+			})
+			results <- inserted
+			errs <- err
+		}()
+	}
+	won := 0
+	for range n {
+		if <-results {
+			won++
+		}
+		if err := <-errs; err != nil {
+			t.Errorf("StageHFXorb: %v", err)
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d calls inserted, want exactly 1", won)
+	}
+}
+
+func TestConsumeHFStagedXorbs_RemovesTheRowsOfThisScopeOnly(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("consumed")
+	for _, actor := range []string{"alice", "bob"} {
+		if _, err := f.stageXorb("hf-hosted", actor, body, verifyAll); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.reg.ConsumeHFStagedXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE actor = 'bob'`); n != 1 {
+		t.Fatalf("bob has %d rows, want 1", n)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE actor = 'alice'`); n != 0 {
+		t.Fatalf("alice has %d rows, want 0", n)
 	}
 }
 

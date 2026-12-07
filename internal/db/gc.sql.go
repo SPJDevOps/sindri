@@ -35,6 +35,7 @@ SELECT (
     OR EXISTS (SELECT 1 FROM versions WHERE manifest_digest = $1)
     OR EXISTS (SELECT 1 FROM hf_staged_blobs WHERE blob_digest = $1 AND expires_at > now())
     OR EXISTS (SELECT 1 FROM hf_staged_parts WHERE blob_digest = $1 AND expires_at > now())
+    OR EXISTS (SELECT 1 FROM hf_staged_xorbs WHERE blob_digest = $1 AND expires_at > now())
     OR EXISTS (
         SELECT 1
         FROM manifest_subjects ms
@@ -82,6 +83,9 @@ WITH RECURSIVE roots (digest) AS (
     UNION
     -- A part of an upload in flight, until its completion or its expiry.
     SELECT blob_digest FROM hf_staged_parts WHERE expires_at > now()
+    UNION
+    -- A xorb waiting for the commit that references it.
+    SELECT blob_digest FROM hf_staged_xorbs WHERE expires_at > now()
 ),
 edges (from_digest, to_digest) AS (
     SELECT parent_digest, child_digest FROM manifest_children
@@ -200,6 +204,16 @@ DELETE FROM hf_staged_parts WHERE blob_digest = $1 AND expires_at <= now()
 // The same for a part of an upload that never completed.
 func (q *Queries) GCDeleteExpiredStagedParts(ctx context.Context, blobDigest string) error {
 	_, err := q.db.Exec(ctx, gCDeleteExpiredStagedParts, blobDigest)
+	return err
+}
+
+const gCDeleteExpiredStagedXorbs = `-- name: GCDeleteExpiredStagedXorbs :exec
+DELETE FROM hf_staged_xorbs WHERE blob_digest = $1 AND expires_at <= now()
+`
+
+// The same for a xorb whose commit never came.
+func (q *Queries) GCDeleteExpiredStagedXorbs(ctx context.Context, blobDigest string) error {
+	_, err := q.db.Exec(ctx, gCDeleteExpiredStagedXorbs, blobDigest)
 	return err
 }
 

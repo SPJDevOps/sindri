@@ -4,8 +4,10 @@ package huggingface
 // caller who may not read a repository is told it does not exist (ADR 37 decision
 // 7). Three routes answer without a bearer credential: the single PUT, a part PUT
 // and the completion of an upload, because huggingface_hub sends none on them.
-// They are the second sanctioned exception to rule 7 and are guarded by a signed
-// URL (sign.go); a route-walk test keeps the list at three.
+// They and the three Xet CAS routes are the Hugging Face upload-byte exception to
+// rule 7: the LFS routes are guarded by a signed URL (sign.go), the CAS routes by
+// a Sindri-signed Xet token in the bearer header instead of an OIDC credential
+// (xet_upload.go). A route-walk test keeps the list at those six.
 
 import (
 	"context"
@@ -41,6 +43,10 @@ type Options struct {
 	// RequestID names a request in those logs, as the other adapters' do. Nil logs
 	// none.
 	RequestID func(context.Context) string
+	// EnableXet makes xet-write-token mint a token. Off, the route keeps telling
+	// clients to set HF_HUB_DISABLE_XET=1 (ADR 37 decision 4); the Xet release
+	// turns it on.
+	EnableXet bool
 }
 
 // Handler returns the /huggingface handler. Mount it with
@@ -54,7 +60,7 @@ func Handler(opts Options) http.Handler {
 	}
 	h := &handler{
 		res: opts.Resolver, reg: opts.Resolver.Registry(),
-		publicURL: strings.TrimRight(opts.PublicURL, "/"), now: opts.Now, chunk: opts.ChunkSize, log: opts.Logger, requestID: opts.RequestID,
+		publicURL: strings.TrimRight(opts.PublicURL, "/"), now: opts.Now, chunk: opts.ChunkSize, log: opts.Logger, requestID: opts.RequestID, xetEnabled: opts.EnableXet,
 	}
 	if h.now == nil {
 		h.now = time.Now
@@ -84,6 +90,8 @@ type handler struct {
 	log       *slog.Logger
 	keys      *keyring
 	requestID func(context.Context) string
+	// xetEnabled is Options.EnableXet.
+	xetEnabled bool
 }
 
 // denyUnauthenticated answers a missing or bad credential. The client reads the
@@ -102,6 +110,12 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		// No bearer credential: the signature in the query is the credential, and
 		// serveSigned checks it before it does anything else.
 		h.serveSigned(w, r, rt)
+		return
+	}
+	if ok && rt.kind.xetToken() {
+		// A Sindri-signed Xet token is the credential, checked by serveCAS before
+		// anything else.
+		h.serveCAS(w, r, rt)
 		return
 	}
 	h.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

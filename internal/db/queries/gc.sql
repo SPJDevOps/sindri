@@ -36,6 +36,9 @@ WITH RECURSIVE roots (digest) AS (
     UNION
     -- A part of an upload in flight, until its completion or its expiry.
     SELECT blob_digest FROM hf_staged_parts WHERE expires_at > now()
+    UNION
+    -- A xorb waiting for the commit that references it.
+    SELECT blob_digest FROM hf_staged_xorbs WHERE expires_at > now()
 ),
 edges (from_digest, to_digest) AS (
     SELECT parent_digest, child_digest FROM manifest_children
@@ -107,6 +110,7 @@ SELECT (
     OR EXISTS (SELECT 1 FROM versions WHERE manifest_digest = sqlc.arg('digest'))
     OR EXISTS (SELECT 1 FROM hf_staged_blobs WHERE blob_digest = sqlc.arg('digest') AND expires_at > now())
     OR EXISTS (SELECT 1 FROM hf_staged_parts WHERE blob_digest = sqlc.arg('digest') AND expires_at > now())
+    OR EXISTS (SELECT 1 FROM hf_staged_xorbs WHERE blob_digest = sqlc.arg('digest') AND expires_at > now())
     OR EXISTS (
         SELECT 1
         FROM manifest_subjects ms
@@ -133,6 +137,10 @@ DELETE FROM hf_staged_blobs WHERE blob_digest = $1 AND expires_at <= now();
 -- name: GCDeleteExpiredStagedParts :exec
 -- The same for a part of an upload that never completed.
 DELETE FROM hf_staged_parts WHERE blob_digest = $1 AND expires_at <= now();
+
+-- name: GCDeleteExpiredStagedXorbs :exec
+-- The same for a xorb whose commit never came.
+DELETE FROM hf_staged_xorbs WHERE blob_digest = $1 AND expires_at <= now();
 
 -- name: GCDeleteSubjectOwners :exec
 DELETE FROM subject_owners WHERE digest = $1;

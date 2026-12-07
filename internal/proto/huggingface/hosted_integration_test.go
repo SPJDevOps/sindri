@@ -307,9 +307,10 @@ func TestHuggingFace_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 		routeXetToken:     writeCase(http.MethodGet, "/api/models/acme/widget/xet-write-token/main"),
 	}
 	for kind := range routeKindCount {
-		if kind.signed() {
-			// The signed byte routes have no bearer case: they answer to a signature,
-			// and TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth walks them.
+		if kind.signed() || kind.xetToken() {
+			// The signed byte routes and the CAS routes have no bearer case: they
+			// answer to a signature or a Xet token, and
+			// TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth walks them.
 			continue
 		}
 		tc, found := cases[kind]

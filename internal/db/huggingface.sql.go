@@ -18,8 +18,10 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
 ), parts_gone AS (
     DELETE FROM hf_staged_parts WHERE expires_at <= now() RETURNING 1
+), xorbs_gone AS (
+    DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone))::bigint AS removed
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone))::bigint AS removed
 `
 
 // Rows only, never bytes: an expired row stops being a root, and the garbage
@@ -80,6 +82,23 @@ type DeleteHFStagedPartsParams struct {
 
 func (q *Queries) DeleteHFStagedParts(ctx context.Context, arg DeleteHFStagedPartsParams) error {
 	_, err := q.db.Exec(ctx, deleteHFStagedParts, arg.RepoID, arg.Actor, arg.Oid)
+	return err
+}
+
+const deleteHFStagedXorbs = `-- name: DeleteHFStagedXorbs :exec
+DELETE FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY($3::text[])
+`
+
+type DeleteHFStagedXorbsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Hashes []string  `json:"hashes"`
+}
+
+// The commit consumed these: the files that reference them root the blobs now.
+func (q *Queries) DeleteHFStagedXorbs(ctx context.Context, arg DeleteHFStagedXorbsParams) error {
+	_, err := q.db.Exec(ctx, deleteHFStagedXorbs, arg.RepoID, arg.Actor, arg.Hashes)
 	return err
 }
 
@@ -229,6 +248,40 @@ func (q *Queries) GetHFStagedBlob(ctx context.Context, arg GetHFStagedBlobParams
 	var size int64
 	err := row.Scan(&size)
 	return size, err
+}
+
+const getHFStagedXorb = `-- name: GetHFStagedXorb :one
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at > now()
+`
+
+type GetHFStagedXorbParams struct {
+	RepoID   uuid.UUID `json:"repo_id"`
+	Actor    string    `json:"actor"`
+	XorbHash string    `json:"xorb_hash"`
+}
+
+type GetHFStagedXorbRow struct {
+	XorbHash         string `json:"xorb_hash"`
+	BlobDigest       string `json:"blob_digest"`
+	Size             int64  `json:"size"`
+	UncompressedSize int64  `json:"uncompressed_size"`
+	ChunkCount       int32  `json:"chunk_count"`
+	ChunkIndex       []byte `json:"chunk_index"`
+}
+
+func (q *Queries) GetHFStagedXorb(ctx context.Context, arg GetHFStagedXorbParams) (GetHFStagedXorbRow, error) {
+	row := q.db.QueryRow(ctx, getHFStagedXorb, arg.RepoID, arg.Actor, arg.XorbHash)
+	var i GetHFStagedXorbRow
+	err := row.Scan(
+		&i.XorbHash,
+		&i.BlobDigest,
+		&i.Size,
+		&i.UncompressedSize,
+		&i.ChunkCount,
+		&i.ChunkIndex,
+	)
+	return i, err
 }
 
 const hFOrgClaimedInRepo = `-- name: HFOrgClaimedInRepo :one
@@ -620,6 +673,55 @@ func (q *Queries) ListHFStagedParts(ctx context.Context, arg ListHFStagedPartsPa
 	return items, nil
 }
 
+const listHFStagedXorbs = `-- name: ListHFStagedXorbs :many
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY($3::text[])
+`
+
+type ListHFStagedXorbsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Hashes []string  `json:"hashes"`
+}
+
+type ListHFStagedXorbsRow struct {
+	XorbHash         string `json:"xorb_hash"`
+	BlobDigest       string `json:"blob_digest"`
+	Size             int64  `json:"size"`
+	UncompressedSize int64  `json:"uncompressed_size"`
+	ChunkCount       int32  `json:"chunk_count"`
+	ChunkIndex       []byte `json:"chunk_index"`
+}
+
+// The unexpired xorbs this actor staged for this repository, for several hashes.
+func (q *Queries) ListHFStagedXorbs(ctx context.Context, arg ListHFStagedXorbsParams) ([]ListHFStagedXorbsRow, error) {
+	rows, err := q.db.Query(ctx, listHFStagedXorbs, arg.RepoID, arg.Actor, arg.Hashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFStagedXorbsRow{}
+	for rows.Next() {
+		var i ListHFStagedXorbsRow
+		if err := rows.Scan(
+			&i.XorbHash,
+			&i.BlobDigest,
+			&i.Size,
+			&i.UncompressedSize,
+			&i.ChunkCount,
+			&i.ChunkIndex,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockHFClaimRows = `-- name: LockHFClaimRows :many
 SELECT p.id, p.normalized_name,
        EXISTS (SELECT 1 FROM versions v WHERE v.package_id = p.id)::bool AS has_versions
@@ -678,6 +780,28 @@ func (q *Queries) LockHFSigningKeys(ctx context.Context) error {
 	return err
 }
 
+const lockHFStagedXorb = `-- name: LockHFStagedXorb :one
+SELECT (expires_at <= now())::bool AS expired FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3
+FOR UPDATE
+`
+
+type LockHFStagedXorbParams struct {
+	RepoID   uuid.UUID `json:"repo_id"`
+	Actor    string    `json:"actor"`
+	XorbHash string    `json:"xorb_hash"`
+}
+
+// Locks this scope's row for the hash, expired or not, and says whether it has
+// lapsed. The upsert that follows runs in the same transaction, so the answer
+// cannot change between the two: both read now() as of the transaction's start.
+func (q *Queries) LockHFStagedXorb(ctx context.Context, arg LockHFStagedXorbParams) (bool, error) {
+	row := q.db.QueryRow(ctx, lockHFStagedXorb, arg.RepoID, arg.Actor, arg.XorbHash)
+	var expired bool
+	err := row.Scan(&expired)
+	return expired, err
+}
+
 const setVersionManifest = `-- name: SetVersionManifest :exec
 UPDATE versions SET manifest_digest = $2 WHERE id = $1
 `
@@ -690,6 +814,36 @@ type SetVersionManifestParams struct {
 func (q *Queries) SetVersionManifest(ctx context.Context, arg SetVersionManifestParams) error {
 	_, err := q.db.Exec(ctx, setVersionManifest, arg.ID, arg.ManifestDigest)
 	return err
+}
+
+const touchHFStagedXorb = `-- name: TouchHFStagedXorb :one
+WITH touched AS (
+    UPDATE hf_staged_xorbs SET expires_at = GREATEST(expires_at, $4::timestamptz)
+    WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at > now()
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM touched)::bool AS existed
+`
+
+type TouchHFStagedXorbParams struct {
+	RepoID    uuid.UUID `json:"repo_id"`
+	Actor     string    `json:"actor"`
+	XorbHash  string    `json:"xorb_hash"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Extends the expiry of an unexpired row of this scope and says whether there
+// was one. The upload then need not send the body again.
+func (q *Queries) TouchHFStagedXorb(ctx context.Context, arg TouchHFStagedXorbParams) (bool, error) {
+	row := q.db.QueryRow(ctx, touchHFStagedXorb,
+		arg.RepoID,
+		arg.Actor,
+		arg.XorbHash,
+		arg.ExpiresAt,
+	)
+	var existed bool
+	err := row.Scan(&existed)
+	return existed, err
 }
 
 const upsertHFRef = `-- name: UpsertHFRef :exec
@@ -772,4 +926,54 @@ func (q *Queries) UpsertHFStagedPart(ctx context.Context, arg UpsertHFStagedPart
 		arg.ExpiresAt,
 	)
 	return err
+}
+
+const upsertHFStagedXorb = `-- name: UpsertHFStagedXorb :one
+INSERT INTO hf_staged_xorbs (repo_id, actor, xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (repo_id, actor, xorb_hash)
+DO UPDATE SET
+    blob_digest       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.blob_digest ELSE hf_staged_xorbs.blob_digest END,
+    size              = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.size ELSE hf_staged_xorbs.size END,
+    uncompressed_size = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.uncompressed_size ELSE hf_staged_xorbs.uncompressed_size END,
+    chunk_count       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.chunk_count ELSE hf_staged_xorbs.chunk_count END,
+    chunk_index       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.chunk_index ELSE hf_staged_xorbs.chunk_index END,
+    expires_at        = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.expires_at ELSE GREATEST(hf_staged_xorbs.expires_at, EXCLUDED.expires_at) END
+RETURNING (xmax = 0) AS inserted
+`
+
+type UpsertHFStagedXorbParams struct {
+	RepoID           uuid.UUID `json:"repo_id"`
+	Actor            string    `json:"actor"`
+	XorbHash         string    `json:"xorb_hash"`
+	BlobDigest       string    `json:"blob_digest"`
+	Size             int64     `json:"size"`
+	UncompressedSize int64     `json:"uncompressed_size"`
+	ChunkCount       int32     `json:"chunk_count"`
+	ChunkIndex       []byte    `json:"chunk_index"`
+	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+// A verified xorb waiting for the commit that references it. A live row keeps
+// its first bytes and only has its expiry extended. A lapsed row is replaced
+// whole by the new bytes, so it is never revived with a blob the collector may
+// be taking. inserted is true only for a row this statement created: xmax is 0
+// on a freshly inserted tuple and holds the updater's transaction id on one the
+// DO UPDATE branch rewrote. The caller ORs in the result of LockHFStagedXorb
+// for the replaced-lapsed-row case, which xmax cannot see.
+func (q *Queries) UpsertHFStagedXorb(ctx context.Context, arg UpsertHFStagedXorbParams) (bool, error) {
+	row := q.db.QueryRow(ctx, upsertHFStagedXorb,
+		arg.RepoID,
+		arg.Actor,
+		arg.XorbHash,
+		arg.BlobDigest,
+		arg.Size,
+		arg.UncompressedSize,
+		arg.ChunkCount,
+		arg.ChunkIndex,
+		arg.ExpiresAt,
+	)
+	var inserted bool
+	err := row.Scan(&inserted)
+	return inserted, err
 }

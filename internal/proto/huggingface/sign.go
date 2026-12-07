@@ -52,6 +52,22 @@ const (
 	actionSingle   = "single"
 	actionPart     = "part"
 	actionComplete = "complete"
+	// actionXet is the Xet token: it authorizes the CAS routes of one repository
+	// for one actor, and is not a URL.
+	actionXet = "xet"
+)
+
+const (
+	// xetTokenLife is how long a Xet token lives. It is fixed, not scaled by size:
+	// a client that needs longer asks for a fresh token, which re-authorizes.
+	xetTokenLife = 30 * time.Minute
+	// xetTokenPrefix names the token format and its version.
+	xetTokenPrefix = "sxet1"
+	// maxXetTokenLen bounds what verifyXetToken will parse.
+	maxXetTokenLen = 64000
+	// xetMethod is the pseudo-method a Xet token's signature binds, so no URL
+	// signature (whose methods are HTTP methods) can stand in for it.
+	xetMethod = "XET"
 )
 
 // urlLifetime is how long a URL for an object of size bytes may live: an hour
@@ -259,4 +275,73 @@ func (k *keyring) stillStored(ctx context.Context, id string) (bool, error) {
 // repository's endpoint and starts with a slash.
 func uploadURL(endpoint, path, query string) string {
 	return strings.TrimRight(endpoint, "/") + path + "?" + query
+}
+
+// mintXetToken returns a Xet token for actor on the Sindri repository repo, and
+// when it expires. The token is "sxet1.<kid>.<expires>.<actor>.<sig>", the key id
+// and actor in unpadded base64url, bound to the "XET" method and the xet action.
+func (k *keyring) mintXetToken(ctx context.Context, repo, actor string) (string, time.Time, error) {
+	if actor == "" {
+		return "", time.Time{}, errors.New("minting a Xet token needs an actor")
+	}
+	key, err := k.current(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	expires := k.now().Add(xetTokenLife)
+	f := signedFields{method: xetMethod, action: actionXet, repo: repo, actor: actor, expires: expires.Unix()}
+	enc := base64.RawURLEncoding.EncodeToString
+	token := strings.Join([]string{
+		xetTokenPrefix, enc([]byte(key.ID)), strconv.FormatInt(f.expires, 10), enc([]byte(actor)), sign(key.Secret, f),
+	}, ".")
+	return token, time.Unix(f.expires, 0), nil
+}
+
+// verifyXetToken checks a Xet token for repo and returns the actor it carries.
+// Every fault is errBadSignature, as for a URL: a wrong repository, an expired
+// or malformed token, a bad signature or a revoked key. It does not read the
+// request, so any route can call it with the bearer value.
+func (k *keyring) verifyXetToken(ctx context.Context, repo, token string) (grant, error) {
+	if len(token) == 0 || len(token) > maxXetTokenLen {
+		return grant{}, errBadSignature
+	}
+	segs := strings.Split(token, ".")
+	if len(segs) != 5 || segs[0] != xetTokenPrefix {
+		return grant{}, errBadSignature
+	}
+	kid, err := base64.RawURLEncoding.DecodeString(segs[1])
+	if err != nil || len(kid) == 0 {
+		return grant{}, errBadSignature
+	}
+	actor, err := base64.RawURLEncoding.DecodeString(segs[3])
+	if err != nil || len(actor) == 0 {
+		return grant{}, errBadSignature
+	}
+	f := signedFields{method: xetMethod, action: actionXet, repo: repo, actor: string(actor)}
+	if f.expires, err = strconv.ParseInt(segs[2], 10, 64); err != nil {
+		return grant{}, errBadSignature
+	}
+	got, err := base64.RawURLEncoding.DecodeString(segs[4])
+	if err != nil {
+		return grant{}, errBadSignature
+	}
+	secret, ok, err := k.secret(ctx, string(kid))
+	if err != nil {
+		return grant{}, err
+	}
+	if !ok {
+		return grant{}, errBadSignature
+	}
+	want, _ := base64.RawURLEncoding.DecodeString(sign(secret, f))
+	if !hmac.Equal(got, want) || k.now().Unix() > f.expires {
+		return grant{}, errBadSignature
+	}
+	stored, err := k.stillStored(ctx, string(kid))
+	if err != nil {
+		return grant{}, err
+	}
+	if !stored {
+		return grant{}, errBadSignature
+	}
+	return grant{actor: f.actor, expires: time.Unix(f.expires, 0)}, nil
 }

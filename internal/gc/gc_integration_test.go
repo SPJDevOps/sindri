@@ -625,6 +625,51 @@ func TestGC_HuggingFaceManifestAndFilesSurviveAndAnExpiredStagedBlobDoesNot(t *t
 	f.assertCollected("an expired staged blob", dead.Digest)
 }
 
+func TestGC_AStagedXorbIsARootUntilItsRowExpiresAndIsCollectedAfter(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	if _, err := f.reg.CreateRepository(ctx, registry.CreateRepositoryParams{
+		Name: "hf", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatalf("CreateRepository: %v", err)
+	}
+	stage := func(hash string, body string) model.Digest {
+		t.Helper()
+		_, err := f.reg.StageHFXorb(ctx, registry.StageHFXorbParams{
+			Repo: "hf", Actor: "a", XorbHash: hash, Size: int64(len(body)), Body: strings.NewReader(body),
+			Expires: time.Now().Add(time.Hour),
+			Verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+				n, err := io.Copy(io.Discard, r)
+				return registry.HFXorbIndex{Hash: hash, UncompressedSize: n, ChunkCount: 1, Index: []byte{1}}, err
+			},
+		})
+		if err != nil {
+			t.Fatalf("StageHFXorb: %v", err)
+		}
+		var d string
+		if err := f.db.Pool().QueryRow(ctx, `SELECT blob_digest FROM hf_staged_xorbs WHERE xorb_hash = $1`, hash).Scan(&d); err != nil {
+			t.Fatal(err)
+		}
+		dg, err := model.ParseDigest(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dg
+	}
+	live := stage("live", "a staged xorb that waits")
+	dead := stage("dead", "a staged xorb that lapses")
+	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 hour' WHERE xorb_hash = 'dead'`)
+	f.age()
+
+	f.assertNotCandidate("an unexpired staged xorb", live)
+	f.collect()
+	f.assertSurvives("an unexpired staged xorb", live)
+	f.assertCollected("an expired staged xorb", dead)
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE xorb_hash = 'dead'`); n != 0 {
+		t.Errorf("%d rows of the collected xorb remain", n)
+	}
+}
+
 // --- Proxy content and placeholders ---------------------------------------
 
 func (f *fixture) proxyRepo() {

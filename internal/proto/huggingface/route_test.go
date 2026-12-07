@@ -7,6 +7,8 @@ import (
 	"github.com/spj/sindri/internal/model"
 )
 
+const casHash = "b10aa1dc71c61661de92280c41a188aabc47981739b785724a099945d8dc5ce4"
+
 const oidA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestParseRoute_ReadsEveryHubPathAndRefusesTheRest(t *testing.T) {
@@ -44,7 +46,8 @@ func TestParseRoute_ReadsEveryHubPathAndRefusesTheRest(t *testing.T) {
 		{"Commit", "hf/api/models/acme/w/commit/main", route{kind: routeCommit, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
 		{"Branch", "hf/api/models/acme/w/branch/dev", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "dev", word: "branch"}, true},
 		{"Tag", "hf/api/models/acme/w/tag/v1", route{kind: routeRefWrite, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "v1", word: "tag"}, true},
-		{"XetWriteToken", "hf/api/models/acme/w/xet-write-token/main", route{kind: routeXetToken, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main"}, true},
+		{"XetWriteToken", "hf/api/models/acme/w/xet-write-token/main", route{kind: routeXetToken, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main", word: "xet-write-token"}, true},
+		{"XetReadToken", "hf/api/models/acme/w/xet-read-token/main", route{kind: routeXetToken, repo: "hf", hfKind: model.HFModels, id: "acme/w", rev: "main", word: "xet-read-token"}, true},
 		{"LFSBatch", "hf/acme/w.git/info/lfs/objects/batch", route{kind: routeLFSBatch, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
 		{"LFSBatchOfADataset", "hf/datasets/acme/d.git/info/lfs/objects/batch", route{kind: routeLFSBatch, repo: "hf", hfKind: model.HFDatasets, id: "acme/d"}, true},
 		{"LFSVerify", "hf/acme/w.git/info/lfs/verify", route{kind: routeLFSVerify, repo: "hf", hfKind: model.HFModels, id: "acme/w"}, true},
@@ -58,7 +61,17 @@ func TestParseRoute_ReadsEveryHubPathAndRefusesTheRest(t *testing.T) {
 		{"OIDInUppercaseIsRefused", "hf/lfs/objects/" + strings.ToUpper(oidA), route{}, false},
 		{"ShortOIDIsRefused", "hf/lfs/objects/abc", route{}, false},
 		{"UnknownLFSPathIsRefused", "hf/lfs/objects/" + oidA + "/other", route{}, false},
-		{"CasIsNotServedYet", "hf/cas/v1/xorbs/default/abc", route{}, false},
+		{"CASXorb", "hf/cas/v1/xorbs/default/" + casHash, route{kind: routeCASXorb, repo: "hf", hash: casHash}, true},
+		{"CASChunk", "hf/cas/v1/chunks/default/" + casHash, route{kind: routeCASChunk, repo: "hf", hash: casHash}, true},
+		{"CASChunkMerkleDB", "hf/cas/v1/chunks/default-merkledb/" + casHash, route{kind: routeCASChunk, repo: "hf", hash: casHash}, true},
+		{"CASXorbGrant", "hf/cas/v1/xorb-grants/default/" + casHash, route{kind: routeCASGrant, repo: "hf", hash: casHash}, true},
+		{"CASXorbCommitGrant", "hf/cas/v1/xorb-commits/default/" + casHash + "/grant/g1", route{kind: routeCASGrant, repo: "hf", hash: casHash}, true},
+		{"CASBadHashIsRefused", "hf/cas/v1/xorbs/default/abc", route{}, false},
+		{"CASUppercaseHashIsRefused", "hf/cas/v1/xorbs/default/" + strings.ToUpper(casHash), route{}, false},
+		{"CASOtherNamespaceIsRefused", "hf/cas/v1/xorbs/other/" + casHash, route{}, false},
+		{"CASExtraSegmentIsRefused", "hf/cas/v1/xorbs/default/" + casHash + "/x", route{}, false},
+		{"CASShardIsNotServedYet", "hf/cas/v1/shards", route{}, false},
+		{"CASWithoutVersionIsRefused", "hf/cas/xorbs/default/" + casHash, route{}, false},
 		{"UnknownAPI", "hf/api/agent-harnesses", route{}, false},
 		{"Spaces", "hf/api/spaces/acme/w", route{}, false},
 		{"AKeywordAfterAnIDWithAKeywordArgumentIsTheRevision", "hf/api/models/acme/revision/refs", route{kind: routeRevision, repo: "hf", hfKind: model.HFModels, id: "acme", rev: "refs"}, true},

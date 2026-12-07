@@ -261,7 +261,7 @@ is the 32 bytes with each 8-byte group byte-reversed, in lowercase hex.
 Observed with `huggingface_hub` 2.5.0 and `hf_xet` 1.8.0 against a CAS stub that accepted
 everything: after `POST .../preupload/main` the client calls
 `GET /api/models/{id}/xet-write-token/main`. The Hub answers with a JSON body and also the headers
-`X-Xet-Cas-Url`, `X-Xet-Access-Token` and `X-Xet-Expiration`, and `utils/_xet.py:83` reads the
+`X-Xet-Cas-Url`, `X-Xet-Access-Token` and `X-Xet-Token-Expiration`, and `utils/_xet.py:83` reads the
 **headers**. Then, per file, with `Authorization: Bearer <that token>` on every call to the CAS URL:
 
 ```
@@ -482,8 +482,8 @@ that variable. Nothing in v1.10.0 depends on Xet.
        checked against what was staged, not read as fact. The result is recorded as a staged
        blob (decision 9): `(repository, sha256, size, actor)`. **Staged xorbs are kept until they
        expire or a commit consumes them, not dropped per shard**, so a client that sends several
-       shards, or retries one, still finds its xorbs. Expired staging is removed through the
-       staging API (`AbortUpload` and `PurgeUploads`, ADR 8) and nothing else deletes it
+       shards, or retries one, still finds its xorbs. A staged xorb is a blob held by a
+       row, as the amendment of 2026-12-07 says, and only the garbage collector deletes it
        (ADR 19).
      - `GET /cas/v1/chunks/{prefix}/{hash}` (`default` and `default-merkledb`) **always answers
        404.** An honest answer would tell any caller whether any tenant ever stored a chunk, a
@@ -1027,3 +1027,37 @@ Made for SIN-142 (v1.10.1, 2026-12-06), after the SIN-139 sharded run stalled.
   concern; the manifest field keeps the decision visible next to the repository it affects.
 - **Per-file `X-Repo-Commit`.** The header names the commit the response belongs to, not the file's
   own last change, and the Hub does the same.
+
+Amended 2026-12-07, while building Xet upload staging (SIN-136, PR 2 of the Xet work).
+
+- **Decision 4, a staged xorb is a blob held by a row.** Like an LFS part (PR 4 above), a xorb is
+  committed through `cas` as a sha256 blob of its raw serialized bytes and recorded in
+  `hf_staged_xorbs` (migration 00025), keyed by (repository, actor, Xet hash). Its unexpired
+  rows are a GC root, and the collector deletes an expired row with its blob (`internal/gc`, the
+  same sweep as `hf_staged_blobs` and `hf_staged_parts`). It is **not** `AbortUpload` or
+  `PurgeUploads` staging, which the sentence on expired staging in decision 4 first implied;
+  nothing but the collector deletes the bytes. The row keeps the size, the uncompressed size, the
+  chunk count and a compact chunk index, so a commit need not parse the bytes again. The expiry
+  is `HFStagedBlobTTL`, 24 hours.
+- **Decision 4, a repeat keeps the first bytes.** A second upload of the same xorb in the same
+  scope reads none of the body: it extends the expiry of the live row and answers
+  `was_inserted: false`. The first bytes win, also against a concurrent upload; the loser's blob
+  is ordinary garbage. A row that has lapsed is replaced by the new bytes, inside one
+  transaction that locks the old row, and counts as an insert. A storage fault while the body
+  is stored is marked `ErrStagingStorage`, so the adapter answers it as the server's fault and
+  never as a bad xorb.
+- **Decision 4, the Xet token.** `xet-write-token` mints
+  `sxet1.<kid>.<exp>.<actor>.<sig>`, with the key id and the actor in unpadded base64url and the
+  signature an HMAC under the upload-URL keys (decision 7), bound to the repository, the actor,
+  the Xet action and the expiry. It is valid for 30 minutes, the response carries
+  `Cache-Control: no-store`, and a refresh re-runs `auth.Authorize` as decision 4 says.
+- **Decision 4, CAS answers.** The CAS routes answer `401` for any token fault (missing,
+  malformed, expired, wrong repository, unknown key), with no detail. The xorb upload requires
+  `Content-Length`, from 1 byte up to the xorb size limit, and answers `400` otherwise, so the
+  body is bounded before any byte is stored. `GET /cas/v1/chunks/...` and `xorb-grants` and
+  `xorb-commits` always answer `404`, as decided.
+- **Decision 4, not live yet.** The xorb route stays dark until PR 3. `xet-write-token` mints
+  only when `Options.EnableXet` is set, and `wire.go` does not set it, so the token still
+  answers as before and no client is sent to the CAS routes. **The shard routes are not served
+  yet** (`/cas/v2/shards` and `/cas/v1/shards`); staged xorbs have no consumer until they are,
+  and expire after 24 hours.

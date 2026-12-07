@@ -136,6 +136,59 @@ ORDER BY part_number;
 -- name: DeleteHFStagedParts :exec
 DELETE FROM hf_staged_parts WHERE repo_id = $1 AND actor = $2 AND oid = $3;
 
+-- name: LockHFStagedXorb :one
+-- Locks this scope's row for the hash, expired or not, and says whether it has
+-- lapsed. The upsert that follows runs in the same transaction, so the answer
+-- cannot change between the two: both read now() as of the transaction's start.
+SELECT (expires_at <= now())::bool AS expired FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3
+FOR UPDATE;
+
+-- name: UpsertHFStagedXorb :one
+-- A verified xorb waiting for the commit that references it. A live row keeps
+-- its first bytes and only has its expiry extended. A lapsed row is replaced
+-- whole by the new bytes, so it is never revived with a blob the collector may
+-- be taking. inserted is true only for a row this statement created: xmax is 0
+-- on a freshly inserted tuple and holds the updater's transaction id on one the
+-- DO UPDATE branch rewrote. The caller ORs in the result of LockHFStagedXorb
+-- for the replaced-lapsed-row case, which xmax cannot see.
+INSERT INTO hf_staged_xorbs (repo_id, actor, xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (repo_id, actor, xorb_hash)
+DO UPDATE SET
+    blob_digest       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.blob_digest ELSE hf_staged_xorbs.blob_digest END,
+    size              = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.size ELSE hf_staged_xorbs.size END,
+    uncompressed_size = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.uncompressed_size ELSE hf_staged_xorbs.uncompressed_size END,
+    chunk_count       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.chunk_count ELSE hf_staged_xorbs.chunk_count END,
+    chunk_index       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.chunk_index ELSE hf_staged_xorbs.chunk_index END,
+    expires_at        = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.expires_at ELSE GREATEST(hf_staged_xorbs.expires_at, EXCLUDED.expires_at) END
+RETURNING (xmax = 0) AS inserted;
+
+-- name: TouchHFStagedXorb :one
+-- Extends the expiry of an unexpired row of this scope and says whether there
+-- was one. The upload then need not send the body again.
+WITH touched AS (
+    UPDATE hf_staged_xorbs SET expires_at = GREATEST(expires_at, sqlc.arg('expires_at')::timestamptz)
+    WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at > now()
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM touched)::bool AS existed;
+
+-- name: GetHFStagedXorb :one
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at > now();
+
+-- name: ListHFStagedXorbs :many
+-- The unexpired xorbs this actor staged for this repository, for several hashes.
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
+-- name: DeleteHFStagedXorbs :exec
+-- The commit consumed these: the files that reference them root the blobs now.
+DELETE FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
 -- name: DeleteExpiredHFStaging :one
 -- Rows only, never bytes: an expired row stops being a root, and the garbage
 -- collector reclaims the blob when nothing else reaches it. The sweep deletes
@@ -145,8 +198,10 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
 ), parts_gone AS (
     DELETE FROM hf_staged_parts WHERE expires_at <= now() RETURNING 1
+), xorbs_gone AS (
+    DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone))::bigint AS removed;
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone))::bigint AS removed;
 
 -- name: GetBlobSize :one
 SELECT size FROM blobs WHERE digest = $1;
