@@ -1195,3 +1195,100 @@ func TestConsumeHFStaged_DoesNotPromoteARangeAPlacedRangeAlreadyCovers(t *testin
 		t.Fatal("the covered range [1,2) was promoted")
 	}
 }
+
+// placeOnly makes d placed in "hf-hosted" by exactly one kind of row, or none.
+func (f *evictFixture) placeOnly(mode string, d model.Digest) {
+	f.t.Helper()
+	f.exec(`DELETE FROM repository_blobs`)
+	f.exec(`DELETE FROM files`)
+	gone := "NULL"
+	switch mode {
+	case "repository_blobs":
+		f.exec(`INSERT INTO repository_blobs (repo_id, digest) SELECT id, $1 FROM repositories WHERE name = 'hf-hosted'`, d.String())
+		return
+	case "neither":
+		return
+	case "files-gone-upstream":
+		gone = "now()"
+	}
+	f.exec(`INSERT INTO packages (repo_id, normalized_name, display_name) SELECT id, 'acme-widget', 'acme/widget' FROM repositories WHERE name = 'hf-hosted' ON CONFLICT DO NOTHING`)
+	f.exec(`INSERT INTO versions (package_id, version) SELECT id, 'main' FROM packages WHERE normalized_name = 'acme-widget' ON CONFLICT DO NOTHING`)
+	f.exec(`INSERT INTO files (version_id, blob_digest, filename, media_type, upstream_gone_at) SELECT id, $1, 'm.bin', 'application/octet-stream', `+gone+` FROM versions WHERE version = 'main'`, d.String())
+}
+
+func TestHFXorbKnowledge_PlacementIsAFilesRowOrARepositoryBlobsRowAndNothingElse(t *testing.T) {
+	tests := []struct {
+		mode   string
+		placed bool
+	}{
+		{"files", true},
+		{"repository_blobs", true},
+		{"neither", false},
+		{"files-gone-upstream", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := newHFFixture(t)
+			body := []byte("a xorb whose file is placed one way")
+			first := f.consumeWithRanges("alice", "the first file", body)
+			f.placeOnly(tc.mode, first)
+
+			want := 0
+			if tc.placed {
+				want = 1
+			}
+			if got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []string{xorbHash(body)}); err != nil || len(got) != want {
+				t.Fatalf("HFXorbKnowledge = %v, %v, want %d xorbs", got, err, want)
+			}
+			if got, err := f.reg.HFXorbKnowledgeCounts(t.Context(), "hf-hosted", []string{xorbHash(body)}); err != nil || len(got) != want {
+				t.Fatalf("HFXorbKnowledgeCounts = %v, %v, want %d xorbs", got, err, want)
+			}
+			// Promote: a second file with the same range adds nothing while the
+			// first is placed, and is kept when it is not.
+			f.consumeWithRanges("alice", "the second file, other bytes", body)
+			wantRanges := 2 - want
+			if n := f.count(`SELECT count(*) FROM hf_xorb_ranges`); n != wantRanges {
+				t.Fatalf("%d ranges after the second consume, want %d", n, wantRanges)
+			}
+			// Purge: the first file's range goes when it is unplaced.
+			f.placeOnly(tc.mode, first)
+			if _, err := f.reg.PurgeExpiredHFStaging(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.placed {
+				if n := f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE blob_digest = $1`, first.String()); n != 1 {
+					t.Errorf("the placed first file's range was purged")
+				}
+			} else if n := f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE blob_digest = $1`, first.String()); n != 0 {
+				t.Errorf("the unplaced first file's range survived the purge")
+			}
+			if n := f.count(`SELECT count(*) FROM hf_xorb_chunks`); tc.placed && n != 1 {
+				t.Errorf("chunk lists = %d, want 1", n)
+			}
+		})
+	}
+}
+
+func TestDeleteHFXorbRange_DropsOneRangeOfOneRepositoryOnly(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb with a range to drop")
+	d := f.consumeWithRanges("alice", "a file", body)
+	rng := registry.HFPlacedRange{ChunkStart: 0, ChunkEnd: 3, Blob: d, FileOffset: 5}
+	if _, err := f.reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-other", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.DeleteHFXorbRange(t.Context(), "hf-other", xorbHash(body), rng); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges`); n != 1 {
+		t.Fatalf("another repository's delete removed a range (%d left)", n)
+	}
+	if err := f.reg.DeleteHFXorbRange(t.Context(), "hf-hosted", xorbHash(body), rng); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges`); n != 0 {
+		t.Fatalf("%d ranges left, want 0", n)
+	}
+}

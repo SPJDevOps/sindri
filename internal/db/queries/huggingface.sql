@@ -244,9 +244,7 @@ WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests'
   AND NOT EXISTS (
       SELECT 1 FROM hf_xorb_ranges e
       WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash
-        AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = e.repo_id AND rb.digest = e.blob_digest)
-           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
-                      WHERE pp.repo_id = e.repo_id AND pf.blob_digest = e.blob_digest AND pf.upstream_gone_at IS NULL))
+        AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = e.repo_id AND pb.digest = e.blob_digest)
         AND e.chunk_start <= g.chunk_start AND e.chunk_end >= g.chunk_end)
 ON CONFLICT DO NOTHING;
 
@@ -274,12 +272,17 @@ SELECT xorb_hash, chunk_start, chunk_end, blob_digest, file_offset FROM (
                               ORDER BY (r.chunk_end - r.chunk_start) DESC, r.created_at DESC, r.chunk_start, r.file_offset) AS rn
     FROM hf_xorb_ranges r
     WHERE r.repo_id = $1 AND r.xorb_hash = ANY(sqlc.arg('hashes')::text[])
-      AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
-           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
-                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL))
+      AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest)
 ) ranked
 WHERE rn <= sqlc.arg('per_xorb')::int
 ORDER BY xorb_hash, rn;
+
+-- name: DeleteHFXorbRange :exec
+-- Drops one range the adapter found, twice, to disagree with the bytes it names.
+-- Scoped to the repository; the purge removes a chunk list left with no range.
+DELETE FROM hf_xorb_ranges
+WHERE repo_id = $1 AND xorb_hash = $2 AND chunk_start = $3 AND chunk_end = $4
+  AND blob_digest = $5 AND file_offset = $6;
 
 -- name: ListHFXorbChunkLists :many
 -- The kept chunk lists of these xorbs in this repository, with the index.
@@ -294,9 +297,7 @@ WHERE c.repo_id = $1 AND c.xorb_hash = ANY(sqlc.arg('hashes')::text[])
   AND EXISTS (
       SELECT 1 FROM hf_xorb_ranges r
       WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
-        AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
-           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
-                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL)));
+        AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest));
 
 -- name: LockConsumedHFStagedXorbs :many
 -- Step one of consuming xorbs, in the transaction that deletes the consumed
@@ -350,9 +351,7 @@ WITH blobs_gone AS (
 ), ranges_gone AS (
     -- Knowledge whose source blob is no longer placed in its repository is dead.
     DELETE FROM hf_xorb_ranges r
-    WHERE NOT (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
-           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
-                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL))
+    WHERE NOT EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest)
     RETURNING r.repo_id, r.xorb_hash
 ), chunks_gone AS (
     -- Sibling statements share one snapshot and so do not see ranges_gone's
@@ -361,9 +360,7 @@ WITH blobs_gone AS (
     WHERE NOT EXISTS (
         SELECT 1 FROM hf_xorb_ranges r
         WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
-          AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
-           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
-                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL)))
+          AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest))
     RETURNING 1
 )
 SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone)

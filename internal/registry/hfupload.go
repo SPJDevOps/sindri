@@ -920,6 +920,24 @@ func (r *Registry) HFXorbKnowledgeCounts(ctx context.Context, repoName string, h
 	return out, nil
 }
 
+// DeleteHFXorbRange drops one range of this repository's knowledge, which the
+// adapter found to disagree with the bytes it names. It deletes no bytes and
+// only ever this repository's row.
+func (r *Registry) DeleteHFXorbRange(ctx context.Context, repoName, xorbHash string, rng HFPlacedRange) error {
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return err
+	}
+	err = r.q.DeleteHFXorbRange(ctx, db.DeleteHFXorbRangeParams{
+		RepoID: repo.ID, XorbHash: xorbHash, ChunkStart: int32(rng.ChunkStart), ChunkEnd: int32(rng.ChunkEnd), //nolint:gosec // G115: a stored chunk index
+		BlobDigest: rng.Blob.String(), FileOffset: rng.FileOffset,
+	})
+	if err != nil {
+		return fmt.Errorf("deleting a xorb range: %w", err)
+	}
+	return nil
+}
+
 // LeaseHFXorbs leases the xorbs this actor staged for this repository that
 // have not expired, until the given time, under a fresh lease id, and lifts
 // their expiry to at least that time so they stay garbage-collection roots. It

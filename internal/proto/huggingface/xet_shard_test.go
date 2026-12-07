@@ -711,3 +711,54 @@ func TestPlanFileRanges_AreTheRunningSumOfTermSizesForStagedAndKnownXorbs(t *tes
 		t.Errorf("ranges = %+v\nwant     %+v", got, want)
 	}
 }
+
+func TestRebuildReader_FallsBackToAnotherCoveringRangeAndDropsOnlyAConfirmedBadOne(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2))
+	d1 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{1}, 32))
+	d2 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{2}, 32))
+	d3 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{3}, 32))
+	tampered := plain(a, 0, 2)
+	tampered[10] ^= 1
+	xs := knownFor(t, map[testXorbKey][]registry.HFPlacedRange{
+		testXorbKey(a.hash()): {
+			{ChunkStart: 0, ChunkEnd: 2, Blob: d1}, // tampered, listed first
+			{ChunkStart: 0, ChunkEnd: 2, Blob: d3}, // too short to read: not a hash mismatch
+			{ChunkStart: 0, ChunkEnd: 2, Blob: d2},
+		},
+	}, a)
+	f, content := newTestFile(span{a, 0, 2})
+	plan, err := xet.PlanFile(f, xs.staged, maxObjectBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &openerFor{blobs: map[model.Digest][]byte{d1: tampered, d2: plain(a, 0, 2), d3: plain(a, 0, 2)[:50]}}
+	read := func() ([]registry.HFPlacedRange, [][2]int64) {
+		var dropped []registry.HFPlacedRange
+		o.ranges = nil
+		rd := newRebuildReader(t.Context(), plan, xs, func(ctx context.Context, d model.Digest, off, n int64) (io.ReadCloser, error) {
+			return o.openRange(ctx, d, off, min(n, int64(len(o.blobs[d]))-off))
+		})
+		rd.drop = func(_ context.Context, _ xet.Hash, r registry.HFPlacedRange) { dropped = append(dropped, r) }
+		defer rd.stop()
+		got, err := io.ReadAll(rd)
+		if err != nil {
+			t.Fatalf("reading: %v", err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Fatal("rebuilt bytes differ")
+		}
+		return dropped, o.ranges
+	}
+	dropped, _ := read()
+	if len(dropped) != 1 || dropped[0].Blob != d1 {
+		t.Errorf("dropped %+v, want only the tampered range", dropped)
+	}
+	if o.open != 0 {
+		t.Errorf("%d ranges left open", o.open)
+	}
+	// The bad ranges are not tried again for the rest of the request.
+	dropped, _ = read()
+	if len(dropped) != 0 {
+		t.Errorf("a second read dropped %+v", dropped)
+	}
+}

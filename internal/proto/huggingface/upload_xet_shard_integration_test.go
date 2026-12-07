@@ -735,3 +735,52 @@ func TestHFXetShard_TheWorkCapsCountKnownXorbs(t *testing.T) {
 		})
 	}
 }
+
+func TestHFXetShard_ARetrySkipRecordsNoRangesForTermsTheStagedBytesWereNeverCheckedAgainst(t *testing.T) {
+	e := newShardEnv(t)
+	// File one is staged by a real rebuild: its ranges are recorded.
+	one, _ := newTestFile(span{e.a, 0, 1}, span{e.b, 0, 1})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, e.shard(one)), http.StatusOK)
+	before := e.f.count("SELECT count(*) FROM hf_staged_blob_ranges")
+	if before != 2 {
+		t.Fatalf("ranges after the rebuild = %d, want 2", before)
+	}
+	// File two has other terms of the same size and claims file one's sha256, so
+	// the shard takes the retry-skip path: nothing it says about its terms was
+	// checked against the staged bytes, so none of it may be recorded.
+	two, _ := newTestFile(span{e.b, 0, 1}, span{e.a, 0, 1})
+	two.SHA256 = one.SHA256
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, e.shard(two)), http.StatusOK)
+	if n := e.f.count("SELECT count(*) FROM hf_staged_blob_ranges"); n != before {
+		t.Errorf("ranges after the skip = %d, want the %d the rebuild recorded", n, before)
+	}
+	if n := e.f.count("SELECT count(*) FROM hf_staged_blobs"); n != 1 {
+		t.Errorf("staged blobs = %d, want 1: the skip stages nothing", n)
+	}
+}
+
+func TestHFXetShard_AThirdUploadReusesATermOnlyTheSecondFileHolds(t *testing.T) {
+	e := newShardEnv(t)
+	e.consumed()
+	if n := e.f.count("SELECT count(*) FROM hf_xorb_ranges"); n != 2 {
+		t.Fatalf("ranges after the first commits = %d, want 2", n)
+	}
+	r, content := e.reuse(t, e.token, 1, true)
+	e.f.wantStatus(r, http.StatusOK)
+	e.wantReuseCommits(t, writerToken, content, "second.bin")
+	// The second file's terms on a and b lie inside ranges already placed, so
+	// only its new xorb z adds knowledge, pointing at the second file.
+	z := newTestXorb(t, chunkOf(900, 6), chunkOf(400, 7))
+	sum := sha256.Sum256(content)
+	if n := e.f.count("SELECT count(*) FROM hf_xorb_ranges"); n != 3 {
+		t.Fatalf("ranges after the reuse commit = %d, want 3", n)
+	}
+	if n := e.f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE xorb_hash = $1 AND chunk_start = 0 AND chunk_end = 2 AND file_offset = 17700 AND blob_digest = $2`,
+		z.hash().String(), "sha256:"+hex.EncodeToString(sum[:])); n != 1 {
+		t.Fatalf("no range for z at offset 17700 of the second file")
+	}
+	// A third file names z's second chunk, which only the second file holds.
+	third, thirdContent := newTestFile(span{z, 1, 2}, span{e.a, 2, 3})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, writeShard([]xet.FileInfo{third}, []xet.CASInfo{casInfoOf(z), casInfoOf(e.a)})), http.StatusOK)
+	e.wantReuseCommits(t, writerToken, thirdContent, "third.bin")
+}

@@ -61,6 +61,11 @@ type File struct {
 	YankedBy       pgtype.Text        `json:"yanked_by"`
 }
 
+type HfPlacedBlob struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Digest string    `json:"digest"`
+}
+
 type HfRef struct {
 	PackageID uuid.UUID `json:"package_id"`
 	Ref       string    `json:"ref"`

@@ -38,7 +38,7 @@ CREATE TABLE hf_xorb_chunks (
 -- Where a consumed xorb's chunks now sit inside a file placed in the
 -- repository, so a later shard that names the xorb can be rebuilt from that
 -- file. A range is usable only while the blob is still placed in this
--- repository (repository_blobs), which the lookup checks every time (I2). The
+-- repository (hf_placed_blobs below), which the lookup checks every time (I2). The
 -- reference to blobs makes the garbage collector delete a collected blob's
 -- ranges before the blob row; a blob it collects is unplaced, so they are dead.
 CREATE TABLE hf_xorb_ranges (
@@ -54,11 +54,28 @@ CREATE TABLE hf_xorb_ranges (
 
 CREATE INDEX hf_xorb_ranges_blob_idx ON hf_xorb_ranges (blob_digest);
 
+-- The blobs placed in each repository, for the knowledge queries: a
+-- repository_blobs row, or a files row that is not gone upstream. A hosted
+-- Hugging Face commit places through files, so repository_blobs alone would
+-- miss every committed file. It mirrors the files and repository_blobs
+-- branches of ListPlacingRepositories (artifact.sql), the predicate of
+-- CheckPlacement (I2); the other branches (tags, manifests) place manifests,
+-- which a range never names.
+CREATE VIEW hf_placed_blobs AS
+SELECT rb.repo_id, rb.digest FROM repository_blobs rb
+UNION
+SELECT p.repo_id, f.blob_digest AS digest
+FROM files f
+JOIN versions v ON v.id = f.version_id
+JOIN packages p ON p.id = v.package_id
+WHERE f.upstream_gone_at IS NULL;
+
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
 
+DROP VIEW IF EXISTS hf_placed_blobs;
 DROP TABLE IF EXISTS hf_xorb_ranges;
 DROP TABLE IF EXISTS hf_xorb_chunks;
 DROP TABLE IF EXISTS hf_staged_blob_ranges;
