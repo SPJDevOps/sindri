@@ -212,16 +212,15 @@ INSERT INTO hf_staged_blob_xorbs (repo_id, actor, blob_digest, xorb_hash)
 SELECT $1, $2, $3, unnest(sqlc.arg('hashes')::text[])
 ON CONFLICT DO NOTHING;
 
--- name: DeleteConsumedHFStagedXorbs :exec
--- Run in the transaction that deletes the consumed staged blobs, before it, so
--- the links are still there. Removes the xorbs those blobs were rebuilt from
--- that no other staged blob of the scope still links and that no shard leases.
-DELETE FROM hf_staged_xorbs x
+-- name: LockConsumedHFStagedXorbs :many
+-- Step one of consuming xorbs, in the transaction that deletes the consumed
+-- staged blobs and before it, so the links are still there. Locks, in hash
+-- order so two consumes cannot deadlock, the xorbs of the scope that those
+-- blobs were rebuilt from and that no other staged blob still links. Whether a
+-- shard leases them is NOT decided here: DeleteLockedHFStagedXorbs decides it
+-- in a later statement, with a snapshot taken after these locks are held.
+SELECT x.xorb_hash FROM hf_staged_xorbs x
 WHERE x.repo_id = $1 AND x.actor = $2
-  AND NOT EXISTS (
-      SELECT 1 FROM hf_staged_xorb_leases z
-      WHERE z.repo_id = x.repo_id AND z.actor = x.actor AND z.xorb_hash = x.xorb_hash
-        AND z.leased_until > now())
   AND EXISTS (
       SELECT 1 FROM hf_staged_blob_xorbs l
       WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
@@ -229,7 +228,25 @@ WHERE x.repo_id = $1 AND x.actor = $2
   AND NOT EXISTS (
       SELECT 1 FROM hf_staged_blob_xorbs l
       WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
-        AND NOT (l.blob_digest = ANY(sqlc.arg('digests')::text[])));
+        AND NOT (l.blob_digest = ANY(sqlc.arg('digests')::text[])))
+ORDER BY x.xorb_hash
+FOR UPDATE OF x;
+
+-- name: DeleteLockedHFStagedXorbs :exec
+-- Step two: deletes the xorbs step one locked that no unexpired lease
+-- protects. Under READ COMMITTED a statement that waits on a row lock re-checks
+-- the row but not a subquery on another table, so the lease test must not share
+-- a statement with the wait. This statement starts after the locks are held, so
+-- its snapshot sees every lease that committed before them, and a lease that
+-- comes later blocks on the row lock until the consume commits and then finds
+-- no row.
+DELETE FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND x.xorb_hash = ANY(sqlc.arg('hashes')::text[])
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_xorb_leases z
+      WHERE z.repo_id = x.repo_id AND z.actor = x.actor AND z.xorb_hash = x.xorb_hash
+        AND z.leased_until > now());
 
 -- name: DeleteExpiredHFStaging :one
 -- Rows only, never bytes: an expired row stops being a root, and the garbage

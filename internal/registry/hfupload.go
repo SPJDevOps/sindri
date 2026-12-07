@@ -561,8 +561,20 @@ func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, 
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	q := r.q.WithTx(tx)
-	if err := q.DeleteConsumedHFStagedXorbs(ctx, db.DeleteConsumedHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
-		return fmt.Errorf("consuming staged xorbs: %w", err)
+	// Lock the xorbs, then decide about leases in a separate statement. A lease
+	// that committed before the locks is visible to the second statement's fresh
+	// snapshot; one that comes later waits on the row lock until this transaction
+	// ends and then finds the row gone. Folding both into one DELETE would let a
+	// lease committed while it waits go unseen (READ COMMITTED re-checks the row,
+	// not subqueries on other tables), and the cascade would drop the lease.
+	hashes, err := q.LockConsumedHFStagedXorbs(ctx, db.LockConsumedHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Digests: ds})
+	if err != nil {
+		return fmt.Errorf("locking consumed staged xorbs: %w", err)
+	}
+	if len(hashes) > 0 {
+		if err := q.DeleteLockedHFStagedXorbs(ctx, db.DeleteLockedHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Hashes: hashes}); err != nil {
+			return fmt.Errorf("consuming staged xorbs: %w", err)
+		}
 	}
 	if err := q.DeleteHFStagedBlobs(ctx, db.DeleteHFStagedBlobsParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
 		return fmt.Errorf("consuming staged blobs: %w", err)

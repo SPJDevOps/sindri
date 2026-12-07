@@ -652,6 +652,58 @@ func TestConsumeHFStaged_OverlappingLeasesProtectUntilTheLastIsReleasedOrLapses(
 	}
 }
 
+func TestConsumeHFStaged_ALeaseCommittedWhileConsumeWaitsOnTheXorbLockStillProtectsIt(t *testing.T) {
+	f := newHFFixture(t)
+	ctx := t.Context()
+	body := []byte("a xorb leased mid-consume")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	d, err := f.stageRebuilt("alice", "a file", xorbHash(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A lease in flight: it holds the xorb row's lock and has inserted its lease.
+	tx, err := f.db.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, `UPDATE hf_staged_xorbs SET expires_at = expires_at + interval '6 hours' WHERE xorb_hash = $1`, xorbHash(body)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO hf_staged_xorb_leases (repo_id, actor, xorb_hash, lease_id, leased_until)
+		SELECT repo_id, actor, xorb_hash, gen_random_uuid(), now() + interval '6 hours' FROM hf_staged_xorbs WHERE xorb_hash = $1`, xorbHash(body)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.reg.ConsumeHFStaged(ctx, "hf-hosted", "alice", []model.Digest{d}) }()
+	// Wait until the consume is blocked on the lease's row lock.
+	deadline := time.Now().Add(10 * time.Second)
+	for f.count(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%hf_staged_xorbs%'`) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the consume never blocked on the xorb row lock")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the consume finished without waiting: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := f.xorbRows("alice"); n != 1 {
+		t.Fatalf("the xorb leased while the consume waited has %d rows, want 1", n)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorb_leases`); n != 1 {
+		t.Fatalf("%d lease rows remain, want 1", n)
+	}
+}
+
 func TestPurgeExpiredHFStaging_RemovesLapsedLeaseRowsOnly(t *testing.T) {
 	f := newHFFixture(t)
 	body := []byte("a xorb")

@@ -13,37 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const deleteConsumedHFStagedXorbs = `-- name: DeleteConsumedHFStagedXorbs :exec
-DELETE FROM hf_staged_xorbs x
-WHERE x.repo_id = $1 AND x.actor = $2
-  AND NOT EXISTS (
-      SELECT 1 FROM hf_staged_xorb_leases z
-      WHERE z.repo_id = x.repo_id AND z.actor = x.actor AND z.xorb_hash = x.xorb_hash
-        AND z.leased_until > now())
-  AND EXISTS (
-      SELECT 1 FROM hf_staged_blob_xorbs l
-      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
-        AND l.blob_digest = ANY($3::text[]))
-  AND NOT EXISTS (
-      SELECT 1 FROM hf_staged_blob_xorbs l
-      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
-        AND NOT (l.blob_digest = ANY($3::text[])))
-`
-
-type DeleteConsumedHFStagedXorbsParams struct {
-	RepoID  uuid.UUID `json:"repo_id"`
-	Actor   string    `json:"actor"`
-	Digests []string  `json:"digests"`
-}
-
-// Run in the transaction that deletes the consumed staged blobs, before it, so
-// the links are still there. Removes the xorbs those blobs were rebuilt from
-// that no other staged blob of the scope still links and that no shard leases.
-func (q *Queries) DeleteConsumedHFStagedXorbs(ctx context.Context, arg DeleteConsumedHFStagedXorbsParams) error {
-	_, err := q.db.Exec(ctx, deleteConsumedHFStagedXorbs, arg.RepoID, arg.Actor, arg.Digests)
-	return err
-}
-
 const deleteExpiredHFStaging = `-- name: DeleteExpiredHFStaging :one
 WITH blobs_gone AS (
     DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
@@ -115,6 +84,34 @@ type DeleteHFStagedPartsParams struct {
 
 func (q *Queries) DeleteHFStagedParts(ctx context.Context, arg DeleteHFStagedPartsParams) error {
 	_, err := q.db.Exec(ctx, deleteHFStagedParts, arg.RepoID, arg.Actor, arg.Oid)
+	return err
+}
+
+const deleteLockedHFStagedXorbs = `-- name: DeleteLockedHFStagedXorbs :exec
+DELETE FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND x.xorb_hash = ANY($3::text[])
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_xorb_leases z
+      WHERE z.repo_id = x.repo_id AND z.actor = x.actor AND z.xorb_hash = x.xorb_hash
+        AND z.leased_until > now())
+`
+
+type DeleteLockedHFStagedXorbsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Hashes []string  `json:"hashes"`
+}
+
+// Step two: deletes the xorbs step one locked that no unexpired lease
+// protects. Under READ COMMITTED a statement that waits on a row lock re-checks
+// the row but not a subquery on another table, so the lease test must not share
+// a statement with the wait. This statement starts after the locks are held, so
+// its snapshot sees every lease that committed before them, and a lease that
+// comes later blocks on the row lock until the consume commits and then finds
+// no row.
+func (q *Queries) DeleteLockedHFStagedXorbs(ctx context.Context, arg DeleteLockedHFStagedXorbsParams) error {
+	_, err := q.db.Exec(ctx, deleteLockedHFStagedXorbs, arg.RepoID, arg.Actor, arg.Hashes)
 	return err
 }
 
@@ -823,6 +820,53 @@ func (q *Queries) ListHFStagedXorbs(ctx context.Context, arg ListHFStagedXorbsPa
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockConsumedHFStagedXorbs = `-- name: LockConsumedHFStagedXorbs :many
+SELECT x.xorb_hash FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND l.blob_digest = ANY($3::text[]))
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND NOT (l.blob_digest = ANY($3::text[])))
+ORDER BY x.xorb_hash
+FOR UPDATE OF x
+`
+
+type LockConsumedHFStagedXorbsParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	Digests []string  `json:"digests"`
+}
+
+// Step one of consuming xorbs, in the transaction that deletes the consumed
+// staged blobs and before it, so the links are still there. Locks, in hash
+// order so two consumes cannot deadlock, the xorbs of the scope that those
+// blobs were rebuilt from and that no other staged blob still links. Whether a
+// shard leases them is NOT decided here: DeleteLockedHFStagedXorbs decides it
+// in a later statement, with a snapshot taken after these locks are held.
+func (q *Queries) LockConsumedHFStagedXorbs(ctx context.Context, arg LockConsumedHFStagedXorbsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, lockConsumedHFStagedXorbs, arg.RepoID, arg.Actor, arg.Digests)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var xorb_hash string
+		if err := rows.Scan(&xorb_hash); err != nil {
+			return nil, err
+		}
+		items = append(items, xorb_hash)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
