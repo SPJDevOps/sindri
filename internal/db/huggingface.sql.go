@@ -146,6 +146,33 @@ func (q *Queries) DeleteSupersededHFSigningKeys(ctx context.Context, overlapSeco
 	return result.RowsAffected(), nil
 }
 
+const extendHFStagedBlob = `-- name: ExtendHFStagedBlob :execrows
+UPDATE hf_staged_blobs SET expires_at = GREATEST(expires_at, $4::timestamptz)
+WHERE repo_id = $1 AND blob_digest = $2 AND actor = $3 AND expires_at > now()
+`
+
+type ExtendHFStagedBlobParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	BlobDigest string    `json:"blob_digest"`
+	Actor      string    `json:"actor"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// Extends the expiry of an unexpired staged blob of this scope, and says by the
+// row count whether there was one.
+func (q *Queries) ExtendHFStagedBlob(ctx context.Context, arg ExtendHFStagedBlobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, extendHFStagedBlob,
+		arg.RepoID,
+		arg.BlobDigest,
+		arg.Actor,
+		arg.ExpiresAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getBlobSize = `-- name: GetBlobSize :one
 SELECT size FROM blobs WHERE digest = $1
 `
@@ -768,6 +795,45 @@ func (q *Queries) ListHFStagedParts(ctx context.Context, arg ListHFStagedPartsPa
 	for rows.Next() {
 		var i ListHFStagedPartsRow
 		if err := rows.Scan(&i.PartNumber, &i.BlobDigest, &i.Size); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHFStagedXorbChunkCounts = `-- name: ListHFStagedXorbChunkCounts :many
+SELECT xorb_hash, chunk_count FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY($3::text[])
+`
+
+type ListHFStagedXorbChunkCountsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Hashes []string  `json:"hashes"`
+}
+
+type ListHFStagedXorbChunkCountsRow struct {
+	XorbHash   string `json:"xorb_hash"`
+	ChunkCount int32  `json:"chunk_count"`
+}
+
+// The chunk count of each unexpired xorb of this scope among the hashes, without
+// the index, so a shard's work can be capped before any index is read.
+func (q *Queries) ListHFStagedXorbChunkCounts(ctx context.Context, arg ListHFStagedXorbChunkCountsParams) ([]ListHFStagedXorbChunkCountsRow, error) {
+	rows, err := q.db.Query(ctx, listHFStagedXorbChunkCounts, arg.RepoID, arg.Actor, arg.Hashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFStagedXorbChunkCountsRow{}
+	for rows.Next() {
+		var i ListHFStagedXorbChunkCountsRow
+		if err := rows.Scan(&i.XorbHash, &i.ChunkCount); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

@@ -778,18 +778,64 @@ func TestLinkHFBlobXorbs_LinksAStagedBlobAndRefusesAnUnstagedOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}); err != nil {
+	exp := time.Now().Add(registry.HFStagedBlobTTL)
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}, exp); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}); err != nil {
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}, exp); err != nil {
 		t.Fatalf("linking twice: %v", err)
 	}
 	if n := f.count(`SELECT count(*) FROM hf_staged_blob_xorbs`); n != 2 {
 		t.Fatalf("%d links, want 2", n)
 	}
-	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "bob", d, []string{"a"})
+	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "bob", d, []string{"a"}, exp)
 	if !errors.Is(err, registry.ErrHFNotStaged) {
 		t.Fatalf("LinkHFBlobXorbs for another actor = %v, want ErrHFNotStaged", err)
+	}
+}
+
+func TestLinkHFBlobXorbs_ExtendsTheStagedBlobExpiryAndNeverShortensIt(t *testing.T) {
+	f := newHFFixture(t)
+	d, err := f.stageRebuilt("alice", "a file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE hf_staged_blobs SET expires_at = now() + interval '1 minute'`)
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, time.Now().Add(registry.HFStagedBlobTTL)); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blobs WHERE expires_at > now() + interval '23 hours'`); n != 1 {
+		t.Fatalf("the link did not extend the staged blob's expiry (%d rows extended)", n)
+	}
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blobs WHERE expires_at > now() + interval '23 hours'`); n != 1 {
+		t.Fatal("a link with an earlier expiry shortened the staged blob's")
+	}
+	f.exec(`UPDATE hf_staged_blobs SET expires_at = now() - interval '1 minute'`)
+	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, time.Now().Add(registry.HFStagedBlobTTL))
+	if !errors.Is(err, registry.ErrHFNotStaged) {
+		t.Fatalf("LinkHFBlobXorbs of an expired blob = %v, want ErrHFNotStaged", err)
+	}
+}
+
+func TestHFXorbChunkCounts_CountsOnlyThisScopesUnexpiredXorbs(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a counted xorb")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.reg.HFXorbChunkCounts(t.Context(), "hf-hosted", "alice", []string{xorbHash(body), "absent"})
+	if err != nil || len(got) != 1 || got[xorbHash(body)] != 3 {
+		t.Fatalf("HFXorbChunkCounts = %v, %v, want one count of 3", got, err)
+	}
+	if got, err := f.reg.HFXorbChunkCounts(t.Context(), "hf-hosted", "bob", []string{xorbHash(body)}); err != nil || len(got) != 0 {
+		t.Fatalf("another actor's counts = %v, %v, want none", got, err)
+	}
+	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 minute'`)
+	if got, err := f.reg.HFXorbChunkCounts(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}); err != nil || len(got) != 0 {
+		t.Fatalf("an expired xorb's counts = %v, %v, want none", got, err)
 	}
 }
 

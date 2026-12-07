@@ -117,6 +117,12 @@ DO UPDATE SET size = EXCLUDED.size, expires_at = EXCLUDED.expires_at;
 SELECT size FROM hf_staged_blobs
 WHERE repo_id = $1 AND blob_digest = $2 AND actor = $3 AND expires_at > now();
 
+-- name: ExtendHFStagedBlob :execrows
+-- Extends the expiry of an unexpired staged blob of this scope, and says by the
+-- row count whether there was one.
+UPDATE hf_staged_blobs SET expires_at = GREATEST(expires_at, sqlc.arg('expires_at')::timestamptz)
+WHERE repo_id = $1 AND blob_digest = $2 AND actor = $3 AND expires_at > now();
+
 -- name: DeleteHFStagedBlobs :exec
 -- The commit consumed these: they are placed now.
 DELETE FROM hf_staged_blobs
@@ -181,6 +187,13 @@ WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at > now();
 -- name: ListHFStagedXorbs :many
 -- The unexpired xorbs this actor staged for this repository, for several hashes.
 SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
+-- name: ListHFStagedXorbChunkCounts :many
+-- The chunk count of each unexpired xorb of this scope among the hashes, without
+-- the index, so a shard's work can be capped before any index is read.
+SELECT xorb_hash, chunk_count FROM hf_staged_xorbs
 WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
   AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
 

@@ -18,7 +18,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/spj/sindri/internal/cas"
 	"github.com/spj/sindri/internal/db"
@@ -769,6 +768,29 @@ func (r *Registry) HFXorbsStaged(ctx context.Context, repoName, actor string, ha
 	return out, nil
 }
 
+// HFXorbChunkCounts returns the chunk count of each of these xorbs that this
+// actor staged for this repository and that has not expired. It reads no index,
+// so a caller can bound the work of leasing them first. A hash absent from the
+// map is not staged.
+func (r *Registry) HFXorbChunkCounts(ctx context.Context, repoName, actor string, hashes []string) (map[string]int64, error) {
+	out := map[string]int64{}
+	if len(hashes) == 0 {
+		return out, nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.q.ListHFStagedXorbChunkCounts(ctx, db.ListHFStagedXorbChunkCountsParams{RepoID: repo.ID, Actor: actor, Hashes: hashes})
+	if err != nil {
+		return nil, fmt.Errorf("counting staged xorb chunks: %w", err)
+	}
+	for _, row := range rows {
+		out[row.XorbHash] = int64(row.ChunkCount)
+	}
+	return out, nil
+}
+
 // LeaseHFXorbs leases the xorbs this actor staged for this repository that
 // have not expired, until the given time, under a fresh lease id, and lifts
 // their expiry to at least that time so they stay garbage-collection roots. It
@@ -879,12 +901,14 @@ func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (
 }
 
 // LinkHFBlobXorbs records that a blob this actor already staged was built from
-// these xorbs. It serves a shard retry, which skips the rebuild when the file
-// is staged, and writes links only. It does not require the xorbs to exist: a
-// link to a missing xorb is harmless, since consumption only deletes xorb rows
-// that a link names and nothing reads a link otherwise. If the staged blob row does not exist or
-// has expired it fails with ErrHFNotStaged and writes nothing.
-func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string) error {
+// these xorbs, and extends the staged blob's expiry to expires, so a retry that
+// skips the rebuild keeps the staging alive as a rebuild would. It serves a
+// shard retry, and writes links and that expiry only, in one transaction. It
+// does not require the xorbs to exist: a link to a missing xorb is harmless,
+// since consumption only deletes xorb rows that a link names and nothing reads a
+// link otherwise. If the staged blob row does not exist or has expired it fails
+// with ErrHFNotStaged and writes nothing.
+func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string, expires time.Time) error {
 	if len(xorbHashes) == 0 {
 		return nil
 	}
@@ -892,19 +916,24 @@ func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, 
 	if err != nil {
 		return err
 	}
-	if _, staged, err := r.HFBlobStaged(ctx, repoName, actor, blob); err != nil {
-		return err
-	} else if !staged {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning to link %s: %w", blob, err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	n, err := q.ExtendHFStagedBlob(ctx, db.ExtendHFStagedBlobParams{RepoID: repo.ID, BlobDigest: blob.String(), Actor: actor, ExpiresAt: expires})
+	if err != nil {
+		return fmt.Errorf("extending the staged blob %s: %w", blob, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("%w: %s", ErrHFNotStaged, blob)
 	}
-	if err := r.q.InsertHFBlobXorbs(ctx, db.InsertHFBlobXorbsParams{RepoID: repo.ID, Actor: actor, BlobDigest: blob.String(), Hashes: xorbHashes}); err != nil {
-		// The staged row can vanish between the check and the insert; the foreign
-		// key then refuses the link.
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
-			return fmt.Errorf("%w: %s", ErrHFNotStaged, blob)
-		}
+	if err := q.InsertHFBlobXorbs(ctx, db.InsertHFBlobXorbsParams{RepoID: repo.ID, Actor: actor, BlobDigest: blob.String(), Hashes: xorbHashes}); err != nil {
 		return fmt.Errorf("linking %s to its xorbs: %w", blob, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing the links of %s: %w", blob, err)
 	}
 	return nil
 }
