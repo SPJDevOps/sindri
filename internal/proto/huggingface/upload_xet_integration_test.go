@@ -160,28 +160,41 @@ func TestHFXetUpload_RefusesABodyThatIsNotTheNamedXorb(t *testing.T) {
 	otherHash := strings.Repeat("ab", 32)
 	limit := xet.DefaultLimits().MaxSerialized
 
+	// How a case is sent: a plain POST, a GET, a chunked POST (no Content-Length),
+	// or a POST over a bare connection declaring a length the body need not match.
+	const (
+		post = iota
+		get
+		chunked
+		declared
+	)
 	tests := []struct {
 		name, path string
 		body       []byte
-		length     string // when set, sent as Content-Length over a raw connection
+		mode       int
+		length     string // the declared Content-Length, for mode declared
 		want       int
 	}{
-		{"WrongPathHash", casXorbPath(hostedRepo, otherHash), raw, "", http.StatusBadRequest},
-		{"GarbageBody", casXorbPath(hostedRepo, hash), []byte("not a xorb at all"), "", http.StatusBadRequest},
-		{"TruncatedBody", casXorbPath(hostedRepo, hash), raw[:len(raw)/2], strconv.Itoa(len(raw)), http.StatusBadRequest},
-		{"MissingContentLength", casXorbPath(hostedRepo, hash), raw, "chunked", http.StatusBadRequest},
-		{"OversizeContentLength", casXorbPath(hostedRepo, hash), raw[:10], strconv.FormatInt(limit+1, 10), http.StatusBadRequest},
-		{"ZeroContentLength", casXorbPath(hostedRepo, hash), nil, "0", http.StatusBadRequest},
-		{"WrongMethod", casXorbPath(hostedRepo, hash), raw, "GET", http.StatusMethodNotAllowed},
+		{"WrongPathHash", casXorbPath(hostedRepo, otherHash), raw, post, "", http.StatusBadRequest},
+		{"GarbageBody", casXorbPath(hostedRepo, hash), []byte("not a xorb at all"), post, "", http.StatusBadRequest},
+		{"TruncatedBody", casXorbPath(hostedRepo, hash), raw[:len(raw)/2], declared, strconv.Itoa(len(raw)), http.StatusBadRequest},
+		{"MissingContentLength", casXorbPath(hostedRepo, hash), raw, chunked, "", http.StatusBadRequest},
+		{"OversizeContentLength", casXorbPath(hostedRepo, hash), raw[:10], declared, strconv.FormatInt(limit+1, 10), http.StatusBadRequest},
+		{"ZeroContentLength", casXorbPath(hostedRepo, hash), nil, declared, "0", http.StatusBadRequest},
+		// The header declares 131073 uncompressed bytes (0x020001), one over a chunk.
+		{"ChunkOverTheSizeLimit", casXorbPath(hostedRepo, hash), []byte{0, 1, 0, 2, 0, 1, 0, 2}, post, "", http.StatusRequestEntityTooLarge},
+		{"WrongMethod", casXorbPath(hostedRepo, hash), raw, get, "", http.StatusMethodNotAllowed},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var status int
-			switch tc.length {
-			case "":
+			switch tc.mode {
+			case post:
 				status = f.do(token, http.MethodPost, tc.path, tc.body).status
-			case "GET":
+			case get:
 				status = f.do(token, http.MethodGet, tc.path, nil).status
+			case chunked:
+				status = f.rawPost(tc.path, token, tc.body, "")
 			default:
 				status = f.rawPost(tc.path, token, tc.body, tc.length)
 			}
@@ -195,8 +208,21 @@ func TestHFXetUpload_RefusesABodyThatIsNotTheNamedXorb(t *testing.T) {
 	}
 }
 
+func TestHFXetUpload_ADeletedRepositoryAnswers404AfterAValidToken(t *testing.T) {
+	f := newFixture(t, fixtureOptions{enableXet: true})
+	f.createID(writerToken, hostedRepo, "acme/widget")
+	raw, hash := referenceXorb(t)
+	token := f.xetToken(writerToken, hostedRepo)
+	if err := f.reg.DeleteRepository(t.Context(), hostedRepo); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(token, http.MethodPost, casXorbPath(hostedRepo, hash), raw); r.status != http.StatusNotFound {
+		t.Fatalf("upload to a deleted repository = %d %s, want 404", r.status, r.body)
+	}
+}
+
 // rawPost sends a POST over a bare connection so a test can declare a
-// Content-Length the body does not match, or none ("chunked" sends a chunked
+// Content-Length the body does not match, or none (an empty length sends a chunked
 // body), and returns the status.
 func (f *fixture) rawPost(path, token string, body []byte, length string) int {
 	f.t.Helper()
@@ -207,7 +233,7 @@ func (f *fixture) rawPost(path, token string, body []byte, length string) int {
 	defer func() { _ = conn.Close() }()
 	var req strings.Builder
 	fmt.Fprintf(&req, "POST %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nConnection: close\r\n", path, token)
-	if length == "chunked" {
+	if length == "" {
 		fmt.Fprintf(&req, "Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
 	} else {
 		fmt.Fprintf(&req, "Content-Length: %s\r\n\r\n%s", length, body)

@@ -59,6 +59,11 @@ var (
 	// rule) to something other than the hash the upload claimed. Nothing is
 	// staged.
 	ErrXorbHashMismatch = errors.New("xorb does not hash to the claimed hash")
+
+	// ErrStagingStorage means the blob store failed while a xorb was being
+	// stored. It is the server's fault, never the client's, and it wraps the
+	// store's own error too, whatever that error is (even io.ErrUnexpectedEOF).
+	ErrStagingStorage = errors.New("storing the xorb failed")
 )
 
 // HFSigningKey is one key that signs or verifies upload URLs.
@@ -681,7 +686,7 @@ func (r *Registry) streamXorb(ctx context.Context, p StageHFXorbParams) (HFXorbI
 	}
 	switch {
 	case storageFault:
-		return fail(fmt.Errorf("staging xorb %s: %w", p.XorbHash, appendErr))
+		return fail(fmt.Errorf("%w: staging xorb %s: %w", ErrStagingStorage, p.XorbHash, appendErr))
 	case verr != nil:
 		return fail(fmt.Errorf("verifying xorb %s: %w", p.XorbHash, verr))
 	case leftover > 0:

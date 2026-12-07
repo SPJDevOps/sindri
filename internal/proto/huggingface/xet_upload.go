@@ -1,7 +1,7 @@
 package huggingface
 
-// The Xet CAS routes under /huggingface/{repo}/cas/v1. They are the third
-// sanctioned exception to rule 7: they skip the OIDC and machine-token verifier
+// The Xet CAS routes under /huggingface/{repo}/cas/v1. With the LFS byte routes
+// they are the Hugging Face upload-byte exception to rule 7 (ADR 37): they skip the OIDC and machine-token verifier
 // and answer to the Sindri-signed Xet token that xet-write-token minted after
 // auth.Authorize (ADR 37 decision 7). They stage hash-checked bytes and place
 // nothing; only an authorized commit places. A route-walk test keeps the list of
@@ -96,6 +96,10 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 func (h *handler) failCAS(w http.ResponseWriter, r *http.Request, err error) {
 	var tooBig *http.MaxBytesError
 	switch {
+	case errors.Is(err, registry.ErrStagingStorage):
+		// The store failed, whatever it wrapped (a transport error can wrap
+		// io.ErrUnexpectedEOF): a 5xx, not a bad request, so the client retries.
+		h.fail(w, r, err, "")
 	case errors.Is(err, xet.ErrLimit), errors.As(err, &tooBig):
 		writeAPIError(w, hubError{http.StatusRequestEntityTooLarge, "", "the xorb exceeds a protocol limit"})
 	case errors.Is(err, xet.ErrMalformedXorb), errors.Is(err, registry.ErrXorbHashMismatch),

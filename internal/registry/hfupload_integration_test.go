@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -329,8 +330,30 @@ func TestStageHFXorb_AStorageFailureMidAppendIsReportedAsStorageNotAsABadXorb(t 
 			return registry.HFXorbIndex{Hash: "h"}, nil
 		},
 	})
-	if !errors.Is(err, outage) || errors.Is(err, parse) {
-		t.Fatalf("StageHFXorb = %v, want the storage error and not the parse error", err)
+	if !errors.Is(err, outage) || errors.Is(err, parse) || !errors.Is(err, registry.ErrStagingStorage) {
+		t.Fatalf("StageHFXorb = %v, want the storage error and ErrStagingStorage, not the parse error", err)
+	}
+}
+
+// A transport failure can wrap io.ErrUnexpectedEOF, which also names a client's
+// truncated body. The sentinel is how an adapter tells the two apart.
+func TestStageHFXorb_AStorageFaultWrappingUnexpectedEOFIsStillAStagingStorageError(t *testing.T) {
+	database := testsupport.MigratedDB(t)
+	outage := fmt.Errorf("s3 transport: %w", io.ErrUnexpectedEOF)
+	store := cas.New(failingAppend{Store: memstore.New(), err: outage}, cas.WithReserver(db.NewBlobReserver(database, "memory")))
+	reg := registry.New(database, store, "memory")
+	if _, err := reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-hosted", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("x"), 64)
+	_, err := reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+		Repo: "hf-hosted", Actor: "alice", XorbHash: "h", Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour), Verify: verifyAll,
+	})
+	if !errors.Is(err, registry.ErrStagingStorage) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("StageHFXorb = %v, want ErrStagingStorage wrapping the store's error", err)
 	}
 }
 

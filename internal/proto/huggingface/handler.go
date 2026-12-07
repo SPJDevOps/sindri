@@ -4,10 +4,10 @@ package huggingface
 // caller who may not read a repository is told it does not exist (ADR 37 decision
 // 7). Three routes answer without a bearer credential: the single PUT, a part PUT
 // and the completion of an upload, because huggingface_hub sends none on them.
-// They are the second sanctioned exception to rule 7 and are guarded by a signed
-// URL (sign.go). The three Xet CAS routes carry a Sindri-signed Xet token in the
-// bearer header instead of an OIDC credential (xet_upload.go). A route-walk test
-// keeps the list at those six.
+// They and the three Xet CAS routes are the Hugging Face upload-byte exception to
+// rule 7: the LFS routes are guarded by a signed URL (sign.go), the CAS routes by
+// a Sindri-signed Xet token in the bearer header instead of an OIDC credential
+// (xet_upload.go). A route-walk test keeps the list at those six.
 
 import (
 	"context"
