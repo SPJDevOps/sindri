@@ -185,18 +185,25 @@ WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
   AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
 
 -- name: LeaseHFStagedXorbs :many
--- Leases the unexpired xorbs of this scope for a shard rebuild, and lifts their
--- expiry to cover the lease so the rows stay roots. Expired rows are skipped.
-UPDATE hf_staged_xorbs
-SET leased_until = sqlc.arg('until')::timestamptz,
-    expires_at   = GREATEST(expires_at, sqlc.arg('until')::timestamptz)
-WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
-  AND xorb_hash = ANY(sqlc.arg('hashes')::text[])
-RETURNING xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index;
+-- Leases the unexpired xorbs of this scope for a shard rebuild under one lease
+-- id, and lifts their expiry to cover the lease so the rows stay roots. Expired
+-- rows are skipped. Other leases of the same xorbs are untouched.
+WITH touched AS (
+    UPDATE hf_staged_xorbs AS x
+    SET expires_at = GREATEST(x.expires_at, sqlc.arg('until')::timestamptz)
+    WHERE x.repo_id = $1 AND x.actor = $2 AND x.expires_at > now()
+      AND x.xorb_hash = ANY(sqlc.arg('hashes')::text[])
+    RETURNING x.xorb_hash, x.blob_digest, x.size, x.uncompressed_size, x.chunk_count, x.chunk_index
+), leased AS (
+    INSERT INTO hf_staged_xorb_leases (repo_id, actor, xorb_hash, lease_id, leased_until)
+    SELECT $1, $2, t.xorb_hash, sqlc.arg('lease_id')::uuid, sqlc.arg('until')::timestamptz FROM touched t
+)
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM touched;
 
 -- name: ReleaseHFStagedXorbs :exec
-UPDATE hf_staged_xorbs SET leased_until = NULL
-WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+-- Ends one lease and no other.
+DELETE FROM hf_staged_xorb_leases
+WHERE repo_id = $1 AND actor = $2 AND lease_id = $3;
 
 -- name: InsertHFBlobXorbs :exec
 -- Links a staged blob to the xorbs it was rebuilt from. The staged blob row must
@@ -211,7 +218,10 @@ ON CONFLICT DO NOTHING;
 -- that no other staged blob of the scope still links and that no shard leases.
 DELETE FROM hf_staged_xorbs x
 WHERE x.repo_id = $1 AND x.actor = $2
-  AND (x.leased_until IS NULL OR x.leased_until <= now())
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_xorb_leases z
+      WHERE z.repo_id = x.repo_id AND z.actor = x.actor AND z.xorb_hash = x.xorb_hash
+        AND z.leased_until > now())
   AND EXISTS (
       SELECT 1 FROM hf_staged_blob_xorbs l
       WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
@@ -232,8 +242,10 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_parts WHERE expires_at <= now() RETURNING 1
 ), xorbs_gone AS (
     DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
+), leases_gone AS (
+    DELETE FROM hf_staged_xorb_leases WHERE leased_until <= now() RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone))::bigint AS removed;
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone))::bigint AS removed;
 
 -- name: GetBlobSize :one
 SELECT size FROM blobs WHERE digest = $1;

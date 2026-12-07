@@ -123,16 +123,23 @@ type HfStagedPart struct {
 }
 
 type HfStagedXorb struct {
-	RepoID           uuid.UUID          `json:"repo_id"`
-	Actor            string             `json:"actor"`
-	XorbHash         string             `json:"xorb_hash"`
-	BlobDigest       string             `json:"blob_digest"`
-	Size             int64              `json:"size"`
-	UncompressedSize int64              `json:"uncompressed_size"`
-	ChunkCount       int32              `json:"chunk_count"`
-	ChunkIndex       []byte             `json:"chunk_index"`
-	ExpiresAt        time.Time          `json:"expires_at"`
-	LeasedUntil      pgtype.Timestamptz `json:"leased_until"`
+	RepoID           uuid.UUID `json:"repo_id"`
+	Actor            string    `json:"actor"`
+	XorbHash         string    `json:"xorb_hash"`
+	BlobDigest       string    `json:"blob_digest"`
+	Size             int64     `json:"size"`
+	UncompressedSize int64     `json:"uncompressed_size"`
+	ChunkCount       int32     `json:"chunk_count"`
+	ChunkIndex       []byte    `json:"chunk_index"`
+	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+type HfStagedXorbLease struct {
+	RepoID      uuid.UUID `json:"repo_id"`
+	Actor       string    `json:"actor"`
+	XorbHash    string    `json:"xorb_hash"`
+	LeaseID     uuid.UUID `json:"lease_id"`
+	LeasedUntil time.Time `json:"leased_until"`
 }
 
 type Job struct {

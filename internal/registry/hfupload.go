@@ -248,7 +248,7 @@ func (r *Registry) StageHFBlob(ctx context.Context, p StageHFBlobParams) error {
 	if err != nil {
 		return err
 	}
-	return r.stageHFRow(ctx, repo, p.Actor, info, p.Expires)
+	return r.stageHFRow(ctx, r.q, repo, p.Actor, info, p.Expires)
 }
 
 // putVerified appends body to a staged upload and commits it only if it is
@@ -271,8 +271,8 @@ func (r *Registry) putVerified(ctx context.Context, body io.Reader, expected mod
 	return info, nil
 }
 
-func (r *Registry) stageHFRow(ctx context.Context, repo db.Repository, actor string, info storage.BlobInfo, expires time.Time) error {
-	if err := r.q.UpsertHFStagedBlob(ctx, db.UpsertHFStagedBlobParams{
+func (r *Registry) stageHFRow(ctx context.Context, q *db.Queries, repo db.Repository, actor string, info storage.BlobInfo, expires time.Time) error {
+	if err := q.UpsertHFStagedBlob(ctx, db.UpsertHFStagedBlobParams{
 		RepoID: repo.ID, BlobDigest: info.Digest.String(), Size: info.Size, Actor: actor, ExpiresAt: expires,
 	}); err != nil {
 		return fmt.Errorf("recording the staged blob %s: %w", info.Digest, err)
@@ -410,7 +410,7 @@ func (r *Registry) CompleteHFUpload(ctx context.Context, p CompleteHFUploadParam
 		}
 		return err
 	}
-	if err := r.stageHFRow(ctx, repo, p.Actor, info, p.Expires); err != nil {
+	if err := r.stageHFRow(ctx, r.q, repo, p.Actor, info, p.Expires); err != nil {
 		return err
 	}
 	if err := r.q.DeleteHFStagedParts(ctx, db.DeleteHFStagedPartsParams{RepoID: repo.ID, Actor: p.Actor, Oid: p.Oid.String()}); err != nil {
@@ -758,45 +758,45 @@ func (r *Registry) HFXorbsStaged(ctx context.Context, repoName, actor string, ha
 }
 
 // LeaseHFXorbs leases the xorbs this actor staged for this repository that
-// have not expired, until the given time, and lifts their expiry to at least
-// that time so they stay garbage-collection roots. It returns only the rows now
-// leased: a hash absent from the map is not staged, or lapsed. A leased row is
-// never consumed by a commit.
-func (r *Registry) LeaseHFXorbs(ctx context.Context, repoName, actor string, hashes []string, until time.Time) (map[string]HFStagedXorb, error) {
+// have not expired, until the given time, under a fresh lease id, and lifts
+// their expiry to at least that time so they stay garbage-collection roots. It
+// returns the id and only the rows now leased: a hash absent from the map is
+// not staged, or lapsed. Leases are independent: another lease of the same xorb
+// is neither shortened nor released by this one. A commit never consumes a
+// xorb with an unexpired lease.
+func (r *Registry) LeaseHFXorbs(ctx context.Context, repoName, actor string, hashes []string, until time.Time) (uuid.UUID, map[string]HFStagedXorb, error) {
 	out := map[string]HFStagedXorb{}
 	if len(hashes) == 0 {
-		return out, nil
+		return uuid.Nil, out, nil
 	}
 	repo, err := r.hostedHFRepo(ctx, repoName)
 	if err != nil {
-		return nil, err
+		return uuid.Nil, nil, err
 	}
-	rows, err := r.q.LeaseHFStagedXorbs(ctx, db.LeaseHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Until: until, Hashes: hashes})
+	id := uuid.New()
+	rows, err := r.q.LeaseHFStagedXorbs(ctx, db.LeaseHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Until: until, Hashes: hashes, LeaseID: id})
 	if err != nil {
-		return nil, fmt.Errorf("leasing staged xorbs: %w", err)
+		return uuid.Nil, nil, fmt.Errorf("leasing staged xorbs: %w", err)
 	}
 	for _, row := range rows {
 		d, err := model.ParseDigest(row.BlobDigest)
 		if err != nil {
-			return nil, fmt.Errorf("stored digest %q: %w", row.BlobDigest, err)
+			return uuid.Nil, nil, fmt.Errorf("stored digest %q: %w", row.BlobDigest, err)
 		}
 		out[row.XorbHash] = HFStagedXorb{BlobDigest: d, Size: row.Size, UncompressedSize: row.UncompressedSize, ChunkCount: int(row.ChunkCount), Index: row.ChunkIndex}
 	}
-	return out, nil
+	return id, out, nil
 }
 
-// ReleaseHFXorbs ends the lease LeaseHFXorbs took. The expiry it lifted stays,
-// so a released xorb waits for its commit as any staged one does.
-func (r *Registry) ReleaseHFXorbs(ctx context.Context, repoName, actor string, hashes []string) error {
-	if len(hashes) == 0 {
-		return nil
-	}
+// ReleaseHFXorbs ends the lease LeaseHFXorbs returned and no other. The expiry
+// it lifted stays, so a released xorb waits for its commit as any staged one does.
+func (r *Registry) ReleaseHFXorbs(ctx context.Context, repoName, actor string, leaseID uuid.UUID) error {
 	repo, err := r.hostedHFRepo(ctx, repoName)
 	if err != nil {
 		return err
 	}
-	if err := r.q.ReleaseHFStagedXorbs(ctx, db.ReleaseHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Hashes: hashes}); err != nil {
-		return fmt.Errorf("releasing staged xorbs: %w", err)
+	if err := r.q.ReleaseHFStagedXorbs(ctx, db.ReleaseHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, LeaseID: leaseID}); err != nil {
+		return fmt.Errorf("releasing a xorb lease: %w", err)
 	}
 	return nil
 }
@@ -852,10 +852,8 @@ func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	q := r.q.WithTx(tx)
-	if err := q.UpsertHFStagedBlob(ctx, db.UpsertHFStagedBlobParams{
-		RepoID: repo.ID, BlobDigest: info.Digest.String(), Size: info.Size, Actor: p.Actor, ExpiresAt: p.Expires,
-	}); err != nil {
-		return model.Digest{}, fmt.Errorf("recording the staged blob %s: %w", info.Digest, err)
+	if err := r.stageHFRow(ctx, q, repo, p.Actor, info, p.Expires); err != nil {
+		return model.Digest{}, err
 	}
 	if len(p.XorbHashes) > 0 {
 		if err := q.InsertHFBlobXorbs(ctx, db.InsertHFBlobXorbsParams{RepoID: repo.ID, Actor: p.Actor, BlobDigest: info.Digest.String(), Hashes: p.XorbHashes}); err != nil {
@@ -870,7 +868,9 @@ func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (
 
 // LinkHFBlobXorbs records that a blob this actor already staged was built from
 // these xorbs. It serves a shard retry, which skips the rebuild when the file
-// is staged, and writes links only: if the staged blob row does not exist or
+// is staged, and writes links only. It does not require the xorbs to exist: a
+// link to a missing xorb is harmless, since consumption only deletes xorb rows
+// that a link names and nothing reads a link otherwise. If the staged blob row does not exist or
 // has expired it fails with ErrHFNotStaged and writes nothing.
 func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string) error {
 	if len(xorbHashes) == 0 {

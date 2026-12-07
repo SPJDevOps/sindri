@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/spj/sindri/internal/cas"
 	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/model"
@@ -489,21 +491,16 @@ func TestLeaseHFXorbs_ALeaseIsVisibleAndExtendsTheExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := time.Now().Add(6 * time.Hour)
-	got, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body), "absent"}, until)
+	_, got, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body), "absent"}, until)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[xorbHash(body)].Size != int64(len(body)) || got[xorbHash(body)].ChunkCount != 3 {
 		t.Fatalf("LeaseHFXorbs = %+v, want only the staged xorb", got)
 	}
-	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE leased_until > now() + interval '5 hours' AND expires_at >= leased_until`); n != 1 {
-		t.Fatalf("%d rows leased with the expiry lifted, want 1", n)
-	}
-	if err := f.reg.ReleaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}); err != nil {
-		t.Fatal(err)
-	}
-	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE leased_until IS NULL`); n != 1 {
-		t.Fatalf("%d rows unleased after release, want 1", n)
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorb_leases l JOIN hf_staged_xorbs x USING (repo_id, actor, xorb_hash)
+		WHERE l.leased_until > now() + interval '5 hours' AND x.expires_at >= l.leased_until`); n != 1 {
+		t.Fatalf("%d leases with the expiry lifted, want 1", n)
 	}
 }
 
@@ -516,11 +513,11 @@ func TestLeaseHFXorbs_SkipsExpiredRowsAndOtherScopes(t *testing.T) {
 		}
 	}
 	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 minute' WHERE actor = 'alice'`)
-	got, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour))
+	_, got, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour))
 	if err != nil || len(got) != 0 {
 		t.Fatalf("LeaseHFXorbs of an expired row = %v, %v, want nothing", got, err)
 	}
-	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE leased_until IS NOT NULL`); n != 0 {
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorb_leases`); n != 0 {
 		t.Fatalf("%d rows leased, want 0 (expired and other-actor rows must not lease)", n)
 	}
 }
@@ -534,14 +531,15 @@ func TestConsumeHFStaged_ReleasingTheLeaseThenConsumingDeletesAXorbOnlyThatBlobU
 	if _, err := f.stageXorb("hf-hosted", "bob", body, verifyAll); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour)); err != nil {
+	lease, _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour))
+	if err != nil {
 		t.Fatal(err)
 	}
 	d, err := f.stageRebuilt("alice", "the rebuilt file", xorbHash(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.ReleaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}); err != nil {
+	if err := f.reg.ReleaseHFXorbs(t.Context(), "hf-hosted", "alice", lease); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.reg.ConsumeHFStaged(t.Context(), "hf-hosted", "alice", []model.Digest{d}); err != nil {
@@ -594,7 +592,7 @@ func TestConsumeHFStaged_ALeasedXorbSurvives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour)); err != nil {
+	if _, _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.reg.ConsumeHFStaged(t.Context(), "hf-hosted", "alice", []model.Digest{d}); err != nil {
@@ -602,6 +600,75 @@ func TestConsumeHFStaged_ALeasedXorbSurvives(t *testing.T) {
 	}
 	if n := f.xorbRows("alice"); n != 1 {
 		t.Fatalf("the leased xorb has %d rows, want 1", n)
+	}
+}
+
+func TestConsumeHFStaged_OverlappingLeasesProtectUntilTheLastIsReleasedOrLapses(t *testing.T) {
+	cases := []struct {
+		name     string
+		release  []int // indexes of leases to release
+		lapse    bool  // age every remaining lease past its end
+		wantRows int
+	}{
+		{"one of two released is still protected", []int{0}, false, 1},
+		{"the shorter released leaves the longer protecting", []int{1}, false, 1},
+		{"both released is consumed", []int{0, 1}, false, 0},
+		{"lapsed leases do not protect", nil, true, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHFFixture(t)
+			body := []byte("a xorb two shards lease")
+			if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+				t.Fatal(err)
+			}
+			d, err := f.stageRebuilt("alice", "a file", xorbHash(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var leases []uuid.UUID
+			for _, dur := range []time.Duration{6 * time.Hour, time.Hour} { // the shorter lease comes second
+				id, _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(dur))
+				if err != nil {
+					t.Fatal(err)
+				}
+				leases = append(leases, id)
+			}
+			for _, i := range tc.release {
+				if err := f.reg.ReleaseHFXorbs(t.Context(), "hf-hosted", "alice", leases[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.lapse {
+				f.exec(`UPDATE hf_staged_xorb_leases SET leased_until = now() - interval '1 minute'`)
+			}
+			if err := f.reg.ConsumeHFStaged(t.Context(), "hf-hosted", "alice", []model.Digest{d}); err != nil {
+				t.Fatal(err)
+			}
+			if n := f.xorbRows("alice"); n != tc.wantRows {
+				t.Fatalf("%d xorb rows after consume, want %d", n, tc.wantRows)
+			}
+		})
+	}
+}
+
+func TestPurgeExpiredHFStaging_RemovesLapsedLeaseRowsOnly(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	for _, dur := range []time.Duration{time.Hour, 2 * time.Hour} {
+		if _, _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(dur)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.exec(`UPDATE hf_staged_xorb_leases SET leased_until = now() - interval '1 minute' WHERE leased_until < now() + interval '90 minutes'`)
+	if _, err := f.reg.PurgeExpiredHFStaging(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorb_leases`); n != 1 {
+		t.Fatalf("%d lease rows remain, want the one unexpired lease", n)
 	}
 }
 

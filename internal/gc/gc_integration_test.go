@@ -705,15 +705,19 @@ func TestGC_ALeasedXorbIsKeptAndACollectedOneGoesAfterConsumption(t *testing.T) 
 	if err != nil {
 		t.Fatalf("StageHFRebuilt: %v", err)
 	}
-	if _, err := f.reg.LeaseHFXorbs(ctx, "hf", "a", []string{"leased"}, time.Now().Add(6*time.Hour)); err != nil {
+	// Just past now: without the lease's lift the xorb would be collectable.
+	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() + interval '1 second' WHERE xorb_hash = 'leased'`)
+	lease, _, err := f.reg.LeaseHFXorbs(ctx, "hf", "a", []string{"leased"}, time.Now().Add(6*time.Hour))
+	if err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(1500 * time.Millisecond)
 	f.age()
 	f.assertNotCandidate("a leased staged xorb", xorb)
 	f.collect()
 	f.assertSurvives("a leased staged xorb", xorb)
 
-	if err := f.reg.ReleaseHFXorbs(ctx, "hf", "a", []string{"leased"}); err != nil {
+	if err := f.reg.ReleaseHFXorbs(ctx, "hf", "a", lease); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.reg.ConsumeHFStaged(ctx, "hf", "a", []model.Digest{fd}); err != nil {
