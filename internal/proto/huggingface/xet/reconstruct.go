@@ -21,13 +21,49 @@ type StagedXorb struct {
 }
 
 // ChunkRead is one bounded range read of a staged xorb: the chunk's header and
-// payload, 8 + CompressedSize bytes at Offset.
+// payload, 8 + CompressedSize bytes at Offset. Hash is the chunk hash the
+// decoded bytes must have.
 type ChunkRead struct {
 	Xorb             Hash
+	Hash             Hash
 	Offset           int64
 	CompressedSize   uint32
 	UncompressedSize uint32
 	Scheme           Scheme
+}
+
+// TermRead is one verified term of a plan: chunks [Start, End) of a staged
+// xorb.
+type TermRead struct {
+	Xorb       Hash
+	Start, End uint32
+}
+
+// FilePlan is a verified plan to rebuild one file. It holds one entry per
+// term, never one per chunk, so its memory is bounded by the shard's size
+// whatever the terms repeat.
+type FilePlan struct {
+	// Terms are the file's terms in order.
+	Terms []TermRead
+	// Size is the rebuilt file's length in bytes.
+	Size  int64
+	xorbs map[Hash]StagedXorb
+}
+
+// Reads yields every chunk read of the file in order, computed from the terms
+// and the staged indexes. It allocates nothing per chunk.
+func (p FilePlan) Reads(yield func(ChunkRead) bool) {
+	for _, t := range p.Terms {
+		x := p.xorbs[t.Xorb]
+		for _, c := range x.Chunks[t.Start:t.End] {
+			if !yield(ChunkRead{
+				Xorb: x.Hash, Hash: c.Hash, Offset: c.Offset, CompressedSize: c.CompressedSize,
+				UncompressedSize: c.UncompressedSize, Scheme: c.Scheme,
+			}) {
+				return
+			}
+		}
+	}
 }
 
 func refuse(format string, args ...any) error {
@@ -54,65 +90,92 @@ func (x StagedXorb) checkLayout() error {
 	return nil
 }
 
+// termKey identifies a chunk range of a xorb.
+type termKey struct {
+	xorb       Hash
+	start, end uint32
+}
+
+// maxFileTerms bounds a file's term count: the most FileDataSequenceEntry
+// records (and their verification entries) that fit in a shard.
+const maxFileTerms = MaxShardSize / 48
+
+// termCheck is what a distinct term range verifies to.
+type termCheck struct {
+	size         int64
+	verification Hash
+}
+
 // PlanFile checks one file of an untrusted shard against the xorbs the actor
-// staged and returns the chunk reads that rebuild it, in order, and its size.
-// Terms may overlap and repeat. Every verification hash and the file hash are
-// recomputed; none is trusted. A file with no terms is refused: a Xet file
-// must have content. maxSize bounds the rebuilt size.
-func PlanFile(f FileInfo, xorbs map[Hash]StagedXorb, maxSize int64) (reads []ChunkRead, size int64, err error) {
+// staged and returns the plan that rebuilds it. Terms may overlap and repeat.
+// Every verification hash and the file hash are recomputed; none is trusted.
+// A file with no terms is refused: a Xet file must have content. maxSize
+// bounds the rebuilt size. Memory is O(terms plus distinct ranges), never
+// O(chunks of the file).
+func PlanFile(f FileInfo, xorbs map[Hash]StagedXorb, maxSize int64) (FilePlan, error) {
 	if len(f.Terms) == 0 {
-		return nil, 0, refuse("file has no terms")
+		return FilePlan{}, refuse("file has no terms")
 	}
 	if len(f.Verification) != len(f.Terms) {
-		return nil, 0, refuse("file has %d terms but %d verification entries", len(f.Terms), len(f.Verification))
+		return FilePlan{}, refuse("file has %d terms but %d verification entries", len(f.Terms), len(f.Verification))
+	}
+	if len(f.Terms) > maxFileTerms {
+		return FilePlan{}, refuse("file has %d terms, more than %d", len(f.Terms), maxFileTerms)
 	}
 	checked := make(map[Hash]bool)
-	var refs []ChunkRef
+	ranges := make(map[termKey]termCheck)
+	plan := FilePlan{Terms: make([]TermRead, 0, len(f.Terms)), xorbs: xorbs}
 	var hashes []Hash
+	var fh FileHashStream
 	for i, t := range f.Terms {
 		x, ok := xorbs[t.XorbHash]
 		if !ok {
-			return nil, 0, refuse("term %d names xorb %s, which is not staged", i, t.XorbHash)
+			return FilePlan{}, refuse("term %d names xorb %s, which is not staged", i, t.XorbHash)
 		}
 		if x.Hash != t.XorbHash {
-			return nil, 0, refuse("staged xorb filed under %s is %s", t.XorbHash, x.Hash)
+			return FilePlan{}, refuse("staged xorb filed under %s is %s", t.XorbHash, x.Hash)
 		}
 		if !checked[x.Hash] {
 			if err := x.checkLayout(); err != nil {
-				return nil, 0, err
+				return FilePlan{}, err
 			}
 			checked[x.Hash] = true
 		}
 		if t.ChunkStart >= t.ChunkEnd || uint64(t.ChunkEnd) > uint64(len(x.Chunks)) {
-			return nil, 0, refuse("term %d range [%d,%d) is outside xorb %s's %d chunks",
+			return FilePlan{}, refuse("term %d range [%d,%d) is outside xorb %s's %d chunks",
 				i, t.ChunkStart, t.ChunkEnd, x.Hash, len(x.Chunks))
 		}
-		var sum int64
-		hashes = hashes[:0]
-		for _, c := range x.Chunks[t.ChunkStart:t.ChunkEnd] {
-			sum += int64(c.UncompressedSize)
-			size += int64(c.UncompressedSize)
-			if size > maxSize {
-				return nil, 0, refuse("file exceeds %d bytes", maxSize)
+		chunks := x.Chunks[t.ChunkStart:t.ChunkEnd]
+		key := termKey{x.Hash, t.ChunkStart, t.ChunkEnd}
+		tc, seen := ranges[key]
+		if !seen {
+			hashes = hashes[:0]
+			for _, c := range chunks {
+				tc.size += int64(c.UncompressedSize)
+				hashes = append(hashes, c.Hash)
 			}
-			hashes = append(hashes, c.Hash)
-			refs = append(refs, ChunkRef{Hash: c.Hash, Size: uint64(c.UncompressedSize)})
-			reads = append(reads, ChunkRead{
-				Xorb: x.Hash, Offset: c.Offset, CompressedSize: c.CompressedSize,
-				UncompressedSize: c.UncompressedSize, Scheme: c.Scheme,
-			})
+			tc.verification = VerificationHash(hashes)
+			ranges[key] = tc
 		}
-		if sum != int64(t.UnpackedBytes) {
-			return nil, 0, refuse("term %d says %d bytes, its chunks hold %d", i, t.UnpackedBytes, sum)
+		if tc.size != int64(t.UnpackedBytes) {
+			return FilePlan{}, refuse("term %d says %d bytes, its chunks hold %d", i, t.UnpackedBytes, tc.size)
 		}
-		if VerificationHash(hashes) != f.Verification[i] {
-			return nil, 0, refuse("term %d verification hash does not match its chunks", i)
+		if tc.verification != f.Verification[i] {
+			return FilePlan{}, refuse("term %d verification hash does not match its chunks", i)
 		}
+		plan.Size += tc.size
+		if plan.Size > maxSize {
+			return FilePlan{}, refuse("file exceeds %d bytes", maxSize)
+		}
+		for _, c := range chunks {
+			fh.Add(ChunkRef{Hash: c.Hash, Size: uint64(c.UncompressedSize)})
+		}
+		plan.Terms = append(plan.Terms, TermRead{Xorb: x.Hash, Start: t.ChunkStart, End: t.ChunkEnd})
 	}
-	if FileHash(refs) != f.Hash {
-		return nil, 0, refuse("file hash does not match its chunks")
+	if fh.Root() != f.Hash {
+		return FilePlan{}, refuse("file hash does not match its chunks")
 	}
-	return reads, size, nil
+	return plan, nil
 }
 
 // CheckCASInfo checks that a shard's CAS-info entry for a staged xorb agrees
@@ -140,7 +203,7 @@ func CheckCASInfo(c CASInfo, x StagedXorb) error {
 
 // DecodeChunkAt reads one chunk (header and payload) from r, which must be
 // positioned at want.Offset, checks that the header equals the index's sizes
-// and scheme, and returns the decoded bytes. It reads at most
+// and scheme, checks that the decoded bytes hash to want.Hash, and returns them. It reads at most
 // 8 + want.CompressedSize bytes.
 func DecodeChunkAt(r io.Reader, want ChunkRead) ([]byte, error) {
 	var hdr [ChunkHeaderSize]byte
@@ -161,6 +224,9 @@ func DecodeChunkAt(r io.Reader, want ChunkRead) ([]byte, error) {
 	data, err := DecodeChunk(h, payload)
 	if err != nil {
 		return nil, fmt.Errorf("chunk at %d of xorb %s: %w", want.Offset, want.Xorb, err)
+	}
+	if ChunkHash(data) != want.Hash {
+		return nil, refuse("chunk at %d of xorb %s does not hash to its index entry", want.Offset, want.Xorb)
 	}
 	return data, nil
 }

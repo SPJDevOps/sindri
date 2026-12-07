@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -48,25 +49,84 @@ func cloneFile(f FileInfo) FileInfo {
 func TestPlanFile_AcceptsReferenceFile(t *testing.T) {
 	x := syntheticStaged(t)
 	f := referenceFile(t)
-	reads, size, err := PlanFile(f, map[Hash]StagedXorb{x.Hash: x}, 1<<40)
+	plan, err := PlanFile(f, map[Hash]StagedXorb{x.Hash: x}, 1<<40)
 	if err != nil {
 		t.Fatalf("PlanFile: %v", err)
 	}
-	if size != referenceFileSize {
-		t.Errorf("size = %d, want %d", size, referenceFileSize)
+	if plan.Size != referenceFileSize {
+		t.Errorf("size = %d, want %d", plan.Size, referenceFileSize)
+	}
+	if len(plan.Terms) != len(f.Terms) {
+		t.Errorf("%d plan terms, want %d", len(plan.Terms), len(f.Terms))
 	}
 	var n int
 	for _, term := range f.Terms {
 		n += int(term.ChunkEnd - term.ChunkStart)
 	}
+	reads := collectReads(plan)
 	if len(reads) != n {
 		t.Errorf("%d reads, want %d", len(reads), n)
 	}
 	first := x.Chunks[f.Terms[0].ChunkStart]
-	want := ChunkRead{Xorb: x.Hash, Offset: first.Offset, CompressedSize: first.CompressedSize,
+	want := ChunkRead{Xorb: x.Hash, Hash: first.Hash, Offset: first.Offset, CompressedSize: first.CompressedSize,
 		UncompressedSize: first.UncompressedSize, Scheme: first.Scheme}
 	if reads[0] != want {
 		t.Errorf("first read = %+v, want %+v", reads[0], want)
+	}
+}
+
+func collectReads(p FilePlan) []ChunkRead {
+	var out []ChunkRead
+	for r := range p.Reads {
+		out = append(out, r)
+	}
+	return out
+}
+
+func TestPlanFile_ManyRepeatedFullXorbTermsKeepMemoryIndependentOfChunkCount(t *testing.T) {
+	x := syntheticStaged(t)
+	n := len(x.Chunks)
+	var refs []ChunkRef
+	var hs []Hash
+	var sum uint32
+	for _, c := range x.Chunks {
+		refs = append(refs, ChunkRef{Hash: c.Hash, Size: uint64(c.UncompressedSize)})
+		hs = append(hs, c.Hash)
+		sum += c.UncompressedSize
+	}
+	const terms = 400
+	f := FileInfo{}
+	var all []ChunkRef
+	for range terms {
+		f.Terms = append(f.Terms, Term{XorbHash: x.Hash, ChunkStart: 0, ChunkEnd: uint32(n), UnpackedBytes: sum})
+		f.Verification = append(f.Verification, VerificationHash(hs))
+		all = append(all, refs...)
+	}
+	f.Hash = FileHash(all)
+	xorbs := map[Hash]StagedXorb{x.Hash: x}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	plan, err := PlanFile(f, xorbs, 1<<50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	chunkEntries := int64(terms) * int64(n) // a per-chunk slice would retain 120 bytes each
+	if retained > chunkEntries {            // allow 1 byte per chunk entry, 100x under the old cost
+		t.Errorf("plan retains %d bytes for %d chunk entries", retained, chunkEntries)
+	}
+	if len(plan.Terms) != terms {
+		t.Fatalf("%d plan terms, want %d", len(plan.Terms), terms)
+	}
+	var count int
+	for range plan.Reads {
+		count++
+	}
+	if count != terms*n {
+		t.Errorf("Reads yielded %d, want %d", count, terms*n)
 	}
 }
 
@@ -111,7 +171,7 @@ func TestPlanFile_RefusesWhatItCannotVerify(t *testing.T) {
 			if max == 0 {
 				max = 1 << 40
 			}
-			_, _, err := PlanFile(f, map[Hash]StagedXorb{key: x}, max)
+			_, err := PlanFile(f, map[Hash]StagedXorb{key: x}, max)
 			if !errors.Is(err, ErrBadReconstruction) {
 				t.Fatalf("PlanFile error = %v, want ErrBadReconstruction", err)
 			}
@@ -146,10 +206,11 @@ func TestPlanFile_FollowsOverlappingAndRepeatedTermsInOrder(t *testing.T) {
 		total += int64(sum)
 	}
 	f := FileInfo{Hash: FileHash(all), Terms: terms, Verification: ver}
-	reads, size, err := PlanFile(f, map[Hash]StagedXorb{x.Hash: x}, 1<<40)
+	plan, err := PlanFile(f, map[Hash]StagedXorb{x.Hash: x}, 1<<40)
 	if err != nil {
 		t.Fatalf("PlanFile: %v", err)
 	}
+	reads, size := collectReads(plan), plan.Size
 	if size != total || len(reads) != 9 {
 		t.Fatalf("size %d reads %d, want %d and 9", size, len(reads), total)
 	}
@@ -205,7 +266,7 @@ func TestDecodeChunkAt_ReadsEveryIndexedChunkOfCommittedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, c := range x.Chunks {
-		want := ChunkRead{Offset: c.Offset, CompressedSize: c.CompressedSize, UncompressedSize: c.UncompressedSize, Scheme: c.Scheme}
+		want := ChunkRead{Hash: c.Hash, Offset: c.Offset, CompressedSize: c.CompressedSize, UncompressedSize: c.UncompressedSize, Scheme: c.Scheme}
 		data, err := DecodeChunkAt(bytes.NewReader(raw[c.Offset:]), want)
 		if err != nil {
 			t.Fatalf("chunk %d: %v", i, err)
@@ -223,7 +284,7 @@ func TestDecodeChunkAt_RefusesWhatTheIndexDoesNotDescribe(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := x.Chunks[1]
-	base := ChunkRead{Offset: c.Offset, CompressedSize: c.CompressedSize, UncompressedSize: c.UncompressedSize, Scheme: c.Scheme}
+	base := ChunkRead{Hash: c.Hash, Offset: c.Offset, CompressedSize: c.CompressedSize, UncompressedSize: c.UncompressedSize, Scheme: c.Scheme}
 	tests := []struct {
 		name   string
 		mutate func(r *ChunkRead)
@@ -231,6 +292,7 @@ func TestDecodeChunkAt_RefusesWhatTheIndexDoesNotDescribe(t *testing.T) {
 	}{
 		{name: "CompressedSizeDiffers", mutate: func(r *ChunkRead) { r.CompressedSize++ }},
 		{name: "UncompressedSizeDiffers", mutate: func(r *ChunkRead) { r.UncompressedSize++ }},
+		{name: "HashDiffers", mutate: func(r *ChunkRead) { r.Hash[0] ^= 1 }},
 		{name: "SchemeDiffers", mutate: func(r *ChunkRead) { r.Scheme = SchemeByteGroup4LZ4 }},
 		{name: "Truncated", mutate: func(*ChunkRead) {}, src: func() io.Reader { return bytes.NewReader(raw[c.Offset : c.Offset+20]) }},
 		{name: "ShortHeader", mutate: func(*ChunkRead) {}, src: func() io.Reader { return bytes.NewReader(raw[c.Offset : c.Offset+3]) }},
@@ -272,16 +334,19 @@ func TestPlanFile_RebuildsReferenceFile(t *testing.T) {
 	}
 	x.Chunks = decoded
 	f := referenceFile(t)
-	reads, size, err := PlanFile(f, map[Hash]StagedXorb{x.Hash: x}, 1<<40)
+	plan, err := PlanFile(f, map[Hash]StagedXorb{x.Hash: x}, 1<<40)
 	if err != nil {
 		t.Fatalf("PlanFile: %v", err)
 	}
+	size := plan.Size
 	if size != referenceFileSize {
 		t.Fatalf("size = %d, want %d", size, referenceFileSize)
 	}
 	sum := sha256.New()
 	var n int64
-	for i, r := range reads {
+	i := -1
+	for r := range plan.Reads {
+		i++
 		data, err := DecodeChunkAt(io.NewSectionReader(bytes.NewReader(body), r.Offset, int64(r.CompressedSize)+ChunkHeaderSize), r)
 		if err != nil {
 			t.Fatalf("read %d: %v", i, err)
