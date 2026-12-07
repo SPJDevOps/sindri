@@ -461,7 +461,10 @@ that variable. Nothing in v1.10.0 depends on Xet.
        frame, or the byte-grouped variant, or stored) with output bounded to the header's
        uncompressed size (at most 128 KiB per chunk, at most 8192 chunks, a bounded total),
        recompute each chunk hash and the xorb hash, and refuse unless it equals the hash in
-       the path, the body has no trailing bytes, and every size is consistent. The accepted
+       the path, the body has no trailing bytes, and every size is consistent. A chunk whose
+       header declares a zero compressed or uncompressed size is refused, and so is any byte
+       after the last chunk, including the 4-byte `XETB` trailer the published reference
+       xorb carries, which the spec forbids on upload. The accepted
        xorb is staged under **(repository, actor)** with an expiry, and a small index (chunk
        hashes, offsets, sizes) is written next to it. Idempotent for the same scope: a repeat
        answers `was_inserted: false`. `was_inserted` reflects **only the caller's own scope**:

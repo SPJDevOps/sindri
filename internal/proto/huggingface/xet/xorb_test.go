@@ -1,0 +1,380 @@
+package xet
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/pierrec/lz4/v4"
+)
+
+const referenceXorb = "eea25d6ee393ccae385820daed127b96ef0ea034dfb7cf6da3a950ce334b7632"
+
+// header builds a serialized chunk header.
+func header(version uint8, compressed uint32, scheme Scheme, uncompressed uint32) []byte {
+	return []byte{
+		version, byte(compressed), byte(compressed >> 8), byte(compressed >> 16),
+		byte(scheme), byte(uncompressed), byte(uncompressed >> 8), byte(uncompressed >> 16),
+	}
+}
+
+func lz4FrameOf(t testing.TB, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := lz4.NewWriter(&buf)
+	if _, err := w.Write(data); err != nil {
+		t.Fatalf("lz4 write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("lz4 close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// bg4Group is the forward byte-grouping 4 of bg4_split in bg4.rs.
+func bg4Group(data []byte) []byte {
+	out := make([]byte, 0, len(data))
+	for g := range 4 {
+		for i := g; i < len(data); i += 4 {
+			out = append(out, data[i])
+		}
+	}
+	return out
+}
+
+// encodeChunk serializes one chunk with the given scheme.
+func encodeChunk(t testing.TB, data []byte, scheme Scheme) []byte {
+	t.Helper()
+	var payload []byte
+	switch scheme {
+	case SchemeNone:
+		payload = data
+	case SchemeLZ4:
+		payload = lz4FrameOf(t, data)
+	case SchemeByteGroup4LZ4:
+		payload = lz4FrameOf(t, bg4Group(data))
+	}
+	return append(header(0, uint32(len(payload)), scheme, uint32(len(data))), payload...)
+}
+
+func sampleData(n int, seed uint64) []byte {
+	rng := rand.New(rand.NewPCG(seed, 1))
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = byte(rng.IntN(5)) // compressible
+	}
+	return out
+}
+
+func TestDecodeChunk_RoundTripsEveryScheme(t *testing.T) {
+	for _, scheme := range []Scheme{SchemeNone, SchemeLZ4, SchemeByteGroup4LZ4} {
+		for _, n := range []int{1, 2, 3, 4, 5, 7, 8, 1000, 1001, 1002, 1003, MaxChunkSize} {
+			t.Run("scheme"+strconv.Itoa(int(scheme))+"_len"+strconv.Itoa(n), func(t *testing.T) {
+				data := sampleData(n, uint64(n))
+				enc := encodeChunk(t, data, scheme)
+				h, err := ParseChunkHeader([8]byte(enc[:8]))
+				if err != nil {
+					t.Fatalf("ParseChunkHeader: %v", err)
+				}
+				got, err := DecodeChunk(h, enc[8:])
+				if err != nil {
+					t.Fatalf("DecodeChunk: %v", err)
+				}
+				if !bytes.Equal(got, data) {
+					t.Fatalf("decoded bytes differ")
+				}
+			})
+		}
+	}
+}
+
+func TestParseChunkHeader_FieldOrderAndEndianness(t *testing.T) {
+	h, err := ParseChunkHeader([8]byte{0, 0x03, 0x02, 0x01, 1, 0x30, 0x20, 0x01})
+	if err != nil {
+		t.Fatalf("ParseChunkHeader: %v", err)
+	}
+	if h.CompressedSize != 0x010203 || h.Scheme != SchemeLZ4 || h.UncompressedSize != 0x012030 {
+		t.Fatalf("header = %+v", h)
+	}
+}
+
+// withMagic returns a copy of frame whose first four bytes are the given
+// little-endian magic.
+func withMagic(frame []byte, magic uint32) []byte {
+	out := bytes.Clone(frame)
+	binary.LittleEndian.PutUint32(out, magic)
+	return out
+}
+
+func TestDecodeChunk_RejectsBadInput(t *testing.T) {
+	data := sampleData(1000, 7)
+	frame := lz4FrameOf(t, data)
+	short := lz4FrameOf(t, data[:500])
+	long := lz4FrameOf(t, sampleData(2000, 8))
+	cases := []struct {
+		name    string
+		h       ChunkHeader
+		payload []byte
+		want    error
+	}{
+		{"BadVersion", ChunkHeader{Version: 1, CompressedSize: 1000, Scheme: SchemeNone, UncompressedSize: 1000}, data, ErrMalformedXorb},
+		{"UnknownType", ChunkHeader{CompressedSize: 1000, Scheme: 3, UncompressedSize: 1000}, data, ErrMalformedXorb},
+		{"TypeZeroSizeMismatch", ChunkHeader{CompressedSize: 1000, Scheme: SchemeNone, UncompressedSize: 999}, data, ErrMalformedXorb},
+		{"UncompressedOverLimit", ChunkHeader{CompressedSize: 10, Scheme: SchemeLZ4, UncompressedSize: MaxChunkSize + 1}, make([]byte, 10), ErrLimit},
+		{"CompressedOverLimit", ChunkHeader{CompressedSize: MaxCompressedChunkSize + 1, Scheme: SchemeLZ4, UncompressedSize: 10}, make([]byte, MaxCompressedChunkSize+1), ErrLimit},
+		{"EmptyChunk", ChunkHeader{Scheme: SchemeNone}, nil, ErrMalformedXorb},
+		{"PayloadLengthDiffersFromHeader", ChunkHeader{CompressedSize: uint32(len(frame)) + 1, Scheme: SchemeLZ4, UncompressedSize: 1000}, frame, ErrMalformedXorb},
+		{"LZ4OutputShorterThanDeclared", ChunkHeader{CompressedSize: uint32(len(short)), Scheme: SchemeLZ4, UncompressedSize: 1000}, short, ErrMalformedXorb},
+		{"LZ4OutputLongerThanDeclared", ChunkHeader{CompressedSize: uint32(len(long)), Scheme: SchemeLZ4, UncompressedSize: 1000}, long, ErrMalformedXorb},
+		{"BG4OutputLongerThanDeclared", ChunkHeader{CompressedSize: uint32(len(long)), Scheme: SchemeByteGroup4LZ4, UncompressedSize: 1000}, long, ErrMalformedXorb},
+		{"LZ4NotAFrame", ChunkHeader{CompressedSize: 10, Scheme: SchemeLZ4, UncompressedSize: 10}, []byte("not a frame"[:10]), ErrMalformedXorb},
+		{"LZ4LegacyFrameMagic", ChunkHeader{CompressedSize: uint32(len(frame)), Scheme: SchemeLZ4, UncompressedSize: 1000}, withMagic(frame, 0x184C2102), ErrMalformedXorb},
+		{"LZ4LeadingSkippableFrame", ChunkHeader{CompressedSize: uint32(len(frame)), Scheme: SchemeLZ4, UncompressedSize: 1000}, withMagic(frame, 0x184D2A50), ErrMalformedXorb},
+		{"LZ4PayloadShorterThanMagic", ChunkHeader{CompressedSize: 3, Scheme: SchemeLZ4, UncompressedSize: 10}, []byte{0x04, 0x22, 0x4D}, ErrMalformedXorb},
+		{"LZ4TruncatedFrame", ChunkHeader{CompressedSize: uint32(len(frame) / 2), Scheme: SchemeLZ4, UncompressedSize: 1000}, frame[:len(frame)/2], ErrMalformedXorb},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := DecodeChunk(c.h, c.payload)
+			if !errors.Is(err, c.want) {
+				t.Fatalf("DecodeChunk error = %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+func TestDecodeChunk_LZ4OutputCapHoldsAgainstBomb(t *testing.T) {
+	// 4 MiB of zeros compresses to a few KiB; the header declares 1000 bytes.
+	bomb := lz4FrameOf(t, make([]byte, 4<<20))
+	for _, tc := range []struct {
+		name   string
+		scheme Scheme
+	}{{"LZ4", SchemeLZ4}, {"ByteGroup4LZ4", SchemeByteGroup4LZ4}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := ChunkHeader{CompressedSize: uint32(len(bomb)), Scheme: tc.scheme, UncompressedSize: 1000}
+			// DecodeChunk returns nil on error, so the output cap is
+			// structural (reading stops at the declared size plus one) and
+			// is not observable here; the error is the assertion.
+			_, err := DecodeChunk(h, bomb)
+			if !errors.Is(err, ErrMalformedXorb) {
+				t.Fatalf("DecodeChunk error = %v, want ErrMalformedXorb", err)
+			}
+		})
+	}
+}
+
+func TestBG4Regroup_InvertsGroupingForAnyLength(t *testing.T) {
+	for n := range 40 {
+		data := sampleData(n, uint64(n)+100)
+		if got := bg4Regroup(bg4Group(data)); !bytes.Equal(got, data) {
+			t.Fatalf("len %d: regroup(group(x)) != x", n)
+		}
+	}
+}
+
+// buildXorb serializes chunks and returns the bytes and the chunk data.
+func buildXorb(t testing.TB, schemes ...Scheme) ([]byte, [][]byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	var chunks [][]byte
+	for i, s := range schemes {
+		d := sampleData(300+i*37, uint64(i)+1)
+		chunks = append(chunks, d)
+		buf.Write(encodeChunk(t, d, s))
+	}
+	return buf.Bytes(), chunks
+}
+
+func TestParseXorb_RoundTripsMixedSchemes(t *testing.T) {
+	schemes := []Scheme{SchemeNone, SchemeLZ4, SchemeByteGroup4LZ4, SchemeLZ4, SchemeByteGroup4LZ4}
+	raw, chunks := buildXorb(t, schemes...)
+	x, err := ParseXorb(bytes.NewReader(raw), DefaultLimits())
+	if err != nil {
+		t.Fatalf("ParseXorb: %v", err)
+	}
+	if len(x.Chunks) != len(chunks) {
+		t.Fatalf("chunks = %d, want %d", len(x.Chunks), len(chunks))
+	}
+	var refs []ChunkRef
+	var off int64
+	for i, c := range x.Chunks {
+		want := ChunkHash(chunks[i])
+		if c.Hash != want || c.Scheme != schemes[i] || int(c.UncompressedSize) != len(chunks[i]) || c.Offset != off {
+			t.Errorf("chunk %d = %+v, want hash %s scheme %d size %d offset %d", i, c, want, schemes[i], len(chunks[i]), off)
+		}
+		off += ChunkHeaderSize + int64(c.CompressedSize)
+		refs = append(refs, ChunkRef{Hash: want, Size: uint64(len(chunks[i]))})
+	}
+	if x.Hash != XorbHash(refs) {
+		t.Errorf("xorb hash = %s, want %s", x.Hash, XorbHash(refs))
+	}
+	if x.Size != int64(len(raw)) || x.Size != off {
+		t.Errorf("Size = %d, want %d", x.Size, len(raw))
+	}
+}
+
+func TestParseXorb_RejectsMalformed(t *testing.T) {
+	good, _ := buildXorb(t, SchemeLZ4, SchemeNone)
+	one, _ := buildXorb(t, SchemeLZ4)
+	small := Limits{MaxChunks: 2, MaxUncompressed: 1 << 20, MaxSerialized: 1 << 20}
+	three, _ := buildXorb(t, SchemeNone, SchemeNone, SchemeNone)
+	cases := []struct {
+		name   string
+		body   []byte
+		limits Limits
+		want   error
+	}{
+		{"Empty", nil, DefaultLimits(), ErrMalformedXorb},
+		{"BadVersion", append(header(1, 3, SchemeNone, 3), 1, 2, 3), DefaultLimits(), ErrMalformedXorb},
+		{"UnknownType", append(header(0, 3, 9, 3), 1, 2, 3), DefaultLimits(), ErrMalformedXorb},
+		{"CompressedSizeLargerThanBody", append(header(0, 1000, SchemeNone, 1000), make([]byte, 10)...), DefaultLimits(), ErrMalformedXorb},
+		{"UncompressedOver128KiB", append(header(0, 10, SchemeLZ4, MaxChunkSize+1), make([]byte, 10)...), DefaultLimits(), ErrLimit},
+		{"Type0SizeMismatch", append(header(0, 4, SchemeNone, 3), 1, 2, 3, 4), DefaultLimits(), ErrMalformedXorb},
+		{"TruncatedHeader", good[:5], DefaultLimits(), ErrMalformedXorb},
+		{"TruncatedPayload", good[:len(good)-1], DefaultLimits(), ErrMalformedXorb},
+		{"TooManyChunks", three, small, ErrLimit},
+		{"TrailingPartialHeader", append(append([]byte(nil), one...), 0, 0, 0), DefaultLimits(), ErrMalformedXorb},
+		{"TrailingBytesAfterLastChunk", append(append([]byte(nil), one...), make([]byte, 8)...), DefaultLimits(), ErrMalformedXorb},
+		{"SerializedOverLimit", good, Limits{MaxChunks: 10, MaxUncompressed: 1 << 20, MaxSerialized: 100}, ErrLimit},
+		{"UncompressedTotalOverLimit", good, Limits{MaxChunks: 10, MaxUncompressed: 400, MaxSerialized: 1 << 20}, ErrLimit},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseXorb(bytes.NewReader(c.body), c.limits)
+			if !errors.Is(err, c.want) {
+				t.Fatalf("ParseXorb error = %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+func TestParseXorb_ReaderErrorIsNotMalformed(t *testing.T) {
+	boom := errors.New("boom")
+	r := io.MultiReader(bytes.NewReader(header(0, 4, SchemeNone, 4)), errReader{boom})
+	_, err := ParseXorb(r, DefaultLimits())
+	if !errors.Is(err, boom) {
+		t.Fatalf("ParseXorb error = %v, want the reader's error", err)
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func referenceDir(t testing.TB) string {
+	t.Helper()
+	dir := os.Getenv("SINDRI_XET_REFERENCE_DIR")
+	if dir == "" {
+		t.Skip("set SINDRI_XET_REFERENCE_DIR to the directory holding the reference xorb")
+	}
+	return dir
+}
+
+// referenceBody returns the reference xorb's chunk bytes and what follows
+// them. The published file is not a bare xorb: four bytes, "XETB", follow the
+// last chunk. Sindri accepts only the chunks (ADR 37).
+func referenceBody(t testing.TB, dir string, nChunks int) (body, footer []byte) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, referenceXorb+".xorb"))
+	if err != nil {
+		t.Fatalf("reading reference xorb: %v", err)
+	}
+	off := 0
+	for range nChunks {
+		h, err := ParseChunkHeader([8]byte(raw[off : off+8]))
+		if err != nil {
+			t.Fatalf("walking reference xorb at %d: %v", off, err)
+		}
+		off += 8 + int(h.CompressedSize)
+	}
+	return raw[:off], raw[off:]
+}
+
+func TestParseXorb_ReferenceXorb(t *testing.T) {
+	dir := referenceDir(t)
+	list, err := os.ReadFile(filepath.Join(dir, referenceXorb+".xorb.chunks"))
+	if err != nil {
+		t.Fatalf("reading chunk list: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(list)), "\n")
+	body, footer := referenceBody(t, dir, len(lines))
+	if string(footer) != "XETB" {
+		t.Fatalf("reference trailer = %q, want XETB", footer)
+	}
+	x, err := ParseXorb(bytes.NewReader(body), DefaultLimits())
+	if err != nil {
+		t.Fatalf("ParseXorb: %v", err)
+	}
+	if x.Hash.String() != referenceXorb {
+		t.Errorf("xorb hash = %s, want %s", x.Hash, referenceXorb)
+	}
+	if len(lines) != len(x.Chunks) {
+		t.Fatalf("chunks = %d, want %d", len(x.Chunks), len(lines))
+	}
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		size, err := strconv.ParseUint(fields[1], 10, 32)
+		if err != nil {
+			t.Fatalf("line %d: %v", i, err)
+		}
+		if x.Chunks[i].Hash.String() != fields[0] || uint64(x.Chunks[i].UncompressedSize) != size {
+			t.Errorf("chunk %d = %s/%d, want %s/%d", i, x.Chunks[i].Hash, x.Chunks[i].UncompressedSize, fields[0], size)
+		}
+	}
+}
+
+func TestParseXorb_RefusesReferenceTrailer(t *testing.T) {
+	dir := referenceDir(t)
+	list, err := os.ReadFile(filepath.Join(dir, referenceXorb+".xorb.chunks"))
+	if err != nil {
+		t.Fatalf("reading chunk list: %v", err)
+	}
+	body, footer := referenceBody(t, dir, len(strings.Split(strings.TrimSpace(string(list)), "\n")))
+	_, err = ParseXorb(bytes.NewReader(append(body, footer...)), DefaultLimits())
+	if !errors.Is(err, ErrMalformedXorb) {
+		t.Fatalf("ParseXorb with footer error = %v, want ErrMalformedXorb", err)
+	}
+}
+
+func TestParseXorb_CommittedReferencePrefixMatchesReferenceHashes(t *testing.T) {
+	// The first three chunks of the reference xorb, as lz4_flex wrote them,
+	// so CI always decodes real client output without the external vectors.
+	raw := readShardFile(t, "reference-xorb-prefix-3.xorb")
+	var want []ChunkRef
+	for _, line := range strings.Split(readTrimmed(t, "reference-xorb-prefix-3.chunks"), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			t.Fatalf("bad chunk line %q", line)
+		}
+		size, err := strconv.ParseUint(f[1], 10, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, ChunkRef{Hash: mustParse(t, f[0]), Size: size})
+	}
+	if len(want) != 3 {
+		t.Fatalf("chunk list has %d lines, want 3", len(want))
+	}
+	x, err := ParseXorb(bytes.NewReader(raw), DefaultLimits())
+	if err != nil {
+		t.Fatalf("ParseXorb: %v", err)
+	}
+	if len(x.Chunks) != len(want) {
+		t.Fatalf("got %d chunks, want %d", len(x.Chunks), len(want))
+	}
+	for i, c := range x.Chunks {
+		if c.Hash != want[i].Hash || uint64(c.UncompressedSize) != want[i].Size {
+			t.Errorf("chunk %d = %s/%d, want %s/%d", i, c.Hash, c.UncompressedSize, want[i].Hash, want[i].Size)
+		}
+	}
+	if got, wantHash := x.Hash, XorbHash(want); got != wantHash {
+		t.Errorf("xorb hash = %s, want XorbHash of the three chunks %s", got, wantHash)
+	}
+}

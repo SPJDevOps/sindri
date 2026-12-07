@@ -33,6 +33,8 @@ Do not substitute these without an ADR.
 | Metrics | `prometheus/client_golang` | Expected by the target audience |
 | OCI types | `opencontainers/image-spec` | Never hand-roll manifest JSON |
 | Signature verification | `sigstore/sigstore-go` | The verification half of Sigstore, bundles and TUF included; ADR 36 |
+| Xet hashing | `zeebo/blake3` | Keyed BLAKE3 for Xet upload verification; ADR 37 |
+| Xet decompression | `pierrec/lz4/v4` | LZ4 frames inside Xet xorbs; ADR 37 |
 | Auth | `coreos/go-oidc` + `x/oauth2` | Correct token and JWKS handling |
 | Tests | `testcontainers-go` | Real Postgres and MinIO, not fakes |
 | UI | Go templates + htmx, embedded | A Node build would break the single-binary promise |

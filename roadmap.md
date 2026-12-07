@@ -842,8 +842,8 @@ publish is scanned, and promotion is refused above a severity.
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
 | 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
 | 17, Dec 3–6 (closed early) | M15 Hugging Face ✅ | SIN-129, 47, 130, 131, 132, 111, 137; 139, 142 | v1.10.0, v1.10.1 ✅ |
-| 18, Dec 21–Jan 10 | M15 Xet upload | SIN-136 | v1.11.0 |
-| 19, Jan 11–17 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
+| 18, Dec 8–28 | M15 Xet upload | SIN-136 | v1.11.0 |
+| 19, Dec 29–Jan 4 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
 week. Sprint 7 closed early on Nov 6, so Sprint 8 started on Nov 9 and Sprints 9 and 10
@@ -1754,8 +1754,9 @@ ones that block adoption are fixed.
 announcement. Sprint 17 started early on Dec 3. ADR 37's client spike found that
 `huggingface_hub` 2.x with `hf_xet` installed uploads only through Xet, so v1.10.0 ships
 downloads and LFS upload (with `HF_HUB_DISABLE_XET=1`), and Xet upload, about three weeks
-of work, ships as v1.11.0 in Sprint 18 (Dec 21–Jan 10, one three-week sprint, SIN-136), before
-high availability, which moves to Sprint 19 (Jan 11–17) as v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
+of work, ships as v1.11.0 in Sprint 18 (Dec 8–28, one three-week sprint
+started early on Dec 8, SIN-136), before
+high availability, which moves to Sprint 19 (Dec 29–Jan 4) as v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
 admission webhook (SIN-40) follows M13.
 
 **M15, Hugging Face as the fourth protocol.** Shipped in v1.10.0 apart from Xet upload, which follows in v1.11.0 (SIN-136). Committed on 2026-11-16: the Hub download
