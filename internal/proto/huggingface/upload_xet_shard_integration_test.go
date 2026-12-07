@@ -1,0 +1,331 @@
+//go:build integration
+
+package huggingface
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/spj/sindri/internal/proto/huggingface/xet"
+)
+
+func casShardPath(repo string, version int) string {
+	return "/huggingface/" + repo + "/cas/v" + string(rune('0'+version)) + "/shards"
+}
+
+func (f *fixture) postXorb(token, repo string, x testXorb) {
+	f.t.Helper()
+	f.wantStatus(f.do(token, http.MethodPost, casXorbPath(repo, x.hash().String()), x.raw), http.StatusOK)
+}
+
+func (f *fixture) postShard(token, repo string, version int, shard []byte) response {
+	f.t.Helper()
+	return f.do(token, http.MethodPost, casShardPath(repo, version), shard)
+}
+
+// events reads a v2 answer's ndjson.
+func events(t *testing.T, r response) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(r.body)), "\n") {
+		var e map[string]any
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("event %q: %v", line, err)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// wantNothingStaged fails if a refused shard left a staged file, a link or a
+// lease behind. Staged xorbs are the test's own.
+func (f *fixture) wantNothingStaged() {
+	f.t.Helper()
+	for _, table := range []string{"hf_staged_blobs", "hf_staged_blob_xorbs", "hf_staged_xorb_leases"} {
+		if n := f.count("SELECT count(*) FROM " + table); n != 0 {
+			f.t.Errorf("%s holds %d rows, want 0", table, n)
+		}
+	}
+}
+
+// shardEnv is a repository with two staged xorbs and a token.
+type shardEnv struct {
+	f     *fixture
+	token string
+	a, b  testXorb
+}
+
+func newShardEnv(t *testing.T) shardEnv {
+	t.Helper()
+	f := newFixture(t, fixtureOptions{enableXet: true})
+	f.createID(writerToken, hostedRepo, "acme/widget")
+	e := shardEnv{
+		f: f, token: f.xetToken(writerToken, hostedRepo),
+		a: newTestXorb(t, chunkOf(3000, 1), chunkOf(5000, 2), chunkOf(700, 3)),
+		b: newTestXorb(t, chunkOf(4000, 4), chunkOf(1200, 5)),
+	}
+	f.postXorb(e.token, hostedRepo, e.a)
+	f.postXorb(e.token, hostedRepo, e.b)
+	return e
+}
+
+func (e shardEnv) shard(files ...xet.FileInfo) []byte {
+	return writeShard(files, []xet.CASInfo{casInfoOf(e.a), casInfoOf(e.b)})
+}
+
+func TestHFXetShard_RebuildsAFileFromTwoXorbsAndACommitPlacesIt(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(map[int]string{1: "V1", 2: "V2"}[version], func(t *testing.T) {
+			e := newShardEnv(t)
+			f := e.f
+			// Repeated and overlapping terms across both xorbs.
+			file, content := newTestFile(span{e.a, 0, 3}, span{e.b, 0, 2}, span{e.a, 1, 3}, span{e.b, 1, 2}, span{e.a, 1, 3})
+			r := f.wantStatus(f.postShard(e.token, hostedRepo, version, e.shard(file)), http.StatusOK)
+			if version == 1 {
+				var body map[string]int
+				r.json(t, &body)
+				if len(body) != 1 || body["result"] != 1 {
+					t.Errorf("v1 answer = %s, want {\"result\":1}", r.body)
+				}
+			} else {
+				if got := r.header.Get("Content-Type"); got != "application/x-ndjson" {
+					t.Errorf("Content-Type = %q", got)
+				}
+				if got := r.header.Get("Cache-Control"); got != "no-cache" {
+					t.Errorf("Cache-Control = %q", got)
+				}
+				ev := events(t, r)
+				if len(ev) != 3 || ev[0]["type"] != "validating" || ev[0]["verified"] != 1.0 || ev[0]["total"] != 1.0 ||
+					ev[1]["type"] != "committing" || ev[1]["stage"] != "uploading" || ev[2]["type"] != "result" || len(ev[2]) != 1 {
+					t.Fatalf("events = %s", r.body)
+				}
+			}
+			if n := f.count("SELECT count(*) FROM hf_staged_xorb_leases"); n != 0 {
+				t.Errorf("%d leases remain after the shard", n)
+			}
+			if n := f.count("SELECT count(*) FROM hf_staged_blobs"); n != 1 {
+				t.Errorf("staged blobs = %d, want 1", n)
+			}
+			if n := f.staged(); n != 2 {
+				t.Fatalf("staged xorbs before the commit = %d, want 2", n)
+			}
+			// The existing commit places it, naming the sha256, and consumes the xorbs.
+			body := commitBody("add", "", []commitFile{{path: "model.bin", lfs: content}})
+			f.wantCommit(f.commitRoute(writerToken, hostedRepo, "acme/widget", "main", body))
+			got := f.get("/huggingface/" + hostedRepo + "/acme/widget/resolve/main/model.bin")
+			f.wantStatus(got, http.StatusOK)
+			if !bytes.Equal(got.body, content) {
+				t.Errorf("downloaded %d bytes, want %d, and they differ", len(got.body), len(content))
+			}
+			if n := f.staged(); n != 0 {
+				t.Errorf("staged xorbs after the commit = %d, want 0", n)
+			}
+		})
+	}
+}
+
+func TestHFXetShard_RefusesAShardNamingAXorbItMayNotUse(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(e shardEnv, t *testing.T) (token string, x testXorb)
+	}{
+		{"AnotherActorsXorb", func(e shardEnv, t *testing.T) (string, testXorb) {
+			x := newTestXorb(t, chunkOf(900, 11))
+			e.f.postXorb(e.f.xetToken(adminToken, hostedRepo), hostedRepo, x)
+			return e.token, x
+		}},
+		{"AnotherRepositorysXorb", func(e shardEnv, t *testing.T) (string, testXorb) {
+			e.f.createID(otherToken, otherRepo, "acme/widget")
+			x := newTestXorb(t, chunkOf(900, 12))
+			e.f.postXorb(e.f.xetToken(otherToken, otherRepo), otherRepo, x)
+			return e.token, x
+		}},
+		{"ExpiredXorb", func(e shardEnv, t *testing.T) (string, testXorb) {
+			x := newTestXorb(t, chunkOf(900, 13))
+			e.f.postXorb(e.token, hostedRepo, x)
+			e.f.exec("UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 minute' WHERE xorb_hash = $1", x.hash().String())
+			return e.token, x
+		}},
+		{"NeverUploadedXorb", func(_ shardEnv, t *testing.T) (string, testXorb) {
+			return "", newTestXorb(t, chunkOf(900, 14))
+		}},
+	}
+	for _, version := range []int{1, 2} {
+		for _, tc := range tests {
+			t.Run(tc.name+map[int]string{1: "V1", 2: "V2"}[version], func(t *testing.T) {
+				e := newShardEnv(t)
+				token, x := tc.setup(e, t)
+				if token == "" {
+					token = e.token
+				}
+				file, _ := newTestFile(span{e.a, 0, 1}, span{x, 0, 1})
+				r := e.f.postShard(token, hostedRepo, version, writeShard([]xet.FileInfo{file}, []xet.CASInfo{casInfoOf(x)}))
+				if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "a referenced xorb was not uploaded") {
+					t.Fatalf("= %d %s, want 400 naming the xorb", r.status, r.body)
+				}
+				e.f.wantNothingStaged()
+			})
+		}
+	}
+}
+
+func TestHFXetShard_RefusesAShardThatDoesNotVerify(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(f *xet.FileInfo)
+	}{
+		{"TamperedVerificationHash", func(f *xet.FileInfo) { f.Verification[1][3] ^= 1 }},
+		{"TamperedFileHash", func(f *xet.FileInfo) { f.Hash[5] ^= 1 }},
+		{"WrongSHA256Extension", func(f *xet.FileInfo) { s := *f.SHA256; s[0] ^= 1; f.SHA256 = &s }},
+		{"NoVerificationEntries", func(f *xet.FileInfo) { f.Verification = nil }},
+		{"TermPastTheEndOfAXorb", func(f *xet.FileInfo) { f.Terms[1].ChunkEnd = 3 }},
+		{"WrongUnpackedBytes", func(f *xet.FileInfo) { f.Terms[0].UnpackedBytes++ }},
+	}
+	for _, version := range []int{1, 2} {
+		for _, tc := range tests {
+			t.Run(tc.name+map[int]string{1: "V1", 2: "V2"}[version], func(t *testing.T) {
+				e := newShardEnv(t)
+				file, _ := newTestFile(span{e.a, 0, 2}, span{e.b, 0, 2})
+				tc.mutate(&file)
+				r := e.f.postShard(e.token, hostedRepo, version, e.shard(file))
+				if version == 1 {
+					if r.status != http.StatusBadRequest {
+						t.Fatalf("= %d %s, want 400", r.status, r.body)
+					}
+				} else {
+					e.f.wantStatus(r, http.StatusOK)
+					ev := events(t, r)
+					last := ev[len(ev)-1]
+					if last["type"] != "error" || last["retryable"] != false || last["message"] == "" {
+						t.Fatalf("events = %s, want a terminal error with retryable false", r.body)
+					}
+					for _, e := range ev {
+						if e["type"] == "result" {
+							t.Fatalf("a refused shard answered a result: %s", r.body)
+						}
+					}
+				}
+				e.f.wantNothingStaged()
+			})
+		}
+	}
+}
+
+func TestHFXetShard_RefusesACASInfoThatContradictsAStagedIndex(t *testing.T) {
+	e := newShardEnv(t)
+	file, _ := newTestFile(span{e.a, 0, 2})
+	bad := casInfoOf(e.a)
+	bad.Chunks[1].Hash[0] ^= 1
+	r := e.f.postShard(e.token, hostedRepo, 1, writeShard([]xet.FileInfo{file}, []xet.CASInfo{bad, casInfoOf(e.b)}))
+	if r.status != http.StatusBadRequest {
+		t.Fatalf("= %d %s, want 400", r.status, r.body)
+	}
+	e.f.wantNothingStaged()
+}
+
+func TestHFXetShard_IgnoresACASInfoEntryForAnUnstagedXorb(t *testing.T) {
+	e := newShardEnv(t)
+	unstaged := newTestXorb(t, chunkOf(500, 21))
+	file, _ := newTestFile(span{e.a, 0, 2})
+	shard := writeShard([]xet.FileInfo{file}, []xet.CASInfo{casInfoOf(unstaged), casInfoOf(e.a)})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, shard), http.StatusOK)
+	if n := e.f.staged(); n != 2 {
+		t.Errorf("staged xorbs = %d, want 2: a CAS-info entry must not stage one", n)
+	}
+}
+
+func TestHFXetShard_ARepeatedShardSucceedsAndSkipsTheRebuild(t *testing.T) {
+	e := newShardEnv(t)
+	file, _ := newTestFile(span{e.a, 0, 3}, span{e.b, 0, 2})
+	shard := e.shard(file)
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, shard), http.StatusOK)
+	reads := e.f.blobs.rangeReads()
+	if reads != 5 {
+		t.Fatalf("the first shard read %d ranges, want 5", reads)
+	}
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 2, shard), http.StatusOK)
+	if got := e.f.blobs.rangeReads(); got != reads {
+		t.Errorf("the repeat read %d more ranges, want none", got-reads)
+	}
+	if n := e.f.count("SELECT count(*) FROM hf_staged_blobs"); n != 1 {
+		t.Errorf("staged blobs = %d, want 1", n)
+	}
+	if n := e.f.count("SELECT count(*) FROM hf_staged_xorb_leases"); n != 0 {
+		t.Errorf("%d leases remain", n)
+	}
+}
+
+func TestHFXetShard_ASharedXorbSurvivesUntilItsLastFileIsCommitted(t *testing.T) {
+	e := newShardEnv(t)
+	f1, c1 := newTestFile(span{e.a, 0, 3}, span{e.b, 0, 1})
+	f2, c2 := newTestFile(span{e.b, 0, 2})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, e.shard(f1, f2)), http.StatusOK)
+	e.f.wantCommit(e.f.commitRoute(writerToken, hostedRepo, "acme/widget", "main",
+		commitBody("one", "", []commitFile{{path: "one.bin", lfs: c1}})))
+	if n := e.f.staged(); n != 1 {
+		t.Fatalf("staged xorbs after the first commit = %d, want 1 (the shared one)", n)
+	}
+	e.f.wantCommit(e.f.commitRoute(writerToken, hostedRepo, "acme/widget", "main", commitBody("two", "", []commitFile{{path: "two.bin", lfs: c2}})))
+	if n := e.f.staged(); n != 0 {
+		t.Errorf("staged xorbs after the second commit = %d, want 0", n)
+	}
+}
+
+func TestHFXetShard_AShardWithNoFilesIsANoOp(t *testing.T) {
+	e := newShardEnv(t)
+	for _, version := range []int{1, 2} {
+		r := e.f.wantStatus(e.f.postShard(e.token, hostedRepo, version, e.shard()), http.StatusOK)
+		if version == 2 {
+			ev := events(t, r)
+			if len(ev) == 0 || ev[len(ev)-1]["type"] != "result" {
+				t.Errorf("events = %s", r.body)
+			}
+		}
+	}
+	e.f.wantNothingStaged()
+}
+
+func TestHFXetShard_RefusesABadRequestBeforeAnythingIsLeased(t *testing.T) {
+	e := newShardEnv(t)
+	file, _ := newTestFile(span{e.a, 0, 2})
+	good := e.shard(file)
+	path := casShardPath(hostedRepo, 1)
+	tests := []struct {
+		name   string
+		status func() int
+		want   int
+	}{
+		{"MissingContentLength", func() int { return e.f.rawPost(path, e.token, good, "") }, http.StatusBadRequest},
+		{"ZeroContentLength", func() int { return e.f.rawPost(path, e.token, nil, "0") }, http.StatusBadRequest},
+		{"OversizeContentLength", func() int { return e.f.rawPost(path, e.token, good[:10], "67108865") }, http.StatusBadRequest},
+		{"GarbageBody", func() int {
+			return e.f.postShard(e.token, hostedRepo, 1, []byte("not a shard at all, but long enough")).status
+		}, http.StatusBadRequest},
+		{"TruncatedShard", func() int { return e.f.postShard(e.token, hostedRepo, 2, good[:len(good)-60]).status }, http.StatusBadRequest},
+		{"WrongMethod", func() int { return e.f.do(e.token, http.MethodGet, path, nil).status }, http.StatusMethodNotAllowed},
+		{"NoToken", func() int { return e.f.do("", http.MethodPost, path, good).status }, http.StatusUnauthorized},
+		{"OIDCBearerInsteadOfAXetToken", func() int { return e.f.do(writerToken, http.MethodPost, path, good).status }, http.StatusUnauthorized},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.status(); got != tc.want {
+				t.Fatalf("= %d, want %d", got, tc.want)
+			}
+			e.f.wantNothingStaged()
+		})
+	}
+}
+
+func TestHFXetShard_ADeletedRepositoryAnswers404AfterAValidToken(t *testing.T) {
+	e := newShardEnv(t)
+	file, _ := newTestFile(span{e.a, 0, 2})
+	if err := e.f.reg.DeleteRepository(t.Context(), hostedRepo); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.f.postShard(e.token, hostedRepo, 1, e.shard(file)); r.status != http.StatusNotFound {
+		t.Fatalf("= %d %s, want 404", r.status, r.body)
+	}
+}

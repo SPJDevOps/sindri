@@ -53,6 +53,8 @@ func (h *handler) serveCAS(w http.ResponseWriter, r *http.Request, rt route) {
 	switch rt.kind {
 	case routeCASXorb:
 		h.handleCASXorb(w, r, rt, g)
+	case routeCASShard:
+		h.handleCASShard(w, r, rt, g)
 	default:
 		// No dedup oracle and no grants (ADR 37): a chunk is never reported as
 		// held, and a grant is never issued.
@@ -71,6 +73,11 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 		writeAPIError(w, hubError{http.StatusBadRequest, "", "a xorb needs a Content-Length between 1 and the xorb size limit"})
 		return
 	}
+	release, ok := h.acquire(w, r, h.xorbSem)
+	if !ok {
+		return
+	}
+	defer release()
 	inserted, err := h.reg.StageHFXorb(r.Context(), registry.StageHFXorbParams{
 		Repo: rt.repo, Actor: g.actor, XorbHash: rt.hash, Size: r.ContentLength, Body: r.Body,
 		Expires: h.now().Add(registry.HFStagedBlobTTL),

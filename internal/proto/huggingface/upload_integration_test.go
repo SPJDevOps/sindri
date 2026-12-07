@@ -821,7 +821,7 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 	complete := up.Href
 
 	// Every route kind answers 401 with no credential, except the three that carry
-	// a signature and the three CAS routes that carry a Xet token (walked in
+	// a signature and the CAS routes that carry a Xet token (walked in
 	// TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken). A new kind is
 	// bearer-protected unless it says otherwise, and this fails if one is added
 	// without a case here.
@@ -863,7 +863,7 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 			t.Errorf("kind %d (%s %s) with no credential = %d, want 401", kind, c.method, c.path, r.status)
 		}
 	}
-	if want := []routeKind{routeLFSPut, routeLFSPart, routeLFSComplete, routeCASXorb, routeCASChunk, routeCASGrant}; fmt.Sprint(skipped) != fmt.Sprint(want) {
+	if want := []routeKind{routeLFSPut, routeLFSPart, routeLFSComplete, routeCASXorb, routeCASChunk, routeCASGrant, routeCASShard}; fmt.Sprint(skipped) != fmt.Sprint(want) {
 		t.Fatalf("the routes that skip bearer auth are %v, want exactly %v", skipped, want)
 	}
 

@@ -268,6 +268,8 @@ func TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken(t *testing.T) {
 		"Chunk":       {http.MethodGet, base + "chunks/default-merkledb/" + hash},
 		"Grant":       {http.MethodPost, base + "xorb-grants/default/" + hash},
 		"CommitGrant": {http.MethodPost, base + "xorb-commits/default/" + hash + "/grant/g1"},
+		"ShardV1":     {http.MethodPost, base + "shards"},
+		"ShardV2":     {http.MethodPost, "/huggingface/" + hostedRepo + "/cas/v2/shards"},
 	}
 	for name, c := range paths {
 		t.Run(name, func(t *testing.T) {

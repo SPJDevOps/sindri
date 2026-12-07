@@ -138,8 +138,23 @@ type fixtureOptions struct {
 // countingStore counts the whole-blob reads of a store, by digest.
 type countingStore struct {
 	storage.BlobStore
-	mu   sync.Mutex
-	gets map[string]int
+	mu     sync.Mutex
+	gets   map[string]int
+	ranges int
+}
+
+// GetRange counts the bounded reads of a rebuild.
+func (s *countingStore) GetRange(ctx context.Context, d model.Digest, off, length int64) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.ranges++
+	s.mu.Unlock()
+	return s.BlobStore.GetRange(ctx, d, off, length)
+}
+
+func (s *countingStore) rangeReads() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ranges
 }
 
 func (s *countingStore) Get(ctx context.Context, d model.Digest) (io.ReadCloser, error) {

@@ -4,10 +4,10 @@ package huggingface
 // caller who may not read a repository is told it does not exist (ADR 37 decision
 // 7). Three routes answer without a bearer credential: the single PUT, a part PUT
 // and the completion of an upload, because huggingface_hub sends none on them.
-// They and the three Xet CAS routes are the Hugging Face upload-byte exception to
+// They and the Xet CAS routes are the Hugging Face upload-byte exception to
 // rule 7: the LFS routes are guarded by a signed URL (sign.go), the CAS routes by
 // a Sindri-signed Xet token in the bearer header instead of an OIDC credential
-// (xet_upload.go). A route-walk test keeps the list at those six.
+// (xet_upload.go). A route-walk test keeps the list to those.
 
 import (
 	"context"
@@ -75,6 +75,9 @@ func Handler(opts Options) http.Handler {
 		h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	h.keys = newKeyring(h.reg, h.now)
+	h.xorbSem = make(chan struct{}, maxConcurrentXorbs)
+	h.shardSem = make(chan struct{}, maxConcurrentShards)
+	h.heartbeat = shardHeartbeat
 	h.authenticate = auth.Middleware(opts.Auth, denyUnauthenticated)
 	return http.HandlerFunc(h.serve)
 }
@@ -89,6 +92,10 @@ type handler struct {
 	chunk     int64
 	log       *slog.Logger
 	keys      *keyring
+	// xorbSem and shardSem bound the Xet uploads in flight (xet_shard.go).
+	xorbSem, shardSem chan struct{}
+	// heartbeat is how often a v2 shard stream repeats its last event.
+	heartbeat time.Duration
 	requestID func(context.Context) string
 	// xetEnabled is Options.EnableXet.
 	xetEnabled bool
