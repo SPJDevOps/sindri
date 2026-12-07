@@ -77,7 +77,7 @@ func wasInserted(t *testing.T, r response) bool {
 }
 
 func TestHFXetUpload_StagesAXorbOnceForEachActor(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	raw, hash := referenceXorb(t)
 	path := casXorbPath(hostedRepo, hash)
@@ -100,7 +100,7 @@ func TestHFXetUpload_StagesAXorbOnceForEachActor(t *testing.T) {
 }
 
 func TestHFXetUpload_RefusesABadToken(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	f.createID(otherToken, otherRepo, "acme/widget")
 	raw, hash := referenceXorb(t)
@@ -141,7 +141,7 @@ func TestHFXetUpload_RefusesABadToken(t *testing.T) {
 }
 
 func TestHFXetUpload_TheTokenIsCheckedBeforeTheRepositoryIsLookedUp(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	_, hash := referenceXorb(t)
 	// A repository that does not exist and one that does answer a missing token
 	// alike.
@@ -153,7 +153,7 @@ func TestHFXetUpload_TheTokenIsCheckedBeforeTheRepositoryIsLookedUp(t *testing.T
 }
 
 func TestHFXetUpload_RefusesABodyThatIsNotTheNamedXorb(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	raw, hash := referenceXorb(t)
 	token := f.xetToken(writerToken, hostedRepo)
@@ -209,7 +209,7 @@ func TestHFXetUpload_RefusesABodyThatIsNotTheNamedXorb(t *testing.T) {
 }
 
 func TestHFXetUpload_ADeletedRepositoryAnswers404AfterAValidToken(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	raw, hash := referenceXorb(t)
 	token := f.xetToken(writerToken, hostedRepo)
@@ -258,7 +258,7 @@ func (f *fixture) rawPost(path, token string, body []byte, length string) int {
 }
 
 func TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	_, hash := referenceXorb(t)
 	token := f.xetToken(writerToken, hostedRepo)
@@ -296,19 +296,10 @@ func TestHFXetUpload_CASRoutesAnswerOnlyToAValidToken(t *testing.T) {
 }
 
 func TestHFXetUpload_AProxyRepositoryTakesNoToken(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	r := f.do(adminToken, http.MethodGet, "/huggingface/"+proxyRepo+xetWritePath, nil)
 	if r.status != http.StatusMethodNotAllowed || r.header.Get("X-Xet-Access-Token") != "" {
 		t.Fatalf("xet-write-token on a proxy = %d %s, want 405 and no token", r.status, r.body)
-	}
-}
-
-func TestHFXetUpload_WithXetDisabledNoTokenIsMinted(t *testing.T) {
-	f := newFixture(t, fixtureOptions{})
-	f.createID(writerToken, hostedRepo, "acme/widget")
-	r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+xetWritePath, nil)
-	if r.status != http.StatusMethodNotAllowed {
-		t.Fatalf("xet-write-token = %d, want 405", r.status)
 	}
 }
 

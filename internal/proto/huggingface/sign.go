@@ -43,6 +43,11 @@ const (
 	// unknownKeyReload bounds how often a request naming an unknown key id may
 	// force a reload, so garbage key ids cannot turn into a query per request.
 	unknownKeyReload = 5 * time.Second
+	// revocationRecheck is how long a positive "this key is still stored" answer
+	// is reused. A revocation therefore takes effect on every replica within this
+	// window, instead of costing one database reload per CAS request. A negative
+	// answer is never cached: it always forces the reload.
+	revocationRecheck = time.Second
 
 	signatureDomain = "sindri-hf-upload-v1"
 )
@@ -95,6 +100,8 @@ type keyring struct {
 	keys     []registry.HFSigningKey
 	loaded   time.Time
 	lastMiss time.Time
+	// confirmed holds, per key id, when stillStored last saw it in the database.
+	confirmed map[string]time.Time
 }
 
 func newKeyring(reg *registry.Registry, now func() time.Time) *keyring {
@@ -255,19 +262,32 @@ func (k *keyring) verify(ctx context.Context, method, action, repo, oid string, 
 	return grant{actor: f.actor, size: f.size, expires: time.Unix(f.expires, 0)}, nil
 }
 
-// stillStored reloads the key set and reports whether key id is still in it,
-// so a revocation takes effect on the next request on every replica.
+// stillStored reports whether key id is still in the database's key set, so a
+// revocation takes effect on every replica. A positive answer is reused for
+// revocationRecheck: the trade-off is that a revoked key keeps verifying for up
+// to that long (1 s), in exchange for a CAS upload of many requests not reading
+// the key table on every one. Only positive answers are cached; a key that is
+// not found always forces the reload.
 func (k *keyring) stillStored(ctx context.Context, id string) (bool, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	now := k.now()
+	if at, ok := k.confirmed[id]; ok && now.Sub(at) >= 0 && now.Sub(at) < revocationRecheck {
+		return true, nil
+	}
 	if err := k.load(ctx, true); err != nil {
 		return false, err
 	}
 	for _, key := range k.keys {
 		if key.ID == id {
+			if k.confirmed == nil {
+				k.confirmed = make(map[string]time.Time)
+			}
+			k.confirmed[id] = now
 			return true, nil
 		}
 	}
+	delete(k.confirmed, id)
 	return false, nil
 }
 

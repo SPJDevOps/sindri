@@ -45,10 +45,6 @@ type Options struct {
 	// RequestID names a request in those logs, as the other adapters' do. Nil logs
 	// none.
 	RequestID func(context.Context) string
-	// EnableXet makes xet-write-token mint a token. Off, the route keeps telling
-	// clients to set HF_HUB_DISABLE_XET=1 (ADR 37 decision 4); the Xet release
-	// turns it on.
-	EnableXet bool
 
 	// The fields below are seams for tests in this package; zero is the default.
 	// bodyStall and minBodyRate replace the CAS body's stall rule, chunkBudget
@@ -72,7 +68,7 @@ func Handler(opts Options) http.Handler {
 	}
 	h := &handler{
 		res: opts.Resolver, reg: opts.Resolver.Registry(),
-		publicURL: strings.TrimRight(opts.PublicURL, "/"), now: opts.Now, chunk: opts.ChunkSize, log: opts.Logger, requestID: opts.RequestID, xetEnabled: opts.EnableXet,
+		publicURL: strings.TrimRight(opts.PublicURL, "/"), now: opts.Now, chunk: opts.ChunkSize, log: opts.Logger, requestID: opts.RequestID,
 	}
 	if h.now == nil {
 		h.now = time.Now
@@ -118,8 +114,6 @@ type handler struct {
 	minBodyRate int64
 	chunkBudget int64
 	requestID   func(context.Context) string
-	// xetEnabled is Options.EnableXet.
-	xetEnabled bool
 }
 
 // denyUnauthenticated answers a missing or bad credential. The client reads the

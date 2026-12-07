@@ -127,8 +127,6 @@ type fixtureOptions struct {
 	logs io.Writer
 	// noPublicURL leaves publicUrl unset.
 	noPublicURL bool
-	// enableXet makes xet-write-token mint a token.
-	enableXet bool
 	// bodyStall, minBodyRate, chunkBudget, xorbSlots and shardSlots replace the
 	// CAS upload bounds (Options).
 	bodyStall   time.Duration
@@ -252,7 +250,7 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 		Blobs:    blobs,
 		HuggingFace: Handler(Options{
 			Resolver: resolver, Auth: principals, PublicURL: publicURL,
-			Now: clock.Now, ChunkSize: opts.chunkSize, EnableXet: opts.enableXet,
+			Now: clock.Now, ChunkSize: opts.chunkSize,
 			bodyStall: opts.bodyStall, minBodyRate: opts.minBodyRate, chunkBudget: opts.chunkBudget, xorbSlots: opts.xorbSlots, shardSlots: opts.shardSlots, Logger: logger, RequestID: server.RequestIDFromContext,
 		}),
 		OCI: oci.Handler(oci.Options{Resolver: resolver, CAS: store, Auth: principals}),

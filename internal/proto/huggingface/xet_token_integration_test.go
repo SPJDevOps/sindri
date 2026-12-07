@@ -12,7 +12,7 @@ import (
 const xetWritePath = "/api/models/acme/widget/xet-write-token/main"
 
 func TestHFXetToken_WriteTokenResponseAgreesWithItsHeaders(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+xetWritePath, nil)
 	if r.status != http.StatusOK {
@@ -51,7 +51,7 @@ func TestHFXetToken_WriteTokenResponseAgreesWithItsHeaders(t *testing.T) {
 }
 
 func TestHFXetToken_WriteTokenAuthorizesEveryCall(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	tests := []struct {
 		name, repo, token, method string
@@ -77,7 +77,7 @@ func TestHFXetToken_WriteTokenAuthorizesEveryCall(t *testing.T) {
 }
 
 func TestHFXetToken_ReadTokenIsNotServed(t *testing.T) {
-	f := newFixture(t, fixtureOptions{enableXet: true})
+	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+"/api/models/acme/widget/xet-read-token/main", nil)
 	if r.status != http.StatusMethodNotAllowed || r.header.Get("X-Xet-Access-Token") != "" {
@@ -85,14 +85,5 @@ func TestHFXetToken_ReadTokenIsNotServed(t *testing.T) {
 	}
 	if r := f.do(outsiderToken, http.MethodGet, "/huggingface/"+hostedRepo+"/api/models/acme/widget/xet-read-token/main", nil); r.status != http.StatusNotFound {
 		t.Errorf("xet-read-token by a non-member = %d, want 404", r.status)
-	}
-}
-
-func TestHFXetToken_WithXetDisabledTheAnswerIsTheOldOne(t *testing.T) {
-	f := newFixture(t, fixtureOptions{})
-	f.createID(writerToken, hostedRepo, "acme/widget")
-	r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+xetWritePath, nil)
-	if r.status != http.StatusMethodNotAllowed || r.header.Get("X-Xet-Access-Token") != "" {
-		t.Fatalf("xet-write-token = %d %s, want 405", r.status, r.body)
 	}
 }

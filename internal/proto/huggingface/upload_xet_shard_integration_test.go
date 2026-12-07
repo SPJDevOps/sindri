@@ -69,7 +69,6 @@ func newShardEnv(t *testing.T) shardEnv {
 
 func newShardEnvWith(t *testing.T, opts fixtureOptions) shardEnv {
 	t.Helper()
-	opts.enableXet = true
 	f := newFixture(t, opts)
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	e := shardEnv{

@@ -1080,13 +1080,12 @@ func (h *handler) handleRefWrite(w http.ResponseWriter, r *http.Request, rt rout
 // not "X-Xet-Expiration".
 const xetTokenExpirationHeader = "X-Xet-Token-Expiration" //nolint:gosec // G101: a header name, not a credential
 
-// handleXetToken answers xet-write-token with a Sindri-signed Xet token when Xet
-// is enabled, and otherwise (ADR 37 decision 4, SIN-136) says it is not available:
-// a 2.x client with hf_xet installed asks for the token before anything else, and
-// the message tells its user what to set. xet-read-token is never served. Every
-// call authorizes again, so a refresh is another call.
+// handleXetToken answers xet-write-token with a Sindri-signed Xet token for an
+// authorized writer of a hosted repository. xet-read-token is never served: a
+// download goes through the existing read routes. Every call authorizes again,
+// so a refresh is another call.
 func (h *handler) handleXetToken(w http.ResponseWriter, r *http.Request, rt route) {
-	notServed := hubError{http.StatusMethodNotAllowed, "", "Xet upload is not available on this server yet: set HF_HUB_DISABLE_XET=1 to upload over LFS"}
+	notServed := hubError{http.StatusMethodNotAllowed, "", "xet-read-token is not served: Sindri serves downloads through its own read routes"}
 	if rt.word != "xet-write-token" {
 		if _, ok := h.authorize(w, r, rt, auth.RoleWrite, false); !ok {
 			return
@@ -1105,10 +1104,6 @@ func (h *handler) handleXetToken(w http.ResponseWriter, r *http.Request, rt rout
 	endpoint, ok := h.endpoint(rt.repo)
 	if !ok {
 		h.noPublicURL(w, r)
-		return
-	}
-	if !h.xetEnabled {
-		writeAPIError(w, notServed)
 		return
 	}
 	p, _ := auth.PrincipalFromContext(r.Context())

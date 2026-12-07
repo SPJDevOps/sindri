@@ -1046,15 +1046,17 @@ func TestHFRefs_BranchesAndTagsAreCreatedAndDeletedAndBadNamesRefused(t *testing
 	}
 }
 
-// ---- Xet: off unless enabled ----
+// ---- Xet: the token is served; the rest of the Hub surface is not ----
 
-func TestHFUpload_TheXetTokenSaysToDisableXetUntilItIsEnabled(t *testing.T) {
+func TestHFUpload_TheXetWriteTokenIsServedAndTheReadTokenIsNot(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+"/api/models/acme/widget/xet-write-token/main", nil)
-	if r.status != http.StatusMethodNotAllowed || !strings.Contains(r.header.Get("X-Error-Message"), "HF_HUB_DISABLE_XET=1") ||
-		!strings.Contains(string(r.body), "HF_HUB_DISABLE_XET=1") {
-		t.Fatalf("xet-write-token = %d %s (%q), want 405 naming HF_HUB_DISABLE_XET=1", r.status, r.body, r.header.Get("X-Error-Message"))
+	if r.status != http.StatusOK || r.header.Get("X-Xet-Access-Token") == "" {
+		t.Fatalf("xet-write-token = %d %s, want 200 and a token", r.status, r.body)
+	}
+	if r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+"/api/models/acme/widget/xet-read-token/main", nil); r.status != http.StatusMethodNotAllowed {
+		t.Fatalf("xet-read-token = %d, want 405", r.status)
 	}
 	for _, path := range []string{"/cas/v1/xorbs/default/abc", "/api/agent-harnesses", "/api/spaces/acme/x", "/lfs/objects/abc"} {
 		if r := f.get("/huggingface/" + hostedRepo + path); r.status != http.StatusNotFound || r.header.Get("X-Error-Code") != "EntryNotFound" {
