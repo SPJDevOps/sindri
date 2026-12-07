@@ -13,3 +13,9 @@ https://data.wa.gov/Transportation/Electric-Vehicle-Population-Data/f6w7-q2d2/ab
 - `aggregated_hashes_reference.json`: the literal `test_correctness` cases of
   `xet_core_structures/src/merklehash/aggregated_hashes.rs` in `huggingface/xet-core`
   (Apache-2.0), with the all-zero salt, which is the form `FileHash` computes.
+- `*.csv.shard.verification-no-footer`: the shard a client uploads for the CSV: one file,
+  verification entries, the SHA-256 metadata extension, and no footer. The parser accepts it.
+- `*.csv.shard.verification`: the same shard with a footer. The upload format forbids a
+  footer, so the parser refuses it.
+- `*.csv.shard.dedupe`: a shard with a footer, as the global dedup query returns it. Refused
+  for the same reason.

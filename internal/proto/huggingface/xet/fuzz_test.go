@@ -68,3 +68,28 @@ func FuzzParseXorb(f *testing.F) {
 		}
 	})
 }
+
+func FuzzParseShard(f *testing.F) {
+	good := readShardFile(f, shardNoFooter)
+	f.Add(good)
+	f.Add(good[:len(good)/2])
+	f.Add(readShardFile(f, shardFooter))
+	f.Add(readShardFile(f, shardDedupe))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		s, err := ParseShard(bytes.NewReader(data))
+		if err != nil {
+			return
+		}
+		for _, file := range s.Files {
+			for _, term := range file.Terms {
+				if term.ChunkStart >= term.ChunkEnd {
+					t.Fatalf("accepted empty term range [%d,%d)", term.ChunkStart, term.ChunkEnd)
+				}
+			}
+			if file.Verification != nil && len(file.Verification) != len(file.Terms) {
+				t.Fatalf("%d verification entries for %d terms", len(file.Verification), len(file.Terms))
+			}
+		}
+	})
+}
