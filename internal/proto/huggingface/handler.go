@@ -5,7 +5,9 @@ package huggingface
 // 7). Three routes answer without a bearer credential: the single PUT, a part PUT
 // and the completion of an upload, because huggingface_hub sends none on them.
 // They are the second sanctioned exception to rule 7 and are guarded by a signed
-// URL (sign.go); a route-walk test keeps the list at three.
+// URL (sign.go). The three Xet CAS routes carry a Sindri-signed Xet token in the
+// bearer header instead of an OIDC credential (xet_upload.go). A route-walk test
+// keeps the list at those six.
 
 import (
 	"context"
@@ -108,6 +110,12 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 		// No bearer credential: the signature in the query is the credential, and
 		// serveSigned checks it before it does anything else.
 		h.serveSigned(w, r, rt)
+		return
+	}
+	if ok && rt.kind.xetToken() {
+		// A Sindri-signed Xet token is the credential, checked by serveCAS before
+		// anything else.
+		h.serveCAS(w, r, rt)
 		return
 	}
 	h.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

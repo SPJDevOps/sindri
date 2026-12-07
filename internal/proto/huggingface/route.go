@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/spj/sindri/internal/model"
+	"github.com/spj/sindri/internal/proto/huggingface/xet"
 )
 
 // routeKind names the endpoints under /huggingface/{repository}/.
@@ -47,6 +48,12 @@ const (
 	routeLFSPut
 	routeLFSPart
 	routeLFSComplete
+	// The Xet CAS routes under cas/v1: a xorb upload, and the chunk and grant
+	// routes, which always answer 404 after a valid token (ADR 37). They carry a
+	// Sindri-signed Xet token in the bearer header and no OIDC credential.
+	routeCASXorb
+	routeCASChunk
+	routeCASGrant
 	routeKindCount
 )
 
@@ -55,6 +62,12 @@ const (
 // test walks every kind to keep it so.
 func (k routeKind) signed() bool {
 	return k == routeLFSPut || k == routeLFSPart || k == routeLFSComplete
+}
+
+// xetToken reports whether a route is guarded by a Sindri-signed Xet token and
+// not by the bearer verifier: the three CAS routes (ADR 37 decision 7).
+func (k routeKind) xetToken() bool {
+	return k == routeCASXorb || k == routeCASChunk || k == routeCASGrant
 }
 
 // route is one parsed request path. Only the fields its kind uses are set.
@@ -75,6 +88,8 @@ type route struct {
 	// word is "branch" or "tag" on a ref route, and "xet-write-token" or
 	// "xet-read-token" on the Xet token route.
 	word string
+	// hash is the Xet hash a CAS route names, in its 64 lowercase hex form.
+	hash string
 }
 
 // apiKeyword is a word that follows a repository id in an /api path, and how
@@ -121,8 +136,7 @@ func parseHubPath(segs []string) (route, bool) {
 	case "lfs":
 		return parseLFS(segs[1:])
 	case "cas":
-		// The Xet CAS: not served yet (SIN-136).
-		return route{}, false
+		return parseCAS(segs[1:])
 	case "datasets":
 		return parseRepoPath(model.HFDatasets, segs[1:])
 	}
@@ -262,6 +276,33 @@ func parseLFS(segs []string) (route, bool) {
 			return route{}, false
 		}
 		rt.kind, rt.part = routeLFSPart, n
+	default:
+		return route{}, false
+	}
+	return rt, true
+}
+
+// parseCAS reads the paths under /cas: v1/xorbs/default/{hash},
+// v1/chunks/{default|default-merkledb}/{hash}, v1/xorb-grants/default/{hash}
+// and v1/xorb-commits/default/{hash}/grant/{id}. Every hash must parse. The
+// shard routes are not served yet (SIN-136, PR 3).
+func parseCAS(segs []string) (route, bool) {
+	if len(segs) < 4 || segs[0] != "v1" {
+		return route{}, false
+	}
+	if _, err := xet.ParseHash(segs[3]); err != nil {
+		return route{}, false
+	}
+	rt := route{hash: segs[3]}
+	switch {
+	case len(segs) == 4 && segs[1] == "xorbs" && segs[2] == "default":
+		rt.kind = routeCASXorb
+	case len(segs) == 4 && segs[1] == "chunks" && (segs[2] == "default" || segs[2] == "default-merkledb"):
+		rt.kind = routeCASChunk
+	case len(segs) == 4 && segs[1] == "xorb-grants" && segs[2] == "default":
+		rt.kind = routeCASGrant
+	case len(segs) == 6 && segs[1] == "xorb-commits" && segs[2] == "default" && segs[4] == "grant":
+		rt.kind = routeCASGrant
 	default:
 		return route{}, false
 	}
