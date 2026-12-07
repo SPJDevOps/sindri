@@ -2,6 +2,7 @@ package xet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math/rand/v2"
@@ -104,6 +105,14 @@ func TestParseChunkHeader_FieldOrderAndEndianness(t *testing.T) {
 	}
 }
 
+// withMagic returns a copy of frame whose first four bytes are the given
+// little-endian magic.
+func withMagic(frame []byte, magic uint32) []byte {
+	out := bytes.Clone(frame)
+	binary.LittleEndian.PutUint32(out, magic)
+	return out
+}
+
 func TestDecodeChunk_RejectsBadInput(t *testing.T) {
 	data := sampleData(1000, 7)
 	frame := lz4FrameOf(t, data)
@@ -126,6 +135,9 @@ func TestDecodeChunk_RejectsBadInput(t *testing.T) {
 		{"LZ4OutputLongerThanDeclared", ChunkHeader{CompressedSize: uint32(len(long)), Scheme: SchemeLZ4, UncompressedSize: 1000}, long, ErrMalformedXorb},
 		{"BG4OutputLongerThanDeclared", ChunkHeader{CompressedSize: uint32(len(long)), Scheme: SchemeByteGroup4LZ4, UncompressedSize: 1000}, long, ErrMalformedXorb},
 		{"LZ4NotAFrame", ChunkHeader{CompressedSize: 10, Scheme: SchemeLZ4, UncompressedSize: 10}, []byte("not a frame"[:10]), ErrMalformedXorb},
+		{"LZ4LegacyFrameMagic", ChunkHeader{CompressedSize: uint32(len(frame)), Scheme: SchemeLZ4, UncompressedSize: 1000}, withMagic(frame, 0x184C2102), ErrMalformedXorb},
+		{"LZ4LeadingSkippableFrame", ChunkHeader{CompressedSize: uint32(len(frame)), Scheme: SchemeLZ4, UncompressedSize: 1000}, withMagic(frame, 0x184D2A50), ErrMalformedXorb},
+		{"LZ4PayloadShorterThanMagic", ChunkHeader{CompressedSize: 3, Scheme: SchemeLZ4, UncompressedSize: 10}, []byte{0x04, 0x22, 0x4D}, ErrMalformedXorb},
 		{"LZ4TruncatedFrame", ChunkHeader{CompressedSize: uint32(len(frame) / 2), Scheme: SchemeLZ4, UncompressedSize: 1000}, frame[:len(frame)/2], ErrMalformedXorb},
 	}
 	for _, c := range cases {
@@ -147,12 +159,12 @@ func TestDecodeChunk_LZ4OutputCapHoldsAgainstBomb(t *testing.T) {
 	}{{"LZ4", SchemeLZ4}, {"ByteGroup4LZ4", SchemeByteGroup4LZ4}} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := ChunkHeader{CompressedSize: uint32(len(bomb)), Scheme: tc.scheme, UncompressedSize: 1000}
-			out, err := DecodeChunk(h, bomb)
+			// DecodeChunk returns nil on error, so the output cap is
+			// structural (reading stops at the declared size plus one) and
+			// is not observable here; the error is the assertion.
+			_, err := DecodeChunk(h, bomb)
 			if !errors.Is(err, ErrMalformedXorb) {
 				t.Fatalf("DecodeChunk error = %v, want ErrMalformedXorb", err)
-			}
-			if len(out) > 1001 {
-				t.Fatalf("produced %d bytes, cap is declared size plus one (1001)", len(out))
 			}
 		})
 	}
@@ -328,5 +340,41 @@ func TestParseXorb_RefusesReferenceTrailer(t *testing.T) {
 	_, err = ParseXorb(bytes.NewReader(append(body, footer...)), DefaultLimits())
 	if !errors.Is(err, ErrMalformedXorb) {
 		t.Fatalf("ParseXorb with footer error = %v, want ErrMalformedXorb", err)
+	}
+}
+
+func TestParseXorb_CommittedReferencePrefixMatchesReferenceHashes(t *testing.T) {
+	// The first three chunks of the reference xorb, as lz4_flex wrote them,
+	// so CI always decodes real client output without the external vectors.
+	raw := readShardFile(t, "reference-xorb-prefix-3.xorb")
+	var want []ChunkRef
+	for _, line := range strings.Split(readTrimmed(t, "reference-xorb-prefix-3.chunks"), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			t.Fatalf("bad chunk line %q", line)
+		}
+		size, err := strconv.ParseUint(f[1], 10, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, ChunkRef{Hash: mustParse(t, f[0]), Size: size})
+	}
+	if len(want) != 3 {
+		t.Fatalf("chunk list has %d lines, want 3", len(want))
+	}
+	x, err := ParseXorb(bytes.NewReader(raw), DefaultLimits())
+	if err != nil {
+		t.Fatalf("ParseXorb: %v", err)
+	}
+	if len(x.Chunks) != len(want) {
+		t.Fatalf("got %d chunks, want %d", len(x.Chunks), len(want))
+	}
+	for i, c := range x.Chunks {
+		if c.Hash != want[i].Hash || uint64(c.UncompressedSize) != want[i].Size {
+			t.Errorf("chunk %d = %s/%d, want %s/%d", i, c.Hash, c.UncompressedSize, want[i].Hash, want[i].Size)
+		}
+	}
+	if got, wantHash := x.Hash, XorbHash(want); got != wantHash {
+		t.Errorf("xorb hash = %s, want XorbHash of the three chunks %s", got, wantHash)
 	}
 }

@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -87,6 +89,20 @@ func TestParseShard_ReferenceUpload(t *testing.T) {
 	if len(x.Chunks) != len(chunks) {
 		t.Fatalf("CAS info has %d chunks, want %d", len(x.Chunks), len(chunks))
 	}
+	var sumChunks uint32
+	for _, c := range chunks {
+		sumChunks += uint32(c.Size)
+	}
+	if x.NumBytesInXorb != sumChunks {
+		t.Errorf("NumBytesInXorb = %d, want the chunk sizes' sum %d", x.NumBytesInXorb, sumChunks)
+	}
+	// A client leaves num_bytes_on_disk at 0: XorbChunkSequenceHeader::new in
+	// xet-core sets it to 0 and only the server fills it in. The reference
+	// xorb is 14737817 bytes with its 4-byte XETB trailer, 14737813 without;
+	// the shard carries neither, so a server must not expect the body size.
+	if x.NumBytesOnDisk != 0 {
+		t.Errorf("NumBytesOnDisk = %d, want 0 as a client writes it", x.NumBytesOnDisk)
+	}
 	var off uint32
 	for i, c := range x.Chunks {
 		if c.Hash != chunks[i].Hash || c.UnpackedBytes != uint32(chunks[i].Size) {
@@ -119,39 +135,39 @@ func TestParseShard_RefusesMalformed(t *testing.T) {
 		name string
 		data []byte
 	}{
-		{"empty", nil},
-		{"truncated inside header", good[:20]},
-		{"truncated after header", good[:48]},
-		{"truncated inside file header", good[:60]},
-		{"truncated inside terms", good[:0x70]},
-		{"truncated inside verification", good[:0xa0]},
-		{"truncated inside metadata extension", good[:0xd0]},
-		{"missing file bookend", good[:0xf0]},
+		{"Empty", nil},
+		{"TruncatedInsideHeader", good[:20]},
+		{"TruncatedAfterHeader", good[:48]},
+		{"TruncatedInsideFileHeader", good[:60]},
+		{"TruncatedInsideTerms", good[:0x70]},
+		{"TruncatedInsideVerification", good[:0xa0]},
+		{"TruncatedInsideMetadataExtension", good[:0xd0]},
+		{"MissingFileBookend", good[:0xf0]},
 		{"missing CAS info", good[:0x120]},
 		{"truncated inside CAS chunks", good[:0x120+48+100]},
 		{"missing CAS bookend", good[:len(good)-48]},
-		{"truncated bookend", good[:len(good)-1]},
-		{"flipped tag", mutate(func(b []byte) []byte { b[3] ^= 0xff; return b })},
-		{"wrong version", mutate(func(b []byte) []byte { b[32] = 3; return b })},
-		{"nonzero footer size", mutate(func(b []byte) []byte { b[40] = 1; return b })},
-		{"huge footer size", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint64(b[40:], 1<<40); return b })},
-		{"inflated term count", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 0xffffffff); return b })},
-		{"term count past the input", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 1000); return b })},
+		{"TruncatedBookend", good[:len(good)-1]},
+		{"FlippedTag", mutate(func(b []byte) []byte { b[3] ^= 0xff; return b })},
+		{"WrongVersion", mutate(func(b []byte) []byte { b[32] = 3; return b })},
+		{"NonzeroFooterSize", mutate(func(b []byte) []byte { b[40] = 1; return b })},
+		{"HugeFooterSize", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint64(b[40:], 1<<40); return b })},
+		{"InflatedTermCount", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 0xffffffff); return b })},
+		{"TermCountPastTheInput", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 1000); return b })},
 		{"CAS chunk count past the input", mutate(func(b []byte) []byte {
 			binary.LittleEndian.PutUint32(b[0x120+36:], MaxXorbChunks)
 			return b
 		})},
-		{"empty term range", mutate(func(b []byte) []byte {
+		{"EmptyTermRange", mutate(func(b []byte) []byte {
 			binary.LittleEndian.PutUint32(b[0x60+40:], 0) // chunk_index_start = 0
 			binary.LittleEndian.PutUint32(b[0x60+44:], 0) // chunk_index_end = 0
 			return b
 		})},
-		{"reversed term range", mutate(func(b []byte) []byte {
+		{"ReversedTermRange", mutate(func(b []byte) []byte {
 			binary.LittleEndian.PutUint32(b[0x60+40:], 9)
 			binary.LittleEndian.PutUint32(b[0x60+44:], 3)
 			return b
 		})},
-		{"trailing byte", append(bytes.Clone(good), 0)},
+		{"TrailingByte", append(bytes.Clone(good), 0)},
 		{"trailing footer-sized bytes", append(bytes.Clone(good), make([]byte, 200)...)},
 	}
 	for _, tc := range cases {
@@ -234,10 +250,48 @@ type zeroReader struct{ n int }
 
 func (z *zeroReader) Read(p []byte) (int, error) {
 	if z.n == 0 {
-		return 0, errors.New("eof")
+		return 0, io.EOF
 	}
 	n := min(len(p), z.n)
 	clear(p[:n])
 	z.n -= n
 	return n, nil
+}
+
+// manyEmptyFilesShard builds a shard of n file records with zero terms, the
+// cheapest input per output byte a hostile client can send.
+func manyEmptyFilesShard(t testing.TB, n int) []byte {
+	t.Helper()
+	data := make([]byte, 0, (n+3)*48)
+	data = append(data, readShardFile(t, shardNoFooter)[:48]...)
+	rec := make([]byte, 48)
+	for i := range n {
+		binary.LittleEndian.PutUint32(rec, uint32(i)) // keep the hash off the bookend
+		data = append(data, rec...)
+	}
+	data = append(data, bookend()...)
+	return append(data, bookend()...)
+}
+
+func TestParseShard_AllocatesAtMostFourAndAHalfTimesTheInputForManyEmptyFiles(t *testing.T) {
+	const files = 200_000
+	data := manyEmptyFilesShard(t, files)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	s, err := ParseShard(bytes.NewReader(data))
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("ParseShard: %v", err)
+	}
+	if len(s.Files) != files {
+		t.Fatalf("got %d files, want %d", len(s.Files), files)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("input %d bytes, allocated %d bytes (%.2fx)", len(data), allocated, float64(allocated)/float64(len(data)))
+	if limit := uint64(len(data)) * 9 / 2; allocated > limit {
+		t.Fatalf("allocated %d bytes for a %d-byte shard, limit %d", allocated, len(data), limit)
+	}
+	runtime.KeepAlive(s)
 }

@@ -3,6 +3,7 @@ package xet
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -45,7 +46,7 @@ type FileInfo struct {
 	SHA256 *[32]byte
 }
 
-// CASChunk is one XorbChunkSequenceEntry.
+// CASChunk is one XorbChunkSequenceEntry, without its flags field.
 type CASChunk struct {
 	Hash          Hash
 	ByteStart     uint32 // chunk_byte_range_start
@@ -53,9 +54,17 @@ type CASChunk struct {
 }
 
 // CASInfo describes one xorb the shard's files refer to.
+//
+// CASChunk omits the per-chunk flags the format carries; nothing here uses them.
 type CASInfo struct {
 	Hash   Hash
 	Chunks []CASChunk
+	// NumBytesInXorb is num_bytes_in_xorb: the xorb's uncompressed size as the
+	// client wrote it. Nothing in parsing checks it against the chunks.
+	NumBytesInXorb uint32
+	// NumBytesOnDisk is num_bytes_on_disk: the xorb's serialized body size as
+	// the client wrote it. Unchecked here too.
+	NumBytesOnDisk uint32
 }
 
 // Shard is a parsed upload shard. Parsing checks structure only; no hash in it
@@ -105,144 +114,254 @@ func isBookend(rec []byte) bool {
 	return true
 }
 
+// shardBuild accumulates a parse. With fill unset it only validates and
+// counts, and allocates nothing. With fill set, the slabs were allocated at
+// the counted sizes, so every append stays within capacity.
+type shardBuild struct {
+	fill bool
+
+	nFiles, nTerms, nVerifs, nSHAs, nXorbs, nChunks int
+
+	files  []FileInfo
+	terms  []Term
+	verifs []Hash
+	shas   [][32]byte
+	xorbs  []CASInfo
+	chunks []CASChunk
+}
+
 // ParseShard reads a shard as a client uploads it: header, file-info section
 // ending in a bookend, CAS-info section ending in a bookend, and nothing
 // after. The footer is not allowed. At most MaxShardSize bytes are read.
+//
+// The input is parsed twice over the same bytes. The first pass validates the
+// whole structure and counts what it finds without allocating; the second
+// allocates every result slice at its exact size and fills it. A hostile shard
+// of millions of tiny records therefore costs about its own size in results,
+// not the several times that append growth would.
 func ParseShard(r io.Reader) (Shard, error) {
-	data, err := io.ReadAll(io.LimitReader(r, MaxShardSize+1))
+	data, err := readBounded(io.LimitReader(r, MaxShardSize+1))
 	if err != nil {
 		return Shard{}, fmt.Errorf("reading shard: %w", err)
 	}
 	if len(data) > MaxShardSize {
 		return Shard{}, fmt.Errorf("%w: shard exceeds %d bytes", ErrLimit, MaxShardSize)
 	}
+
+	var counts shardBuild
+	if err := parseShardPass(data, &counts); err != nil {
+		return Shard{}, err
+	}
+	b := shardBuild{
+		fill:   true,
+		files:  make([]FileInfo, 0, counts.nFiles),
+		terms:  make([]Term, 0, counts.nTerms),
+		verifs: make([]Hash, 0, counts.nVerifs),
+		shas:   make([][32]byte, 0, counts.nSHAs),
+		xorbs:  make([]CASInfo, 0, counts.nXorbs),
+		chunks: make([]CASChunk, 0, counts.nChunks),
+	}
+	if err := parseShardPass(data, &b); err != nil {
+		return Shard{}, err
+	}
+	return Shard{Files: b.files, Xorbs: b.xorbs}, nil
+}
+
+// readBounded reads in blocks that start small and double up to
+// shardReadBlockMax, so a small shard does not pay for a large block.
+const (
+	shardReadBlockMin = 16 << 10
+	shardReadBlockMax = 1 << 20
+)
+
+// readBounded reads r to the end into blocks and joins them once into a buffer
+// of exactly the input's length. Growing one buffer by doubling costs about
+// three times the input in total allocation; this costs two.
+func readBounded(r io.Reader) ([]byte, error) {
+	var blocks [][]byte
+	total := 0
+	size := shardReadBlockMin
+	for {
+		block := make([]byte, size)
+		size = min(size*2, shardReadBlockMax)
+		n, err := io.ReadFull(r, block)
+		if n > 0 {
+			blocks = append(blocks, block[:n])
+			total += n
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading block %d: %w", len(blocks), err)
+		}
+	}
+	if len(blocks) == 1 {
+		return blocks[0], nil
+	}
+	out := make([]byte, 0, total)
+	for _, b := range blocks {
+		out = append(out, b...)
+	}
+	return out, nil
+}
+
+func parseShardPass(data []byte, b *shardBuild) error {
 	sr := &shardReader{b: data}
 
 	hdr, err := sr.record("header")
 	if err != nil {
-		return Shard{}, err
+		return err
 	}
 	if !bytes.Equal(hdr[:32], shardTag[:]) {
-		return Shard{}, fmt.Errorf("%w: wrong header tag", ErrMalformedShard)
+		return fmt.Errorf("%w: wrong header tag", ErrMalformedShard)
 	}
 	if v := binary.LittleEndian.Uint64(hdr[32:]); v != shardVersion {
-		return Shard{}, fmt.Errorf("%w: header version %d, want %d", ErrMalformedShard, v, shardVersion)
+		return fmt.Errorf("%w: header version %d, want %d", ErrMalformedShard, v, shardVersion)
 	}
 	if fs := binary.LittleEndian.Uint64(hdr[40:]); fs != 0 {
-		return Shard{}, fmt.Errorf("%w: footer size %d, an uploaded shard has no footer", ErrMalformedShard, fs)
+		return fmt.Errorf("%w: footer size %d, an uploaded shard has no footer", ErrMalformedShard, fs)
 	}
 
-	var shard Shard
 	for {
-		file, more, err := sr.fileInfo()
+		more, err := sr.fileInfo(b)
 		if err != nil {
-			return Shard{}, fmt.Errorf("file %d: %w", len(shard.Files), err)
+			return fmt.Errorf("file %d: %w", b.nFiles, err)
 		}
 		if !more {
 			break
 		}
-		shard.Files = append(shard.Files, file)
 	}
 	for {
-		x, more, err := sr.casInfo()
+		more, err := sr.casInfo(b)
 		if err != nil {
-			return Shard{}, fmt.Errorf("xorb %d: %w", len(shard.Xorbs), err)
+			return fmt.Errorf("xorb %d: %w", b.nXorbs, err)
 		}
 		if !more {
 			break
 		}
-		shard.Xorbs = append(shard.Xorbs, x)
 	}
 	if n := sr.remaining(); n != 0 {
-		return Shard{}, fmt.Errorf("%w: %d bytes after the CAS-info bookend", ErrMalformedShard, n)
+		return fmt.Errorf("%w: %d bytes after the CAS-info bookend", ErrMalformedShard, n)
 	}
-	return shard, nil
+	return nil
 }
 
 // fileInfo reads one file block; more is false at the bookend.
-func (r *shardReader) fileInfo() (file FileInfo, more bool, err error) {
+func (r *shardReader) fileInfo(b *shardBuild) (more bool, err error) {
 	rec, err := r.record("file header")
 	if err != nil {
-		return FileInfo{}, false, err
+		return false, err
 	}
 	if isBookend(rec) {
-		return FileInfo{}, false, nil
+		return false, nil
 	}
+	var file FileInfo
 	file.Hash = Hash(rec[:32])
 	flags := binary.LittleEndian.Uint32(rec[32:])
 	n := binary.LittleEndian.Uint32(rec[36:])
 
 	terms, err := r.records(n, "term")
 	if err != nil {
-		return FileInfo{}, false, err
+		return false, err
 	}
-	file.Terms = make([]Term, n)
-	for i := range file.Terms {
+	for i := range int(n) {
 		t := terms[i*shardRecordSize:]
-		file.Terms[i] = Term{
+		term := Term{
 			XorbHash:      Hash(t[:32]),
 			UnpackedBytes: binary.LittleEndian.Uint32(t[36:]),
 			ChunkStart:    binary.LittleEndian.Uint32(t[40:]),
 			ChunkEnd:      binary.LittleEndian.Uint32(t[44:]),
 		}
-		if file.Terms[i].ChunkStart >= file.Terms[i].ChunkEnd {
-			return FileInfo{}, false, fmt.Errorf("%w: term %d has chunk range [%d,%d)",
-				ErrMalformedShard, i, file.Terms[i].ChunkStart, file.Terms[i].ChunkEnd)
+		if term.ChunkStart >= term.ChunkEnd {
+			return false, fmt.Errorf("%w: term %d has chunk range [%d,%d)",
+				ErrMalformedShard, i, term.ChunkStart, term.ChunkEnd)
+		}
+		if b.fill {
+			b.terms = append(b.terms, term)
 		}
 	}
+	if n > 0 && b.fill {
+		end := len(b.terms)
+		file.Terms = b.terms[end-int(n) : end : end]
+	}
+	b.nTerms += int(n)
 	if flags&fileFlagVerification != 0 {
 		// One verification entry per term, so the count is n, already bounded.
 		vs, err := r.records(n, "verification")
 		if err != nil {
-			return FileInfo{}, false, err
+			return false, err
 		}
-		file.Verification = make([]Hash, n)
-		for i := range file.Verification {
-			file.Verification[i] = Hash(vs[i*shardRecordSize:][:32])
+		b.nVerifs += int(n)
+		if b.fill {
+			start := len(b.verifs)
+			for i := range int(n) {
+				b.verifs = append(b.verifs, Hash(vs[i*shardRecordSize:][:32]))
+			}
+			// A flagged file with no terms still has a non-nil, empty slice.
+			file.Verification = b.verifs[start:len(b.verifs):len(b.verifs)]
 		}
 	}
 	if flags&fileFlagMetadataExt != 0 {
 		ext, err := r.record("metadata extension")
 		if err != nil {
-			return FileInfo{}, false, err
+			return false, err
 		}
-		var sum [32]byte
-		for g := range 4 {
-			for i := range 8 {
-				sum[g*8+i] = ext[g*8+7-i]
+		b.nSHAs++
+		if b.fill {
+			var sum [32]byte
+			for g := range 4 {
+				for i := range 8 {
+					sum[g*8+i] = ext[g*8+7-i]
+				}
 			}
+			b.shas = append(b.shas, sum)
+			file.SHA256 = &b.shas[len(b.shas)-1]
 		}
-		file.SHA256 = &sum
 	}
-	return file, true, nil
+	b.nFiles++
+	if b.fill {
+		b.files = append(b.files, file)
+	}
+	return true, nil
 }
 
 // casInfo reads one CAS-info block; more is false at the bookend.
-func (r *shardReader) casInfo() (x CASInfo, more bool, err error) {
+func (r *shardReader) casInfo(b *shardBuild) (more bool, err error) {
 	rec, err := r.record("CAS-info header")
 	if err != nil {
-		return CASInfo{}, false, err
+		return false, err
 	}
 	if isBookend(rec) {
-		return CASInfo{}, false, nil
+		return false, nil
 	}
-	x.Hash = Hash(rec[:32])
+	x := CASInfo{
+		Hash:           Hash(rec[:32]),
+		NumBytesInXorb: binary.LittleEndian.Uint32(rec[40:]),
+		NumBytesOnDisk: binary.LittleEndian.Uint32(rec[44:]),
+	}
 	n := binary.LittleEndian.Uint32(rec[36:])
 	if n > MaxXorbChunks {
-		return CASInfo{}, false, fmt.Errorf("%w: CAS-info entry lists %d chunks, at most %d", ErrLimit, n, MaxXorbChunks)
+		return false, fmt.Errorf("%w: CAS-info entry lists %d chunks, at most %d", ErrLimit, n, MaxXorbChunks)
 	}
 	chunks, err := r.records(n, "chunk")
 	if err != nil {
-		return CASInfo{}, false, err
+		return false, err
 	}
-	x.Chunks = make([]CASChunk, n)
-	for i := range x.Chunks {
-		c := chunks[i*shardRecordSize:]
-		x.Chunks[i] = CASChunk{
-			Hash:          Hash(c[:32]),
-			ByteStart:     binary.LittleEndian.Uint32(c[32:]),
-			UnpackedBytes: binary.LittleEndian.Uint32(c[36:]),
+	b.nChunks += int(n)
+	if b.fill {
+		start := len(b.chunks)
+		for i := range int(n) {
+			c := chunks[i*shardRecordSize:]
+			b.chunks = append(b.chunks, CASChunk{
+				Hash:          Hash(c[:32]),
+				ByteStart:     binary.LittleEndian.Uint32(c[32:]),
+				UnpackedBytes: binary.LittleEndian.Uint32(c[36:]),
+			})
 		}
+		x.Chunks = b.chunks[start:len(b.chunks):len(b.chunks)]
+		b.xorbs = append(b.xorbs, x)
 	}
-	return x, true, nil
+	b.nXorbs++
+	return true, nil
 }

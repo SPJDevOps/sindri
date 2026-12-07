@@ -114,9 +114,20 @@ func DecodeChunk(header ChunkHeader, payload []byte) ([]byte, error) {
 	return out, nil
 }
 
-// lz4Frame decodes an LZ4 frame that must hold exactly want bytes. Reading is
-// capped at want+1 bytes, so a bomb costs at most one byte over the bound.
+// lz4Magic is the little-endian encoding of the standard LZ4 frame magic
+// 0x184D2204. Legacy frames and leading skippable frames are refused.
+var lz4Magic = [4]byte{0x04, 0x22, 0x4D, 0x18}
+
+// lz4Frame decodes an LZ4 frame that must hold exactly want bytes. The
+// returned output is capped at want bytes: reading stops at want+1 and any
+// excess is an error. pierrec/lz4 decodes a whole block into a pooled internal
+// buffer (at most 4 MiB) before handing bytes out, so a bomb chunk can touch
+// that much transient memory before the parse aborts, but never more, and the
+// caller keeps nothing from a failed decode.
 func lz4Frame(payload []byte, want int) ([]byte, error) {
+	if len(payload) < len(lz4Magic) || [4]byte(payload[:4]) != lz4Magic {
+		return nil, fmt.Errorf("%w: lz4 payload does not start with the standard frame magic", ErrMalformedXorb)
+	}
 	r := lz4.NewReader(bytes.NewReader(payload))
 	if err := r.Apply(lz4.ConcurrencyOption(1)); err != nil {
 		return nil, fmt.Errorf("configuring lz4 reader: %w", err)

@@ -19,3 +19,8 @@ https://data.wa.gov/Transportation/Electric-Vehicle-Population-Data/f6w7-q2d2/ab
   footer, so the parser refuses it.
 - `*.csv.shard.dedupe`: a shard with a footer, as the global dedup query returns it. Refused
   for the same reason.
+- `reference-xorb-prefix-3.xorb`: the first three chunks (63,492 bytes, headers included, no
+  trailer) of the reference xorb `eea25d6e...`, byte for byte as the Rust client
+  (`lz4_flex`) wrote them. Always-on tests decode it, so CI exercises real client output
+  without `SINDRI_XET_REFERENCE_DIR`. `reference-xorb-prefix-3.chunks` lists their hashes and
+  sizes, the first three lines of `*.csv.chunks`.
