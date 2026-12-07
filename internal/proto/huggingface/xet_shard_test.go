@@ -62,7 +62,7 @@ func TestShardWriter_RoundTripsThroughParseShard(t *testing.T) {
 // stagedFor is what the registry would give back for xorbs: the plan's view,
 // with each xorb's blob named by its own hash.
 func stagedFor(xs ...testXorb) shardXorbs {
-	out := shardXorbs{staged: map[xet.Hash]xet.StagedXorb{}, blobs: map[xet.Hash]model.Digest{}}
+	out := newShardXorbs(0)
 	for _, x := range xs {
 		out.staged[x.hash()] = xet.StagedXorb{Hash: x.hash(), Size: x.parsed.Size, Chunks: x.parsed.Chunks}
 	}
@@ -519,7 +519,7 @@ func TestShardAnswer_OnlyTheClientsOwnEndedRequestIsAQuiet503(t *testing.T) {
 // the kept chunk list, and the placed ranges given for each.
 func knownFor(t *testing.T, ranges map[testXorbKey][]registry.HFPlacedRange, xs ...testXorb) shardXorbs {
 	t.Helper()
-	out := shardXorbs{staged: map[xet.Hash]xet.StagedXorb{}, blobs: map[xet.Hash]model.Digest{}}
+	out := newShardXorbs(0)
 	known := map[string]registry.HFKnownXorb{}
 	for _, x := range xs {
 		known[x.hash().String()] = registry.HFKnownXorb{

@@ -260,6 +260,17 @@ type shardXorbs struct {
 	bad map[registry.HFPlacedRange]bool
 }
 
+// newShardXorbs returns an empty set with every map made, so no builder can hit
+// a nil-map write, in abandon (bad) or when adding a known xorb.
+func newShardXorbs(n int) shardXorbs {
+	return shardXorbs{
+		staged: make(map[xet.Hash]xet.StagedXorb, n),
+		blobs:  make(map[xet.Hash]model.Digest, n),
+		known:  map[xet.Hash]knownXorb{},
+		bad:    map[registry.HFPlacedRange]bool{},
+	}
+}
+
 // knownXorb is a consumed xorb the repository still knows: ranges of placed
 // files hold its chunks as plaintext, and prefix[i] is the plaintext size of
 // chunks [0, i).
@@ -283,9 +294,6 @@ var errChunkMismatch = errors.New("chunk does not hash")
 // for reads: those go to the placed ranges. Ranges outside the chunk list are
 // dropped, and a xorb left with none is not known.
 func (x *shardXorbs) addKnown(known map[string]registry.HFKnownXorb) error {
-	if x.bad == nil {
-		x.bad = map[registry.HFPlacedRange]bool{}
-	}
 	for name, k := range known {
 		hash, err := xet.ParseHash(name)
 		if err != nil {
@@ -321,9 +329,6 @@ func (x *shardXorbs) addKnown(known map[string]registry.HFKnownXorb) error {
 			return err
 		}
 		x.staged[hash] = sx
-		if x.known == nil {
-			x.known = map[xet.Hash]knownXorb{}
-		}
 		x.known[hash] = kx
 	}
 	return nil
@@ -558,10 +563,7 @@ func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names 
 // stagedXorbs decodes the leased rows. Sindri wrote these indexes, so one that
 // does not decode is an internal fault, not a bad request.
 func stagedXorbs(leased map[string]registry.HFStagedXorb) (shardXorbs, error) {
-	out := shardXorbs{
-		staged: make(map[xet.Hash]xet.StagedXorb, len(leased)),
-		blobs:  make(map[xet.Hash]model.Digest, len(leased)),
-	}
+	out := newShardXorbs(len(leased))
 	for name, row := range leased {
 		hash, err := xet.ParseHash(name)
 		if err != nil {
