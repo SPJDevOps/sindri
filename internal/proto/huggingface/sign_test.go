@@ -2,7 +2,12 @@ package huggingface
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"net/url"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,4 +166,103 @@ func tamper(sig string) string {
 		return "B" + sig[1:]
 	}
 	return "A" + sig[1:]
+}
+
+func TestXetToken_VerifiesOnlyWhatWasMinted(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, key)
+	token, exp, err := k.mintXetToken(t.Context(), "hosted", "token:alice")
+	if err != nil {
+		t.Fatalf("mintXetToken: %v", err)
+	}
+	if want := now.Add(xetTokenLife); !exp.Equal(want) {
+		t.Fatalf("expiry = %v, want %v", exp, want)
+	}
+	if len(token) > 64000 || !strings.HasPrefix(token, "sxet1.") {
+		t.Fatalf("token %q has the wrong shape", token[:min(len(token), 12)])
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 5 {
+		t.Fatalf("token has %d segments, want 5", len(parts))
+	}
+	with := func(i int, v string) string {
+		p := slices.Clone(parts)
+		p[i] = v
+		return strings.Join(p, ".")
+	}
+	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	tests := []struct {
+		name    string
+		repo    string
+		token   string
+		advance time.Duration
+		ok      bool
+	}{
+		{"AsMinted", "hosted", token, 0, true},
+		{"JustBeforeExpiry", "hosted", token, xetTokenLife - time.Second, true},
+		{"WrongRepository", "other", token, 0, false},
+		{"AfterExpiry", "hosted", token, xetTokenLife + time.Second, false},
+		{"EmptyToken", "hosted", "", 0, false},
+		{"WrongPrefix", "hosted", with(0, "sxet2"), 0, false},
+		{"TamperedKeyID", "hosted", with(1, enc("k2")), 0, false},
+		{"TamperedExpiry", "hosted", with(2, "9999999999"), 0, false},
+		{"TamperedActor", "hosted", with(3, enc("token:mallory")), 0, false},
+		{"TamperedSignature", "hosted", with(4, tamper(parts[4])), 0, false},
+		{"MissingSegment", "hosted", strings.Join(parts[:4], "."), 0, false},
+		{"ExtraSegment", "hosted", token + ".x", 0, false},
+		{"NonNumericExpiry", "hosted", with(2, "soon"), 0, false},
+		{"EmptyActor", "hosted", with(3, ""), 0, false},
+		{"BadBase64Actor", "hosted", with(3, "!!"), 0, false},
+		{"OversizedToken", "hosted", token + strings.Repeat("a", 64000), 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			at := now
+			kk := testKeyring(&at, key)
+			at = now.Add(tc.advance)
+			kk.loaded = at
+			g, err := kk.verifyXetToken(t.Context(), tc.repo, tc.token)
+			if (err == nil) != tc.ok {
+				t.Fatalf("verifyXetToken = %v, want ok=%v", err, tc.ok)
+			}
+			if tc.ok && g.actor != "token:alice" {
+				t.Errorf("actor = %q", g.actor)
+			}
+			if !tc.ok && !errors.Is(err, errBadSignature) {
+				t.Errorf("err = %v, want errBadSignature", err)
+			}
+		})
+	}
+}
+
+func TestXetToken_AURLSignatureIsNotAXetToken(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, key)
+	// A URL signature over the same fields but another method and action must not
+	// be replayable as a Xet token.
+	f := signedFields{method: "PUT", action: actionSingle, repo: "hosted", actor: "token:alice", expires: now.Add(time.Hour).Unix()}
+	enc := base64.RawURLEncoding.EncodeToString
+	token := "sxet1." + enc([]byte("k1")) + "." + strconv.FormatInt(f.expires, 10) + "." + enc([]byte("token:alice")) + "." + sign(key.Secret, f)
+	if _, err := k.verifyXetToken(t.Context(), "hosted", token); !errors.Is(err, errBadSignature) {
+		t.Fatalf("verifyXetToken = %v, want errBadSignature", err)
+	}
+}
+
+func TestXetToken_ARevokedKeyFails(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, key)
+	token, _, err := k.mintXetToken(t.Context(), "hosted", "token:alice")
+	if err != nil {
+		t.Fatalf("mintXetToken: %v", err)
+	}
+	// The cache still holds the key; the database no longer does.
+	k.read = func(context.Context) ([]registry.HFSigningKey, error) {
+		return []registry.HFSigningKey{{ID: "k2", Secret: []byte("fedcba9876543210fedcba9876543210")}}, nil
+	}
+	if _, err := k.verifyXetToken(t.Context(), "hosted", token); !errors.Is(err, errBadSignature) {
+		t.Fatalf("verifyXetToken = %v, want errBadSignature", err)
+	}
 }

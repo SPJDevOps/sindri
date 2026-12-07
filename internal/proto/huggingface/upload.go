@@ -1074,12 +1074,47 @@ func (h *handler) handleRefWrite(w http.ResponseWriter, r *http.Request, rt rout
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-// handleXetToken is the Xet write token, which is not served until the Xet
-// release (ADR 37 decision 4, SIN-136). A 2.x client with hf_xet installed asks
-// for it before anything else, and the message tells its user what to set.
+// handleXetToken answers xet-write-token with a Sindri-signed Xet token when Xet
+// is enabled, and otherwise (ADR 37 decision 4, SIN-136) says it is not available:
+// a 2.x client with hf_xet installed asks for the token before anything else, and
+// the message tells its user what to set. xet-read-token is never served. Every
+// call authorizes again, so a refresh is another call.
 func (h *handler) handleXetToken(w http.ResponseWriter, r *http.Request, rt route) {
-	if _, ok := h.authorize(w, r, rt, auth.RoleWrite, false); !ok {
+	notServed := hubError{http.StatusMethodNotAllowed, "", "Xet upload is not available on this server yet: set HF_HUB_DISABLE_XET=1 to upload over LFS"}
+	if rt.word != "xet-write-token" {
+		if _, ok := h.authorize(w, r, rt, auth.RoleWrite, false); !ok {
+			return
+		}
+		writeAPIError(w, notServed)
 		return
 	}
-	writeAPIError(w, hubError{http.StatusMethodNotAllowed, "", "Xet upload is not available on this server yet: set HF_HUB_DISABLE_XET=1 to upload over LFS"})
+	if _, ok := h.hostedExisting(w, r, rt); !ok {
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeAPIError(w, hubError{http.StatusMethodNotAllowed, "", "only GET reads a Xet token"})
+		return
+	}
+	endpoint, ok := h.endpoint(rt.repo)
+	if !ok {
+		h.noPublicURL(w, r)
+		return
+	}
+	if !h.xetEnabled {
+		writeAPIError(w, notServed)
+		return
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	token, expires, err := h.keys.mintXetToken(r.Context(), rt.repo, p.Subject)
+	if err != nil {
+		h.fail(w, r, err, rt.rev)
+		return
+	}
+	casURL := endpoint + "/cas"
+	exp := strconv.FormatInt(expires.Unix(), 10)
+	w.Header().Set("X-Xet-Access-Token", token)
+	w.Header().Set("X-Xet-Expiration", exp)
+	w.Header().Set("X-Xet-Cas-Url", casURL)
+	writeJSON(w, http.StatusOK, map[string]any{"accessToken": token, "exp": expires.Unix(), "casUrl": casURL})
 }

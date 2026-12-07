@@ -72,7 +72,8 @@ type route struct {
 	// and the part number of a part route.
 	oid  string
 	part int
-	// word is "branch" or "tag" on a ref route.
+	// word is "branch" or "tag" on a ref route, and "xet-write-token" or
+	// "xet-read-token" on the Xet token route.
 	word string
 }
 
@@ -164,7 +165,7 @@ func parseAPIRepo(kind model.HFKind, segs []string) (route, bool) {
 			return route{}, false
 		}
 		rt := route{kind: kw.kind, hfKind: kind, id: id}
-		if kw.kind == routeRefWrite {
+		if kw.kind == routeRefWrite || kw.kind == routeXetToken {
 			rt.word = segs[idLen]
 		}
 		if len(args) > 0 {

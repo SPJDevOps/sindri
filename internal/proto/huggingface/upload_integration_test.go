@@ -1044,9 +1044,9 @@ func TestHFRefs_BranchesAndTagsAreCreatedAndDeletedAndBadNamesRefused(t *testing
 	}
 }
 
-// ---- Xet: not yet ----
+// ---- Xet: off unless enabled ----
 
-func TestHFUpload_TheXetTokenSaysToDisableXetUntilItIsServed(t *testing.T) {
+func TestHFUpload_TheXetTokenSaysToDisableXetUntilItIsEnabled(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	f.createID(writerToken, hostedRepo, "acme/widget")
 	r := f.do(writerToken, http.MethodGet, "/huggingface/"+hostedRepo+"/api/models/acme/widget/xet-write-token/main", nil)
