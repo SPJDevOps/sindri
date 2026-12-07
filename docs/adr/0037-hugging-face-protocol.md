@@ -261,7 +261,7 @@ is the 32 bytes with each 8-byte group byte-reversed, in lowercase hex.
 Observed with `huggingface_hub` 2.5.0 and `hf_xet` 1.8.0 against a CAS stub that accepted
 everything: after `POST .../preupload/main` the client calls
 `GET /api/models/{id}/xet-write-token/main`. The Hub answers with a JSON body and also the headers
-`X-Xet-Cas-Url`, `X-Xet-Access-Token` and `X-Xet-Expiration`, and `utils/_xet.py:83` reads the
+`X-Xet-Cas-Url`, `X-Xet-Access-Token` and `X-Xet-Token-Expiration`, and `utils/_xet.py:83` reads the
 **headers**. Then, per file, with `Authorization: Bearer <that token>` on every call to the CAS URL:
 
 ```

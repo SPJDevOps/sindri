@@ -357,6 +357,36 @@ func TestStageHFXorb_AStorageFaultWrappingUnexpectedEOFIsStillAStagingStorageErr
 	}
 }
 
+// failingCommit is a blob store whose staged upload fails when it is committed.
+type failingCommit struct {
+	*memstore.Store
+	err error
+}
+
+func (s failingCommit) CommitUpload(context.Context, storage.UploadID, model.Digest) error {
+	return s.err
+}
+
+func TestStageHFXorb_AStoreFailureAtCommitIsReportedAsStorage(t *testing.T) {
+	database := testsupport.MigratedDB(t)
+	outage := errors.New("commit outage")
+	store := cas.New(failingCommit{Store: memstore.New(), err: outage}, cas.WithReserver(db.NewBlobReserver(database, "memory")))
+	reg := registry.New(database, store, "memory")
+	if _, err := reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-hosted", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("x"), 64)
+	_, err := reg.StageHFXorb(t.Context(), registry.StageHFXorbParams{
+		Repo: "hf-hosted", Actor: "alice", XorbHash: xorbHash(body), Size: int64(len(body)), Body: bytes.NewReader(body),
+		Expires: time.Now().Add(time.Hour), Verify: verifyAll,
+	})
+	if !errors.Is(err, outage) || !errors.Is(err, registry.ErrStagingStorage) {
+		t.Fatalf("StageHFXorb = %v, want the commit error and ErrStagingStorage", err)
+	}
+}
+
 func TestStageHFXorb_AContentErrorFromTheVerifierIsNotReportedAsAStorageError(t *testing.T) {
 	f := newHFFixture(t)
 	malformed := errors.New("malformed xorb")

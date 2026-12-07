@@ -35,8 +35,8 @@ func TestHFXetToken_WriteTokenResponseAgreesWithItsHeaders(t *testing.T) {
 	if got := r.header.Get("X-Xet-Access-Token"); got != body.AccessToken {
 		t.Errorf("X-Xet-Access-Token disagrees with the body")
 	}
-	if got := r.header.Get("X-Xet-Expiration"); got != strconv.FormatInt(body.Exp, 10) {
-		t.Errorf("X-Xet-Expiration = %q, body exp %d", got, body.Exp)
+	if got := r.header.Get("X-Xet-Token-Expiration"); got != strconv.FormatInt(body.Exp, 10) {
+		t.Errorf("X-Xet-Token-Expiration = %q, body exp %d", got, body.Exp)
 	}
 	if got := r.header.Get("X-Xet-Cas-Url"); got != body.CasURL {
 		t.Errorf("X-Xet-Cas-Url = %q, want %q", got, body.CasURL)

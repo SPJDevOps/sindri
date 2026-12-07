@@ -1,8 +1,8 @@
 package huggingface
 
 // The Xet CAS routes under /huggingface/{repo}/cas/v1. With the LFS byte routes
-// they are the Hugging Face upload-byte exception to rule 7 (ADR 37): they skip the OIDC and machine-token verifier
-// and answer to the Sindri-signed Xet token that xet-write-token minted after
+// they are the Hugging Face upload-byte exception to rule 7 (ADR 37): they skip
+// the OIDC and machine-token verifier and answer to the Sindri-signed Xet token that xet-write-token minted after
 // auth.Authorize (ADR 37 decision 7). They stage hash-checked bytes and place
 // nothing; only an authorized commit places. A route-walk test keeps the list of
 // routes that skip bearer auth to the LFS byte routes and these.
@@ -70,9 +70,8 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 		writeAPIError(w, hubError{http.StatusBadRequest, "", "a xorb needs a Content-Length between 1 and the xorb size limit"})
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, r.ContentLength+1)
 	inserted, err := h.reg.StageHFXorb(r.Context(), registry.StageHFXorbParams{
-		Repo: rt.repo, Actor: g.actor, XorbHash: rt.hash, Size: r.ContentLength, Body: body,
+		Repo: rt.repo, Actor: g.actor, XorbHash: rt.hash, Size: r.ContentLength, Body: r.Body,
 		Expires: h.now().Add(registry.HFStagedBlobTTL),
 		Verify: func(rd io.Reader) (registry.HFXorbIndex, error) {
 			x, err := xet.ParseXorb(bufio.NewReader(rd), limits)
@@ -94,13 +93,12 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 
 // failCAS maps what staging a xorb refuses to the answers a Xet client reads.
 func (h *handler) failCAS(w http.ResponseWriter, r *http.Request, err error) {
-	var tooBig *http.MaxBytesError
 	switch {
 	case errors.Is(err, registry.ErrStagingStorage):
 		// The store failed, whatever it wrapped (a transport error can wrap
 		// io.ErrUnexpectedEOF): a 5xx, not a bad request, so the client retries.
 		h.fail(w, r, err, "")
-	case errors.Is(err, xet.ErrLimit), errors.As(err, &tooBig):
+	case errors.Is(err, xet.ErrLimit):
 		writeAPIError(w, hubError{http.StatusRequestEntityTooLarge, "", "the xorb exceeds a protocol limit"})
 	case errors.Is(err, xet.ErrMalformedXorb), errors.Is(err, registry.ErrXorbHashMismatch),
 		errors.Is(err, cas.ErrSizeMismatch), errors.Is(err, io.ErrUnexpectedEOF):

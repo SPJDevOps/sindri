@@ -698,7 +698,10 @@ func (r *Registry) streamXorb(ctx context.Context, p StageHFXorbParams) (HFXorbI
 	}
 	info, err := up.Commit(ctx, model.Digest{}, p.Size)
 	if err != nil {
-		return HFXorbIndex{}, storage.BlobInfo{}, fmt.Errorf("committing xorb %s: %w", p.XorbHash, err)
+		if errors.Is(err, cas.ErrSizeMismatch) || errors.Is(err, cas.ErrDigestMismatch) {
+			return HFXorbIndex{}, storage.BlobInfo{}, fmt.Errorf("committing xorb %s: %w", p.XorbHash, err)
+		}
+		return HFXorbIndex{}, storage.BlobInfo{}, fmt.Errorf("%w: committing xorb %s: %w", ErrStagingStorage, p.XorbHash, err)
 	}
 	return idx, info, nil
 }

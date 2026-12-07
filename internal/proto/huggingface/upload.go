@@ -1074,6 +1074,12 @@ func (h *handler) handleRefWrite(w http.ResponseWriter, r *http.Request, rt rout
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
+// xetTokenExpirationHeader is xet-core's XET_TOKEN_EXPIRATION_HEADER
+// (git_xet/src/constants.rs). huggingface_hub reads the same name; a client that
+// does not find it reports that the server did not set the Xet headers. It is
+// not "X-Xet-Expiration".
+const xetTokenExpirationHeader = "X-Xet-Token-Expiration" //nolint:gosec // G101: a header name, not a credential
+
 // handleXetToken answers xet-write-token with a Sindri-signed Xet token when Xet
 // is enabled, and otherwise (ADR 37 decision 4, SIN-136) says it is not available:
 // a 2.x client with hf_xet installed asks for the token before anything else, and
@@ -1115,7 +1121,7 @@ func (h *handler) handleXetToken(w http.ResponseWriter, r *http.Request, rt rout
 	exp := strconv.FormatInt(expires.Unix(), 10)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Xet-Access-Token", token)
-	w.Header().Set("X-Xet-Expiration", exp)
+	w.Header().Set(xetTokenExpirationHeader, exp)
 	w.Header().Set("X-Xet-Cas-Url", casURL)
 	writeJSON(w, http.StatusOK, map[string]any{"accessToken": token, "exp": expires.Unix(), "casUrl": casURL})
 }
