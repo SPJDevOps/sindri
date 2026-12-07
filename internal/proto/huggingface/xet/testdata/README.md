@@ -1,0 +1,15 @@
+# Xet reference vectors
+
+These files come from the Hugging Face dataset `xet-team/xet-spec-reference-files`
+(https://huggingface.co/datasets/xet-team/xet-spec-reference-files), published under the
+Apache-2.0 licence. They are the reference outputs of the Xet protocol for
+`Electric_Vehicle_Population_Data_20250917.csv`, exported from
+https://data.wa.gov/Transportation/Electric-Vehicle-Population-Data/f6w7-q2d2/about_data.
+
+- `*.chunk`: three chunks, each named by the string form of its chunk hash.
+- `*.csv.chunks`: `<hash> <size>` per chunk of the CSV.
+- `*.xet-file-hash`, `*.xet-xorb-hash`: the expected file and xorb hashes.
+- `*.xorb.range-hash`: the expected verification hash over all chunks of the xorb.
+- `aggregated_hashes_reference.json`: the literal `test_correctness` cases of
+  `xet_core_structures/src/merklehash/aggregated_hashes.rs` in `huggingface/xet-core`
+  (Apache-2.0), with the all-zero salt, which is the form `FileHash` computes.
