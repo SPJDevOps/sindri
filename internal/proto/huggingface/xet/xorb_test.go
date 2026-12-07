@@ -138,6 +138,26 @@ func TestDecodeChunk_RejectsBadInput(t *testing.T) {
 	}
 }
 
+func TestDecodeChunk_LZ4OutputCapHoldsAgainstBomb(t *testing.T) {
+	// 4 MiB of zeros compresses to a few KiB; the header declares 1000 bytes.
+	bomb := lz4FrameOf(t, make([]byte, 4<<20))
+	for _, tc := range []struct {
+		name   string
+		scheme Scheme
+	}{{"LZ4", SchemeLZ4}, {"ByteGroup4LZ4", SchemeByteGroup4LZ4}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := ChunkHeader{CompressedSize: uint32(len(bomb)), Scheme: tc.scheme, UncompressedSize: 1000}
+			out, err := DecodeChunk(h, bomb)
+			if !errors.Is(err, ErrMalformedXorb) {
+				t.Fatalf("DecodeChunk error = %v, want ErrMalformedXorb", err)
+			}
+			if len(out) > 1001 {
+				t.Fatalf("produced %d bytes, cap is declared size plus one (1001)", len(out))
+			}
+		})
+	}
+}
+
 func TestBG4Regroup_InvertsGroupingForAnyLength(t *testing.T) {
 	for n := range 40 {
 		data := sampleData(n, uint64(n)+100)

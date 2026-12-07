@@ -137,8 +137,8 @@ func TestParseShard_RefusesMalformed(t *testing.T) {
 		{"huge footer size", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint64(b[40:], 1<<40); return b })},
 		{"inflated term count", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 0xffffffff); return b })},
 		{"term count past the input", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 1000); return b })},
-		{"inflated CAS chunk count", mutate(func(b []byte) []byte {
-			binary.LittleEndian.PutUint32(b[0x120+36:], 0xffffffff)
+		{"CAS chunk count past the input", mutate(func(b []byte) []byte {
+			binary.LittleEndian.PutUint32(b[0x120+36:], MaxXorbChunks)
 			return b
 		})},
 		{"empty term range", mutate(func(b []byte) []byte {
@@ -159,6 +159,27 @@ func TestParseShard_RefusesMalformed(t *testing.T) {
 			_, err := ParseShard(bytes.NewReader(tc.data))
 			if !errors.Is(err, ErrMalformedShard) {
 				t.Fatalf("got %v, want ErrMalformedShard", err)
+			}
+		})
+	}
+}
+
+func TestParseShard_RefusesCASInfoChunkCountOverLimit(t *testing.T) {
+	good := readShardFile(t, shardNoFooter)
+	cases := []struct {
+		name  string
+		count uint32
+	}{
+		{"OneOverTheMaximum", MaxXorbChunks + 1},
+		{"MaxUint32", 0xffffffff},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bytes.Clone(good)
+			binary.LittleEndian.PutUint32(b[0x120+36:], tc.count)
+			_, err := ParseShard(bytes.NewReader(b))
+			if !errors.Is(err, ErrLimit) {
+				t.Fatalf("got %v, want ErrLimit", err)
 			}
 		})
 	}

@@ -228,6 +228,9 @@ func (r *shardReader) casInfo() (x CASInfo, more bool, err error) {
 	}
 	x.Hash = Hash(rec[:32])
 	n := binary.LittleEndian.Uint32(rec[36:])
+	if n > MaxXorbChunks {
+		return CASInfo{}, false, fmt.Errorf("%w: CAS-info entry lists %d chunks, at most %d", ErrLimit, n, MaxXorbChunks)
+	}
 	chunks, err := r.records(n, "chunk")
 	if err != nil {
 		return CASInfo{}, false, err
