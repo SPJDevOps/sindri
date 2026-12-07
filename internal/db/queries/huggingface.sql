@@ -235,22 +235,27 @@ ON CONFLICT DO NOTHING;
 
 -- name: PromoteHFStagedBlobRanges :exec
 -- Promotes the ranges of the staged blobs a commit placed to the repository's
--- knowledge. Run in the consuming transaction, before the staged rows go.
+-- knowledge. Run in the consuming transaction, before the staged rows go. It
+-- skips nothing a placed range already covers: an older file may be deleted
+-- later, and the newer file's range is then what keeps the knowledge. Identical
+-- rows are one, by the primary key (xorb, chunks, blob, offset). The cap bounds
+-- what a hostile writer can make one xorb of one repository grow to; a promote
+-- counts the rows before its own insert, so one batch overshoots by at most the
+-- ranges of the consumed blobs.
 INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_digest, file_offset)
 SELECT g.repo_id, g.xorb_hash, g.chunk_start, g.chunk_end, g.blob_digest, g.file_offset
 FROM hf_staged_blob_ranges g
 WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests')::text[])
-  -- A range that a placed range of the same xorb already covers adds nothing.
-  AND NOT EXISTS (
-      SELECT 1 FROM hf_xorb_ranges e
-      WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash
-        AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = e.repo_id AND pb.digest = e.blob_digest)
-        AND e.chunk_start <= g.chunk_start AND e.chunk_end >= g.chunk_end)
+  AND (SELECT count(*) FROM hf_xorb_ranges e WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash)
+      < sqlc.arg('max_per_xorb')::bigint
 ON CONFLICT DO NOTHING;
 
 -- name: CopyHFStagedXorbChunks :exec
 -- Keeps the chunk list of every staged xorb of this scope that the named blobs'
--- ranges refer to, wherever its staged row still exists.
+-- ranges refer to, wherever its staged row still exists. A list that is already
+-- kept has its created_at refreshed: the purge removes a list only when it is
+-- old, so a list a consume just used cannot be purged by a sweep that took its
+-- snapshot before the consume committed.
 INSERT INTO hf_xorb_chunks (repo_id, xorb_hash, chunk_count, chunk_index)
 SELECT x.repo_id, x.xorb_hash, x.chunk_count, x.chunk_index
 FROM hf_staged_xorbs x
@@ -258,24 +263,32 @@ WHERE x.repo_id = $1 AND x.actor = $2
   AND x.xorb_hash IN (
       SELECT g.xorb_hash FROM hf_staged_blob_ranges g
       WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests')::text[]))
-ON CONFLICT DO NOTHING;
+ON CONFLICT (repo_id, xorb_hash) DO UPDATE SET created_at = now();
 
 -- name: ListHFXorbPlacedRanges :many
--- The ranges of these xorbs in this repository whose blob is still placed in
--- it. Placement is checked here, in the one statement, every time (I2). Each
--- later upload that reuses a xorb can add ranges, so the read is bounded: at
--- most per_xorb per hash, the widest first (a wide range serves the most
--- chunks per read), then the newest.
-SELECT xorb_hash, chunk_start, chunk_end, blob_digest, file_offset FROM (
-    SELECT r.xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset,
-           row_number() OVER (PARTITION BY r.xorb_hash
-                              ORDER BY (r.chunk_end - r.chunk_start) DESC, r.created_at DESC, r.chunk_start, r.file_offset) AS rn
-    FROM hf_xorb_ranges r
-    WHERE r.repo_id = $1 AND r.xorb_hash = ANY(sqlc.arg('hashes')::text[])
-      AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest)
-) ranked
-WHERE rn <= sqlc.arg('per_xorb')::int
-ORDER BY xorb_hash, rn;
+-- For each term (xorb, chunk_start, chunk_end), the ranges of this repository
+-- that intersect it and whose blob is still placed in it. Placement is checked
+-- here, in the one statement, every time (I2). A term never needs more ranges
+-- than it has chunks, so each is limited to that many: the widest overlap
+-- first, then the newest. The rows are bounded by the chunks the terms span. A
+-- range two terms share comes back once per term; the caller merges.
+SELECT t.xorb_hash::text AS xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset
+FROM (
+    SELECT h.xorb_hash, s.chunk_start, e.chunk_end
+    FROM unnest(sqlc.arg('xorb_hashes')::text[]) WITH ORDINALITY AS h(xorb_hash, n)
+    JOIN unnest(sqlc.arg('starts')::int[]) WITH ORDINALITY AS s(chunk_start, n) ON s.n = h.n
+    JOIN unnest(sqlc.arg('ends')::int[]) WITH ORDINALITY AS e(chunk_end, n) ON e.n = h.n
+) t
+CROSS JOIN LATERAL (
+    SELECT x.chunk_start, x.chunk_end, x.blob_digest, x.file_offset
+    FROM hf_xorb_ranges x
+    WHERE x.repo_id = $1 AND x.xorb_hash = t.xorb_hash
+      AND x.chunk_start < t.chunk_end AND x.chunk_end > t.chunk_start
+      AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = x.repo_id AND pb.digest = x.blob_digest)
+    ORDER BY (least(x.chunk_end, t.chunk_end) - greatest(x.chunk_start, t.chunk_start)) DESC,
+             x.created_at DESC, x.chunk_start, x.file_offset
+    LIMIT (t.chunk_end - t.chunk_start)
+) r;
 
 -- name: DeleteHFXorbRange :exec
 -- Drops one range the adapter found, twice, to disagree with the bytes it names.
@@ -355,9 +368,14 @@ WITH blobs_gone AS (
     RETURNING r.repo_id, r.xorb_hash
 ), chunks_gone AS (
     -- Sibling statements share one snapshot and so do not see ranges_gone's
-    -- deletes: a chunk list is dead when no range of it is still placed.
+    -- deletes: a chunk list is dead when no range of it is still placed. It
+    -- must also be an hour old. A consume promotes ranges and keeps the list in
+    -- one transaction, but this sweep's snapshot can predate that commit and
+    -- see a list with no range yet; the copy refreshes created_at, so a list a
+    -- consume just used is never old enough to go.
     DELETE FROM hf_xorb_chunks c
-    WHERE NOT EXISTS (
+    WHERE c.created_at < now() - interval '1 hour'
+      AND NOT EXISTS (
         SELECT 1 FROM hf_xorb_ranges r
         WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
           AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest))

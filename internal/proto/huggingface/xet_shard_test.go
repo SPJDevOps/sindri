@@ -526,7 +526,7 @@ func knownFor(t *testing.T, ranges map[testXorbKey][]registry.HFPlacedRange, xs 
 			ChunkIndex: xet.EncodeIndex(x.parsed.Chunks), ChunkCount: len(x.parsed.Chunks), Ranges: ranges[testXorbKey(x.hash())],
 		}
 	}
-	if err := out.addKnown(known); err != nil {
+	if err := out.addKnown(known, 1<<20); err != nil {
 		t.Fatalf("addKnown: %v", err)
 	}
 	return out
@@ -569,12 +569,37 @@ func TestAddKnown_TheStagedCopyWinsOverKnowledge(t *testing.T) {
 	d := model.NewDigest(model.AlgorithmSHA256, make([]byte, 32))
 	err := xs.addKnown(map[string]registry.HFKnownXorb{a.hash().String(): {
 		ChunkIndex: xet.EncodeIndex(a.parsed.Chunks), Ranges: []registry.HFPlacedRange{{ChunkStart: 0, ChunkEnd: 1, Blob: d}},
-	}})
+	}}, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := xs.known[a.hash()]; ok {
 		t.Error("a staged xorb was also made known")
+	}
+}
+
+func TestAddKnown_RefusesMoreChunksThanTheCapOnceTheListsAreFetched(t *testing.T) {
+	a := newTestXorb(t, chunkOf(10, 1), chunkOf(10, 2), chunkOf(10, 3))
+	b := newTestXorb(t, chunkOf(10, 4), chunkOf(10, 5))
+	d := model.NewDigest(model.AlgorithmSHA256, make([]byte, 32))
+	tests := []struct {
+		name    string
+		max     int64
+		wantErr bool
+	}{
+		{"AtTheCapIsAllowed", 5, false},
+		{"OneOverTheCapIsRefused", 4, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			xs := stagedFor(a)
+			err := xs.addKnown(map[string]registry.HFKnownXorb{b.hash().String(): {
+				ChunkIndex: xet.EncodeIndex(b.parsed.Chunks), Ranges: []registry.HFPlacedRange{{ChunkStart: 0, ChunkEnd: 2, Blob: d}},
+			}}, tc.max)
+			if got := errors.Is(err, xet.ErrLimit); got != tc.wantErr {
+				t.Fatalf("addKnown error = %v, want ErrLimit %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 

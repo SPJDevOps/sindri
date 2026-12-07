@@ -592,7 +592,7 @@ func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, 
 	// rebuilt from the placed file. A range whose xorb row is already gone and
 	// that has no kept chunk list is useless: the lookup omits it, and it stays
 	// until its blob is unplaced, when the purge removes it.
-	if err := q.PromoteHFStagedBlobRanges(ctx, db.PromoteHFStagedBlobRangesParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
+	if err := q.PromoteHFStagedBlobRanges(ctx, db.PromoteHFStagedBlobRangesParams{RepoID: repo.ID, Actor: actor, Digests: ds, MaxPerXorb: maxPromotedRangesPerXorb}); err != nil {
 		return fmt.Errorf("promoting the ranges of consumed blobs: %w", err)
 	}
 	if err := q.CopyHFStagedXorbChunks(ctx, db.CopyHFStagedXorbChunksParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
@@ -829,10 +829,18 @@ func (r *Registry) HFXorbChunkCounts(ctx context.Context, repoName, actor string
 	return out, nil
 }
 
-// maxRangesPerXorb bounds the placed ranges HFXorbKnowledge returns per xorb.
-// Every later upload that reuses a xorb can add ranges, so the read is capped;
-// the widest come first.
-const maxRangesPerXorb = 16
+// maxPromotedRangesPerXorb bounds the ranges one repository keeps per xorb. A
+// writer can upload many files that name the same xorb, and each adds ranges;
+// the per-term read is cheap, but the table must not grow without bound. A
+// promote that finds the xorb at the cap adds nothing.
+const maxPromotedRangesPerXorb = 4096
+
+// HFXorbTerm is one term of a shard: chunks [ChunkStart, ChunkEnd) of a xorb.
+type HFXorbTerm struct {
+	Xorb       string
+	ChunkStart uint32
+	ChunkEnd   uint32
+}
 
 // HFPlacedRange is where chunks [ChunkStart, ChunkEnd) of a xorb sit in a blob
 // placed in the repository, starting at FileOffset.
@@ -852,22 +860,37 @@ type HFKnownXorb struct {
 	Ranges     []HFPlacedRange
 }
 
-// HFXorbKnowledge returns, for each of these xorbs, the chunk list and the
-// ranges whose blob is still placed in this repository, for any actor: content
-// placed in a repository is that repository's. Placement is checked in the same
-// query that reads the ranges (I2), every time. A xorb with no placed range, or
-// whose chunk list was not kept, is absent from the map. The caller reads
-// bytes only through bounded range reads and re-hashes every chunk.
-func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, hashes []string) (map[string]HFKnownXorb, error) {
+// HFXorbKnowledge returns, for the xorbs these terms name, the chunk list and
+// the ranges that intersect a term and whose blob is still placed in this
+// repository, for any actor: content placed in a repository is that
+// repository's. Each term gets at most as many ranges as it has chunks, the
+// widest overlap first, so a xorb with hundreds of ranges from sparse edits
+// still serves every term that any minimum cover could. Placement is checked in
+// the same query that reads the ranges (I2), every time. A xorb with no placed
+// range, or whose chunk list was not kept, is absent from the map. The caller
+// reads bytes only through bounded range reads and re-hashes every chunk.
+func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, terms []HFXorbTerm) (map[string]HFKnownXorb, error) {
 	out := map[string]HFKnownXorb{}
-	if len(hashes) == 0 {
+	p := db.ListHFXorbPlacedRangesParams{}
+	seenTerm := map[HFXorbTerm]bool{}
+	for _, t := range terms {
+		if t.ChunkStart >= t.ChunkEnd || seenTerm[t] {
+			continue
+		}
+		seenTerm[t] = true
+		p.XorbHashes = append(p.XorbHashes, t.Xorb)
+		p.Starts = append(p.Starts, int32(t.ChunkStart)) //nolint:gosec // G115: a chunk index is bounded by the xorb's chunk cap
+		p.Ends = append(p.Ends, int32(t.ChunkEnd))       //nolint:gosec // G115: as above
+	}
+	if len(p.XorbHashes) == 0 {
 		return out, nil
 	}
 	repo, err := r.hostedHFRepo(ctx, repoName)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.q.ListHFXorbPlacedRanges(ctx, db.ListHFXorbPlacedRangesParams{RepoID: repo.ID, Hashes: hashes, PerXorb: maxRangesPerXorb})
+	p.RepoID = repo.ID
+	rows, err := r.q.ListHFXorbPlacedRanges(ctx, p)
 	if err != nil {
 		return nil, fmt.Errorf("reading placed xorb ranges: %w", err)
 	}
@@ -875,18 +898,25 @@ func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, hashes 
 		return out, nil
 	}
 	ranges := map[string][]HFPlacedRange{}
+	seen := map[string]map[HFPlacedRange]bool{}
 	var named []string
 	for _, row := range rows {
 		d, err := model.ParseDigest(row.BlobDigest)
 		if err != nil {
 			return nil, fmt.Errorf("stored digest %q: %w", row.BlobDigest, err)
 		}
-		if _, ok := ranges[row.XorbHash]; !ok {
+		pr := HFPlacedRange{
+			ChunkStart: uint32(row.ChunkStart), ChunkEnd: uint32(row.ChunkEnd), Blob: d, FileOffset: row.FileOffset, //nolint:gosec // G115: the columns hold non-negative chunk indexes
+		}
+		if seen[row.XorbHash] == nil {
+			seen[row.XorbHash] = map[HFPlacedRange]bool{}
 			named = append(named, row.XorbHash)
 		}
-		ranges[row.XorbHash] = append(ranges[row.XorbHash], HFPlacedRange{
-			ChunkStart: uint32(row.ChunkStart), ChunkEnd: uint32(row.ChunkEnd), Blob: d, FileOffset: row.FileOffset, //nolint:gosec // G115: the columns hold non-negative chunk indexes
-		})
+		if seen[row.XorbHash][pr] {
+			continue // a range two terms share comes back once per term
+		}
+		seen[row.XorbHash][pr] = true
+		ranges[row.XorbHash] = append(ranges[row.XorbHash], pr)
 	}
 	lists, err := r.q.ListHFXorbChunkLists(ctx, db.ListHFXorbChunkListsParams{RepoID: repo.ID, Hashes: named})
 	if err != nil {
@@ -899,7 +929,7 @@ func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, hashes 
 }
 
 // HFXorbKnowledgeCounts returns the chunk count of each of these xorbs that
-// HFXorbKnowledge would return, without reading an index, so a caller can bound
+// HFXorbKnowledge would return for a term of them, without reading an index, so a caller can bound
 // its work first.
 func (r *Registry) HFXorbKnowledgeCounts(ctx context.Context, repoName string, hashes []string) (map[string]int64, error) {
 	out := map[string]int64{}
@@ -1059,9 +1089,11 @@ func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (
 // shard retry, and writes links and that expiry only, in one transaction. It
 // does not require the xorbs to exist: a link to a missing xorb is harmless,
 // since consumption only deletes xorb rows that a link names and nothing reads a
-// link otherwise. If the staged blob row does not exist or has expired it fails
+// link otherwise. It takes no ranges, by design: the staged bytes were never
+// checked against these terms, so only a rebuild Sindri produced from them
+// (StageHFRebuilt) may say where they landed. If the staged blob row does not exist or has expired it fails
 // with ErrHFNotStaged and writes nothing.
-func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string, ranges []HFFileRange, expires time.Time) error {
+func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string, expires time.Time) error {
 	if len(xorbHashes) == 0 {
 		return nil
 	}
@@ -1084,9 +1116,6 @@ func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, 
 	}
 	if err := q.InsertHFBlobXorbs(ctx, db.InsertHFBlobXorbsParams{RepoID: repo.ID, Actor: actor, BlobDigest: blob.String(), Hashes: xorbHashes}); err != nil {
 		return fmt.Errorf("linking %s to its xorbs: %w", blob, err)
-	}
-	if err := insertHFRanges(ctx, q, repo.ID, actor, blob, ranges); err != nil {
-		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("committing the links of %s: %w", blob, err)

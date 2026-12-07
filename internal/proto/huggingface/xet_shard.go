@@ -63,6 +63,9 @@ const (
 	// leaseTimeout bounds leasing and releasing, which run detached from the
 	// request so a client that gave up cannot leave a lease behind.
 	leaseTimeout = 30 * time.Second
+	// consumeTimeout bounds ConsumeHFStaged after a commit, which runs detached
+	// from the request because it keeps the repository's knowledge.
+	consumeTimeout = 30 * time.Second
 )
 
 // acquire takes a slot of sem, waiting under the request context. A request
@@ -292,8 +295,11 @@ var errChunkMismatch = errors.New("chunk does not hash")
 // xorb with a synthetic stored layout (every chunk stored, scheme none), which
 // is what PlanFile needs and CheckLayout can verify. Its offsets mean nothing
 // for reads: those go to the placed ranges. Ranges outside the chunk list are
-// dropped, and a xorb left with none is not known.
-func (x *shardXorbs) addKnown(known map[string]registry.HFKnownXorb) error {
+// dropped, and a xorb left with none is not known. The chunks of every staged
+// and known xorb are re-summed against maxChunks, because the counts the work
+// cap used were read before the lists were fetched and a concurrent writer may
+// have changed what the repository keeps in between.
+func (x *shardXorbs) addKnown(known map[string]registry.HFKnownXorb, maxChunks int64) error {
 	for name, k := range known {
 		hash, err := xet.ParseHash(name)
 		if err != nil {
@@ -330,6 +336,13 @@ func (x *shardXorbs) addKnown(known map[string]registry.HFKnownXorb) error {
 		}
 		x.staged[hash] = sx
 		x.known[hash] = kx
+	}
+	var total int64
+	for _, sx := range x.staged {
+		total += int64(len(sx.Chunks))
+	}
+	if total > maxChunks {
+		return fmt.Errorf("%w: the shard's xorbs hold %d chunks, more than %d", xet.ErrLimit, total, maxChunks)
 	}
 	return nil
 }
@@ -391,7 +404,7 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 	// and the chunks they hold. Only term xorbs are read, so only they are
 	// leased; a xorb named by CAS info alone is never used.
 	names := shardTermXorbNames(shard)
-	if err := h.checkShardWork(r.Context(), rt.repo, g.actor, names); err != nil {
+	if err := h.checkShardWork(r.Context(), rt.repo, g.actor, names, shardTerms(shard, names)); err != nil {
 		h.writeShardFault(w, r, err)
 		return
 	}
@@ -436,9 +449,9 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		}
 	}
 	if len(unstaged) > 0 {
-		known, err := h.reg.HFXorbKnowledge(r.Context(), rt.repo, unstaged)
+		known, err := h.reg.HFXorbKnowledge(r.Context(), rt.repo, shardTerms(shard, unstaged))
 		if err == nil {
-			err = xorbs.addKnown(known)
+			err = xorbs.addKnown(known, h.maxIndexChunks)
 		}
 		if err != nil {
 			h.writeShardFault(w, r, err)
@@ -509,6 +522,24 @@ func (h *handler) streamShard(w http.ResponseWriter, r *http.Request, rt route, 
 const errUnstagedXorb = "a referenced xorb was not uploaded to this repository by this user; " +
 	"if the client reused a local cache, clear HF_XET_CACHE and upload again"
 
+// shardTerms lists the terms of the shard that name one of these xorbs, so the
+// knowledge read can fetch the ranges each term needs.
+func shardTerms(s xet.Shard, names []string) []registry.HFXorbTerm {
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	var out []registry.HFXorbTerm
+	for _, f := range s.Files {
+		for _, t := range f.Terms {
+			if x := t.XorbHash.String(); want[x] {
+				out = append(out, registry.HFXorbTerm{Xorb: x, ChunkStart: t.ChunkStart, ChunkEnd: t.ChunkEnd})
+			}
+		}
+	}
+	return out
+}
+
 // shardTermXorbNames lists the xorbs a shard's terms name, once each. Only these
 // are ever read, so only these are leased.
 func shardTermXorbNames(s xet.Shard) []string {
@@ -526,8 +557,9 @@ func shardTermXorbNames(s xet.Shard) []string {
 }
 
 // checkShardWork refuses a shard that names too many xorbs, or whose staged
-// xorbs hold too many chunks, before their indexes are fetched.
-func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names []string) error {
+// xorbs hold too many chunks, before their indexes are fetched. terms are the
+// shard's terms, which bound the knowledge read.
+func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names []string, terms []registry.HFXorbTerm) error {
 	if len(names) > h.maxXorbs {
 		return fmt.Errorf("%w: the shard's terms name %d xorbs, more than %d", xet.ErrLimit, len(names), h.maxXorbs)
 	}
@@ -553,6 +585,21 @@ func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names 
 	}
 	for _, n := range kcounts {
 		total += n
+	}
+	// The per-term read returns up to one row per chunk a term spans, so the
+	// chunks the distinct terms of known xorbs span are bounded the same way.
+	seen := map[registry.HFXorbTerm]bool{}
+	var span int64
+	for _, t := range terms {
+		n, ok := kcounts[t.Xorb]
+		if !ok || t.ChunkStart >= t.ChunkEnd || seen[t] {
+			continue
+		}
+		seen[t] = true
+		span += min(int64(t.ChunkEnd), n) - min(int64(t.ChunkStart), n)
+	}
+	if span > h.maxIndexChunks {
+		return fmt.Errorf("%w: the shard's terms of known xorbs span %d chunks, more than %d", xet.ErrLimit, span, h.maxIndexChunks)
 	}
 	if total > h.maxIndexChunks {
 		return fmt.Errorf("%w: the shard's xorbs hold %d chunks, more than %d", xet.ErrLimit, total, h.maxIndexChunks)
@@ -654,7 +701,7 @@ func (h *handler) rebuildFile(ctx context.Context, repo, actor string, f xet.Fil
 			return err
 		}
 		if staged && size == plan.Size {
-			err := h.reg.LinkHFBlobXorbs(ctx, repo, actor, want, names, nil, h.now().Add(registry.HFStagedBlobTTL))
+			err := h.reg.LinkHFBlobXorbs(ctx, repo, actor, want, names, h.now().Add(registry.HFStagedBlobTTL))
 			if err == nil || !errors.Is(err, registry.ErrHFNotStaged) {
 				return err
 			}

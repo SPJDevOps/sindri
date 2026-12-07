@@ -768,12 +768,12 @@ func TestHFXetShard_AThirdUploadReusesATermOnlyTheSecondFileHolds(t *testing.T) 
 	r, content := e.reuse(t, e.token, 1, true)
 	e.f.wantStatus(r, http.StatusOK)
 	e.wantReuseCommits(t, writerToken, content, "second.bin")
-	// The second file's terms on a and b lie inside ranges already placed, so
-	// only its new xorb z adds knowledge, pointing at the second file.
+	// Every term of the second file is knowledge, the ones inside ranges already
+	// placed too: deleting the older file must not lose them.
 	z := newTestXorb(t, chunkOf(900, 6), chunkOf(400, 7))
 	sum := sha256.Sum256(content)
-	if n := e.f.count("SELECT count(*) FROM hf_xorb_ranges"); n != 3 {
-		t.Fatalf("ranges after the reuse commit = %d, want 3", n)
+	if n := e.f.count("SELECT count(*) FROM hf_xorb_ranges"); n != 7 {
+		t.Fatalf("ranges after the reuse commit = %d, want 2 + the 5 terms of the second file", n)
 	}
 	if n := e.f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE xorb_hash = $1 AND chunk_start = 0 AND chunk_end = 2 AND file_offset = 17700 AND blob_digest = $2`,
 		z.hash().String(), "sha256:"+hex.EncodeToString(sum[:])); n != 1 {
@@ -783,4 +783,75 @@ func TestHFXetShard_AThirdUploadReusesATermOnlyTheSecondFileHolds(t *testing.T) 
 	third, thirdContent := newTestFile(span{z, 1, 2}, span{e.a, 2, 3})
 	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, writeShard([]xet.FileInfo{third}, []xet.CASInfo{casInfoOf(z), casInfoOf(e.a)})), http.StatusOK)
 	e.wantReuseCommits(t, writerToken, thirdContent, "third.bin")
+}
+
+// chunkedXorb is a xorb of n distinct chunks of 50 + i bytes, and the offset of
+// each chunk in a file that holds them all in order.
+func chunkedXorb(t *testing.T, n int) (testXorb, []int64) {
+	t.Helper()
+	chunks := make([][]byte, n)
+	offsets := make([]int64, n)
+	var off int64
+	for i := range chunks {
+		chunks[i] = chunkOf(50+i, byte(100+i))
+		offsets[i] = off
+		off += int64(len(chunks[i]))
+	}
+	return newTestXorb(t, chunks...), offsets
+}
+
+func TestHFXetShard_AXorbWithMoreThanSixteenDisjointPlacedRangesStillServesATermOverAllOfThem(t *testing.T) {
+	e := newShardEnv(t)
+	const n = 24
+	w, offsets := chunkedXorb(t, n)
+	e.f.postXorb(e.token, hostedRepo, w)
+	file, content := newTestFile(span{w, 0, n})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, writeShard([]xet.FileInfo{file}, []xet.CASInfo{casInfoOf(w)})), http.StatusOK)
+	e.f.wantCommit(e.f.commitRoute(writerToken, hostedRepo, "acme/widget", "main",
+		commitBody("add", "", []commitFile{{path: "w.bin", lfs: content}})))
+	// Sparse edits leave one xorb as many short ranges: split the one range
+	// into a range per chunk, all in the same placed file.
+	sum := sha256.Sum256(content)
+	blob := "sha256:" + hex.EncodeToString(sum[:])
+	e.f.exec(`DELETE FROM hf_xorb_ranges WHERE xorb_hash = $1`, w.hash().String())
+	for i := range n {
+		e.f.exec(`INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_digest, file_offset)
+			SELECT id, $1, $2::int, $2::int + 1, $3, $4 FROM repositories WHERE name = $5`, w.hash().String(), i, blob, offsets[i], hostedRepo)
+	}
+	again, againContent := newTestFile(span{w, 0, n})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, writeShard([]xet.FileInfo{again}, []xet.CASInfo{casInfoOf(w)})), http.StatusOK)
+	e.wantReuseCommits(t, writerToken, againContent, "again.bin")
+}
+
+func TestHFXetShard_ATermSpanningChunksTwoDifferentFilesPlacedIsRebuilt(t *testing.T) {
+	e := newShardEnv(t)
+	c, _ := chunkedXorb(t, 6)
+	e.f.postXorb(e.token, hostedRepo, c)
+	lo, loContent := newTestFile(span{c, 0, 3})
+	hi, hiContent := newTestFile(span{c, 3, 6})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, writeShard([]xet.FileInfo{lo, hi}, []xet.CASInfo{casInfoOf(c)})), http.StatusOK)
+	e.f.wantCommit(e.f.commitRoute(writerToken, hostedRepo, "acme/widget", "main",
+		commitBody("add", "", []commitFile{{path: "lo.bin", lfs: loContent}, {path: "hi.bin", lfs: hiContent}})))
+	if n := e.f.count("SELECT count(DISTINCT blob_digest) FROM hf_xorb_ranges WHERE xorb_hash = $1", c.hash().String()); n != 2 {
+		t.Fatalf("ranges of c come from %d files, want 2", n)
+	}
+	// One term over chunks 1..5: the first file holds 1-2, the second 3-4.
+	mid, midContent := newTestFile(span{c, 1, 5})
+	e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, writeShard([]xet.FileInfo{mid}, []xet.CASInfo{casInfoOf(c)})), http.StatusOK)
+	e.wantReuseCommits(t, writerToken, midContent, "mid.bin")
+}
+
+func TestHFXetShard_AnotherRepoIDInTheSameRepositoryReusesTheKnowledge(t *testing.T) {
+	e := newShardEnv(t)
+	e.consumed()
+	e.f.createID(writerToken, hostedRepo, "acme/other")
+	r, content := e.reuse(t, e.token, 1, true)
+	e.f.wantStatus(r, http.StatusOK)
+	body := commitBody("add", "", []commitFile{{path: "reused.bin", lfs: content}})
+	e.f.wantCommit(e.f.commitRoute(writerToken, hostedRepo, "acme/other", "main", body))
+	got := e.f.get("/huggingface/" + hostedRepo + "/acme/other/resolve/main/reused.bin")
+	e.f.wantStatus(got, http.StatusOK)
+	if !bytes.Equal(got.body, content) {
+		t.Errorf("downloaded %d bytes, want %d, and they differ", len(got.body), len(content))
+	}
 }

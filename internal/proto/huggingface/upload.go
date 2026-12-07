@@ -847,8 +847,12 @@ func (h *handler) handleCommit(w http.ResponseWriter, r *http.Request, rt route)
 		return
 	}
 	// The staging rows are spent: the files rows root the blobs now. A failure
-	// here only leaves rows to expire.
-	if err := h.reg.ConsumeHFStaged(r.Context(), rt.repo, p.Subject, consumed); err != nil {
+	// here only leaves rows to expire. Consuming also keeps the knowledge a
+	// later upload is rebuilt from, so it runs detached: a client that
+	// disconnects after the commit must not lose it.
+	consumeCtx, cancelConsume := context.WithTimeout(context.WithoutCancel(r.Context()), consumeTimeout)
+	defer cancelConsume()
+	if err := h.reg.ConsumeHFStaged(consumeCtx, rt.repo, p.Subject, consumed); err != nil {
 		h.log.WarnContext(r.Context(), "consuming staged uploads", slog.String("request_id", h.requestID(r.Context())), slog.String("error", err.Error()))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
