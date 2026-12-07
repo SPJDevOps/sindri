@@ -624,9 +624,12 @@ func (h *handler) shardAnswer(r *http.Request, err error) (hubError, bool) {
 	switch {
 	case errors.Is(err, errBodyStalled):
 		e = hubError{http.StatusRequestTimeout, "", "the request body arrived too slowly"}
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		// The request ended during verification: nobody reads the answer, and the
-		// lease is released on the way out.
+	case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+		// The client's own request ended during verification: nobody reads the
+		// answer, and the lease is released on the way out. A context error from
+		// anything else (a storage or database deadline inside the detached
+		// rebuild, the lease timeout) is Sindri's fault and falls through to a
+		// logged, retryable 500.
 		return hubError{http.StatusServiceUnavailable, "", "the request ended"}, false
 	case errors.Is(err, registry.ErrStagingStorage), errors.Is(err, cas.ErrSizeMismatch):
 		// The store failed, or the staged bytes disagree with the plan that

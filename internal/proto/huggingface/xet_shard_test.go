@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/proto/huggingface/xet"
+	"github.com/spj/sindri/internal/registry"
 )
 
 // chunkOf is n deterministic bytes that differ by seed.
@@ -478,5 +480,37 @@ func TestDeadlineSetter_LogsOnceAtDebugWhenTheWriterCannotSetADeadline(t *testin
 	}
 	if n := strings.Count(logs.String(), "level=DEBUG"); n != 1 {
 		t.Errorf("%d debug lines, want 1: %q", n, logs.String())
+	}
+}
+
+func TestShardAnswer_OnlyTheClientsOwnEndedRequestIsAQuiet503(t *testing.T) {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	storageTimeout := fmt.Errorf("%w: reading a xorb: %w", registry.ErrStagingStorage, context.DeadlineExceeded)
+	tests := []struct {
+		name          string
+		ctx           context.Context
+		err           error
+		wantStatus    int
+		wantRetryable bool
+		wantLogged    bool
+	}{
+		{"ClientGoneDuringVerify", ended, fmt.Errorf("verifying: %w", context.Canceled), http.StatusServiceUnavailable, false, false},
+		{"StorageDeadlineWhileClientWaits", context.Background(), storageTimeout, http.StatusInternalServerError, true, true},
+		{"LeaseTimeoutWhileClientWaits", context.Background(), fmt.Errorf("leasing: %w", context.DeadlineExceeded), http.StatusInternalServerError, true, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			h := &handler{log: slog.New(slog.NewTextHandler(&logs, nil)), requestID: func(context.Context) string { return "" }}
+			r := httptest.NewRequestWithContext(tc.ctx, http.MethodPost, "/huggingface/models/cas/v2/shards", nil)
+			e, retryable := h.shardAnswer(r, tc.err)
+			if e.status != tc.wantStatus || retryable != tc.wantRetryable {
+				t.Errorf("status %d retryable %v, want %d %v", e.status, retryable, tc.wantStatus, tc.wantRetryable)
+			}
+			if logged := logs.Len() > 0; logged != tc.wantLogged {
+				t.Errorf("logged = %v, want %v: %q", logged, tc.wantLogged, logs.String())
+			}
+		})
 	}
 }
