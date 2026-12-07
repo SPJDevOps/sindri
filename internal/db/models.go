@@ -167,6 +167,7 @@ type HfXorbRange struct {
 	ChunkEnd   int32     `json:"chunk_end"`
 	BlobDigest string    `json:"blob_digest"`
 	FileOffset int64     `json:"file_offset"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 type Job struct {

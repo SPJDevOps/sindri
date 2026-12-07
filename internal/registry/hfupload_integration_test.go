@@ -1113,3 +1113,85 @@ func TestStageHFRebuilt_RecordsRangesAndDroppingTheStagedBlobDropsThem(t *testin
 		t.Fatalf("%d staged ranges remain, want 0", n)
 	}
 }
+
+func TestHFXorbKnowledge_ABlobPlacedOnlyInAnotherRepositoryIsNotKnowledge(t *testing.T) {
+	f := newHFFixture(t)
+	if _, err := f.reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-other", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("a xorb whose file moved repositories")
+	d := f.consumeWithRanges("alice", "a file", body)
+	f.exec(`DELETE FROM repository_blobs WHERE digest = $1`, d.String())
+	f.exec(`INSERT INTO repository_blobs (repo_id, digest) SELECT id, $1 FROM repositories WHERE name = 'hf-other'`, d.String())
+	if got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []string{xorbHash(body)}); err != nil || len(got) != 0 {
+		t.Fatalf("knowledge with the blob placed elsewhere = %v, %v, want none", got, err)
+	}
+	if got, err := f.reg.HFXorbKnowledgeCounts(t.Context(), "hf-hosted", []string{xorbHash(body)}); err != nil || len(got) != 0 {
+		t.Fatalf("counts with the blob placed elsewhere = %v, %v, want none", got, err)
+	}
+}
+
+func TestHFXorbKnowledge_ReturnsAtMostSixteenRangesPerXorbWidestFirst(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb with many ranges")
+	d := f.consumeWithRanges("alice", "a file", body)
+	// consumeWithRanges left [0,3). Add 19 more of widths 4..22, all placed.
+	for i := range 19 {
+		f.exec(`INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_digest, file_offset)
+			SELECT id, $1, 100, $2, $3, $4 FROM repositories WHERE name = 'hf-hosted'`, xorbHash(body), 100+4+i, d.String(), int64(1000+i))
+	}
+	got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []string{xorbHash(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := got[xorbHash(body)].Ranges
+	if len(rs) != 16 {
+		t.Fatalf("%d ranges, want 16", len(rs))
+	}
+	if w := rs[0].ChunkEnd - rs[0].ChunkStart; w != 22 {
+		t.Errorf("first range is %d wide, want the widest (22)", w)
+	}
+	for i := 1; i < len(rs); i++ {
+		if rs[i].ChunkEnd-rs[i].ChunkStart > rs[i-1].ChunkEnd-rs[i-1].ChunkStart {
+			t.Fatalf("range %d is wider than range %d", i, i-1)
+		}
+	}
+	for _, r := range rs {
+		if r.ChunkStart == 0 {
+			t.Error("the narrowest range [0,3) should have been cut")
+		}
+	}
+}
+
+func TestConsumeHFStaged_DoesNotPromoteARangeAPlacedRangeAlreadyCovers(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb covered twice")
+	f.consumeWithRanges("alice", "first file", body) // places [0,3)
+	// A second file takes [1,2) of the same xorb: covered, so not promoted.
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := f.reg.StageHFRebuilt(t.Context(), registry.StageHFRebuiltParams{
+		Repo: "hf-hosted", Actor: "alice", Size: 11, Want: sha256Digest([]byte("second file")), Body: strings.NewReader("second file"),
+		XorbHashes: []string{xorbHash(body)}, Expires: time.Now().Add(time.Hour),
+		Ranges: []registry.HFFileRange{
+			{XorbHash: xorbHash(body), ChunkStart: 1, ChunkEnd: 2, FileOffset: 0},
+			{XorbHash: xorbHash(body), ChunkStart: 2, ChunkEnd: 5, FileOffset: 9},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO repository_blobs (repo_id, digest) SELECT id, $1 FROM repositories WHERE name = 'hf-hosted'`, d2.String())
+	if err := f.reg.ConsumeHFStaged(t.Context(), "hf-hosted", "alice", []model.Digest{d2}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE blob_digest = $1`, d2.String()); n != 1 {
+		t.Fatalf("%d ranges promoted from the second file, want 1 (only [2,5))", n)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE blob_digest = $1 AND chunk_start = 1`, d2.String()); n != 0 {
+		t.Fatal("the covered range [1,2) was promoted")
+	}
+}

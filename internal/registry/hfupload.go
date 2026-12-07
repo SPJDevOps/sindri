@@ -590,7 +590,8 @@ func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, 
 	// of a file landed, and the chunk list of each xorb a term names that is
 	// still staged in this scope. A later upload that names those xorbs is
 	// rebuilt from the placed file. A range whose xorb row is already gone and
-	// that has no kept chunk list is useless; the purge removes it.
+	// that has no kept chunk list is useless: the lookup omits it, and it stays
+	// until its blob is unplaced, when the purge removes it.
 	if err := q.PromoteHFStagedBlobRanges(ctx, db.PromoteHFStagedBlobRangesParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
 		return fmt.Errorf("promoting the ranges of consumed blobs: %w", err)
 	}
@@ -828,6 +829,11 @@ func (r *Registry) HFXorbChunkCounts(ctx context.Context, repoName, actor string
 	return out, nil
 }
 
+// maxRangesPerXorb bounds the placed ranges HFXorbKnowledge returns per xorb.
+// Every later upload that reuses a xorb can add ranges, so the read is capped;
+// the widest come first.
+const maxRangesPerXorb = 16
+
 // HFPlacedRange is where chunks [ChunkStart, ChunkEnd) of a xorb sit in a blob
 // placed in the repository, starting at FileOffset.
 type HFPlacedRange struct {
@@ -861,7 +867,7 @@ func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, hashes 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.q.ListHFXorbPlacedRanges(ctx, db.ListHFXorbPlacedRangesParams{RepoID: repo.ID, Hashes: hashes})
+	rows, err := r.q.ListHFXorbPlacedRanges(ctx, db.ListHFXorbPlacedRangesParams{RepoID: repo.ID, Hashes: hashes, PerXorb: maxRangesPerXorb})
 	if err != nil {
 		return nil, fmt.Errorf("reading placed xorb ranges: %w", err)
 	}

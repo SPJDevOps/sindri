@@ -1043,16 +1043,22 @@ func (q *Queries) ListHFXorbKnowledgeCounts(ctx context.Context, arg ListHFXorbK
 }
 
 const listHFXorbPlacedRanges = `-- name: ListHFXorbPlacedRanges :many
-SELECT r.xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset
-FROM hf_xorb_ranges r
-JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
-WHERE r.repo_id = $1 AND r.xorb_hash = ANY($2::text[])
-ORDER BY r.xorb_hash, r.chunk_start, r.chunk_end, r.file_offset
+SELECT xorb_hash, chunk_start, chunk_end, blob_digest, file_offset FROM (
+    SELECT r.xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset,
+           row_number() OVER (PARTITION BY r.xorb_hash
+                              ORDER BY (r.chunk_end - r.chunk_start) DESC, r.created_at DESC, r.chunk_start, r.file_offset) AS rn
+    FROM hf_xorb_ranges r
+    JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
+    WHERE r.repo_id = $1 AND r.xorb_hash = ANY($2::text[])
+) ranked
+WHERE rn <= $3::int
+ORDER BY xorb_hash, rn
 `
 
 type ListHFXorbPlacedRangesParams struct {
-	RepoID uuid.UUID `json:"repo_id"`
-	Hashes []string  `json:"hashes"`
+	RepoID  uuid.UUID `json:"repo_id"`
+	Hashes  []string  `json:"hashes"`
+	PerXorb int32     `json:"per_xorb"`
 }
 
 type ListHFXorbPlacedRangesRow struct {
@@ -1064,9 +1070,12 @@ type ListHFXorbPlacedRangesRow struct {
 }
 
 // The ranges of these xorbs in this repository whose blob is still placed in
-// it. Placement is checked here, in the one statement, every time (I2).
+// it. Placement is checked here, in the one statement, every time (I2). Each
+// later upload that reuses a xorb can add ranges, so the read is bounded: at
+// most per_xorb per hash, the widest first (a wide range serves the most
+// chunks per read), then the newest.
 func (q *Queries) ListHFXorbPlacedRanges(ctx context.Context, arg ListHFXorbPlacedRangesParams) ([]ListHFXorbPlacedRangesRow, error) {
-	rows, err := q.db.Query(ctx, listHFXorbPlacedRanges, arg.RepoID, arg.Hashes)
+	rows, err := q.db.Query(ctx, listHFXorbPlacedRanges, arg.RepoID, arg.Hashes, arg.PerXorb)
 	if err != nil {
 		return nil, err
 	}
@@ -1223,6 +1232,12 @@ INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_dig
 SELECT g.repo_id, g.xorb_hash, g.chunk_start, g.chunk_end, g.blob_digest, g.file_offset
 FROM hf_staged_blob_ranges g
 WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY($3::text[])
+  -- A range that a placed range of the same xorb already covers adds nothing.
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_xorb_ranges e
+      JOIN repository_blobs rb ON rb.repo_id = e.repo_id AND rb.digest = e.blob_digest
+      WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash
+        AND e.chunk_start <= g.chunk_start AND e.chunk_end >= g.chunk_end)
 ON CONFLICT DO NOTHING
 `
 

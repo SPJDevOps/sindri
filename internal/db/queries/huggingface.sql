@@ -240,6 +240,12 @@ INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_dig
 SELECT g.repo_id, g.xorb_hash, g.chunk_start, g.chunk_end, g.blob_digest, g.file_offset
 FROM hf_staged_blob_ranges g
 WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests')::text[])
+  -- A range that a placed range of the same xorb already covers adds nothing.
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_xorb_ranges e
+      JOIN repository_blobs rb ON rb.repo_id = e.repo_id AND rb.digest = e.blob_digest
+      WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash
+        AND e.chunk_start <= g.chunk_start AND e.chunk_end >= g.chunk_end)
 ON CONFLICT DO NOTHING;
 
 -- name: CopyHFStagedXorbChunks :exec
@@ -256,12 +262,20 @@ ON CONFLICT DO NOTHING;
 
 -- name: ListHFXorbPlacedRanges :many
 -- The ranges of these xorbs in this repository whose blob is still placed in
--- it. Placement is checked here, in the one statement, every time (I2).
-SELECT r.xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset
-FROM hf_xorb_ranges r
-JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
-WHERE r.repo_id = $1 AND r.xorb_hash = ANY(sqlc.arg('hashes')::text[])
-ORDER BY r.xorb_hash, r.chunk_start, r.chunk_end, r.file_offset;
+-- it. Placement is checked here, in the one statement, every time (I2). Each
+-- later upload that reuses a xorb can add ranges, so the read is bounded: at
+-- most per_xorb per hash, the widest first (a wide range serves the most
+-- chunks per read), then the newest.
+SELECT xorb_hash, chunk_start, chunk_end, blob_digest, file_offset FROM (
+    SELECT r.xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset,
+           row_number() OVER (PARTITION BY r.xorb_hash
+                              ORDER BY (r.chunk_end - r.chunk_start) DESC, r.created_at DESC, r.chunk_start, r.file_offset) AS rn
+    FROM hf_xorb_ranges r
+    JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
+    WHERE r.repo_id = $1 AND r.xorb_hash = ANY(sqlc.arg('hashes')::text[])
+) ranked
+WHERE rn <= sqlc.arg('per_xorb')::int
+ORDER BY xorb_hash, rn;
 
 -- name: ListHFXorbChunkLists :many
 -- The kept chunk lists of these xorbs in this repository, with the index.

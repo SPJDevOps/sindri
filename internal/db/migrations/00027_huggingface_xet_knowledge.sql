@@ -48,6 +48,7 @@ CREATE TABLE hf_xorb_ranges (
     chunk_end   integer NOT NULL,
     blob_digest text    NOT NULL REFERENCES blobs (digest),
     file_offset bigint  NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (repo_id, xorb_hash, chunk_start, chunk_end, blob_digest, file_offset)
 );
 
