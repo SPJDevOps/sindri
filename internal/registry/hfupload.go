@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/spj/sindri/internal/cas"
@@ -591,11 +592,6 @@ func (r *Registry) StageHFXorb(ctx context.Context, p StageHFXorbParams) (insert
 	if err != nil {
 		return false, err
 	}
-	// A lapsed row of this scope is cleared first, so a fresh upload inserts its
-	// own bytes and never revives a row whose blob the collector may be taking.
-	if err := r.q.DeleteExpiredHFStagedXorb(ctx, db.DeleteExpiredHFStagedXorbParams{RepoID: repo.ID, Actor: p.Actor, XorbHash: p.XorbHash}); err != nil {
-		return false, fmt.Errorf("clearing a lapsed staged xorb %s: %w", p.XorbHash, err)
-	}
 	existed, err := r.q.TouchHFStagedXorb(ctx, db.TouchHFStagedXorbParams{RepoID: repo.ID, Actor: p.Actor, XorbHash: p.XorbHash, ExpiresAt: p.Expires})
 	if err != nil {
 		return false, fmt.Errorf("touching the staged xorb %s: %w", p.XorbHash, err)
@@ -608,15 +604,37 @@ func (r *Registry) StageHFXorb(ctx context.Context, p StageHFXorbParams) (insert
 	if err != nil {
 		return false, err
 	}
-	inserted, err = r.q.UpsertHFStagedXorb(ctx, db.UpsertHFStagedXorbParams{
-		RepoID: repo.ID, Actor: p.Actor, XorbHash: p.XorbHash, BlobDigest: info.Digest.String(), Size: info.Size,
+	return r.recordHFXorb(ctx, repo.ID, p, idx, info)
+}
+
+// recordHFXorb writes the row in one transaction that first locks any existing
+// row of the scope. A row that lapsed after the touch above is replaced by the
+// new bytes, which counts as an insert; a live one, which a concurrent upload
+// made, keeps its bytes and reports false. The first bytes win either way and
+// the loser's blob is ordinary garbage.
+func (r *Registry) recordHFXorb(ctx context.Context, repoID uuid.UUID, p StageHFXorbParams, idx HFXorbIndex, info storage.BlobInfo) (bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("beginning to record xorb %s: %w", p.XorbHash, err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	replacedLapsed, err := q.LockHFStagedXorb(ctx, db.LockHFStagedXorbParams{RepoID: repoID, Actor: p.Actor, XorbHash: p.XorbHash})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("locking the staged xorb %s: %w", p.XorbHash, err)
+	}
+	inserted, err := q.UpsertHFStagedXorb(ctx, db.UpsertHFStagedXorbParams{
+		RepoID: repoID, Actor: p.Actor, XorbHash: p.XorbHash, BlobDigest: info.Digest.String(), Size: info.Size,
 		UncompressedSize: idx.UncompressedSize, ChunkCount: int32(idx.ChunkCount), //nolint:gosec // G115: a xorb holds far fewer chunks than an int32 counts
 		ChunkIndex: idx.Index, ExpiresAt: p.Expires,
 	})
 	if err != nil {
 		return false, fmt.Errorf("recording the staged xorb %s: %w", p.XorbHash, err)
 	}
-	return inserted, nil
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("committing the staged xorb %s: %w", p.XorbHash, err)
+	}
+	return inserted || replacedLapsed, nil
 }
 
 // streamXorb tees the body into a CAS upload and the verifier at once. The
@@ -651,10 +669,12 @@ func (r *Registry) streamXorb(ctx context.Context, p StageHFXorbParams) (HFXorbI
 		return HFXorbIndex{}, storage.BlobInfo{}, err
 	}
 	switch {
-	case verr != nil:
-		return fail(fmt.Errorf("verifying xorb %s: %w", p.XorbHash, verr))
+	// A failed Append comes first: it can make the verifier fail too (it reads
+	// the pipe's error), and a storage fault must not read as a content fault.
 	case appendErr != nil:
 		return fail(fmt.Errorf("staging xorb %s: %w", p.XorbHash, appendErr))
+	case verr != nil:
+		return fail(fmt.Errorf("verifying xorb %s: %w", p.XorbHash, verr))
 	case leftover > 0:
 		return fail(fmt.Errorf("%w: the verifier left %d bytes of xorb %s unread", cas.ErrSizeMismatch, leftover, p.XorbHash))
 	case up.Size() != p.Size:

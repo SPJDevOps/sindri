@@ -136,18 +136,32 @@ ORDER BY part_number;
 -- name: DeleteHFStagedParts :exec
 DELETE FROM hf_staged_parts WHERE repo_id = $1 AND actor = $2 AND oid = $3;
 
+-- name: LockHFStagedXorb :one
+-- Locks this scope's row for the hash, expired or not, and says whether it has
+-- lapsed. The upsert that follows runs in the same transaction, so the answer
+-- cannot change between the two: both read now() as of the transaction's start.
+SELECT (expires_at <= now())::bool AS expired FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3
+FOR UPDATE;
+
 -- name: UpsertHFStagedXorb :one
--- A verified xorb waiting for the commit that references it. A row that exists
--- keeps its first bytes and only has its expiry refreshed; the caller learns
--- whether it inserted. xmax is 0 on a row this statement inserted and non-zero
--- on one the DO UPDATE branch rewrote (the updater's transaction id is stored
--- there), which is how Postgres tells the two apart in one round trip. A
--- concurrent second upload of the same hash in the scope blocks on the first
--- insert, then takes the update branch and reports false.
+-- A verified xorb waiting for the commit that references it. A live row keeps
+-- its first bytes and only has its expiry extended. A lapsed row is replaced
+-- whole by the new bytes, so it is never revived with a blob the collector may
+-- be taking. inserted is true only for a row this statement created: xmax is 0
+-- on a freshly inserted tuple and holds the updater's transaction id on one the
+-- DO UPDATE branch rewrote. The caller ORs in the result of LockHFStagedXorb
+-- for the replaced-lapsed-row case, which xmax cannot see.
 INSERT INTO hf_staged_xorbs (repo_id, actor, xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index, expires_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 ON CONFLICT (repo_id, actor, xorb_hash)
-DO UPDATE SET expires_at = GREATEST(hf_staged_xorbs.expires_at, EXCLUDED.expires_at)
+DO UPDATE SET
+    blob_digest       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.blob_digest ELSE hf_staged_xorbs.blob_digest END,
+    size              = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.size ELSE hf_staged_xorbs.size END,
+    uncompressed_size = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.uncompressed_size ELSE hf_staged_xorbs.uncompressed_size END,
+    chunk_count       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.chunk_count ELSE hf_staged_xorbs.chunk_count END,
+    chunk_index       = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.chunk_index ELSE hf_staged_xorbs.chunk_index END,
+    expires_at        = CASE WHEN hf_staged_xorbs.expires_at <= now() THEN EXCLUDED.expires_at ELSE GREATEST(hf_staged_xorbs.expires_at, EXCLUDED.expires_at) END
 RETURNING (xmax = 0) AS inserted;
 
 -- name: TouchHFStagedXorb :one
@@ -159,12 +173,6 @@ WITH touched AS (
     RETURNING 1
 )
 SELECT EXISTS (SELECT 1 FROM touched)::bool AS existed;
-
--- name: DeleteExpiredHFStagedXorb :exec
--- Clears this scope's lapsed row for the hash before a fresh upload, so the
--- upsert inserts the new bytes and never revives a row whose blob is going.
-DELETE FROM hf_staged_xorbs
-WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at <= now();
 
 -- name: GetHFStagedXorb :one
 SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
