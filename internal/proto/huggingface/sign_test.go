@@ -212,6 +212,8 @@ func TestXetToken_VerifiesOnlyWhatWasMinted(t *testing.T) {
 		{"MissingSegment", "hosted", strings.Join(parts[:4], "."), 0, false},
 		{"ExtraSegment", "hosted", token + ".x", 0, false},
 		{"NonNumericExpiry", "hosted", with(2, "soon"), 0, false},
+		{"EmptyKeyID", "hosted", with(1, ""), 0, false},
+		{"KeyIDNotBase64", "hosted", with(1, "!!"), 0, false},
 		{"EmptyActor", "hosted", with(3, ""), 0, false},
 		{"BadBase64Actor", "hosted", with(3, "!!"), 0, false},
 		{"OversizedToken", "hosted", token + strings.Repeat("a", 64000), 0, false},
@@ -264,5 +266,41 @@ func TestXetToken_ARevokedKeyFails(t *testing.T) {
 	}
 	if _, err := k.verifyXetToken(t.Context(), "hosted", token); !errors.Is(err, errBadSignature) {
 		t.Fatalf("verifyXetToken = %v, want errBadSignature", err)
+	}
+}
+
+func TestXetToken_ASignatureIsNotAnUploadURL(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	key := registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")}
+	k := testKeyring(&now, key)
+	token, exp, err := k.mintXetToken(t.Context(), "hosted", "token:alice")
+	if err != nil {
+		t.Fatalf("mintXetToken: %v", err)
+	}
+	segs := strings.Split(token, ".")
+	const oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name, method, action string
+		part                 int
+	}{
+		{"Single", "PUT", actionSingle, 0},
+		{"Part", "PUT", actionPart, 1},
+		{"Complete", "POST", actionComplete, 0},
+		{"XetMethodAndAction", xetMethod, actionXet, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := url.Values{"k": {"k1"}, "e": {strconv.FormatInt(exp.Unix(), 10)}, "a": {"token:alice"}, "s": {"0"}, "g": {segs[4]}}
+			if _, err := k.verify(t.Context(), tc.method, tc.action, "hosted", oid, tc.part, q); !errors.Is(err, errBadSignature) {
+				t.Fatalf("verify = %v, want errBadSignature", err)
+			}
+		})
+	}
+}
+
+func TestXetToken_NoActorMintsNothing(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	k := testKeyring(&now, registry.HFSigningKey{ID: "k1", Secret: []byte("0123456789abcdef0123456789abcdef")})
+	if token, _, err := k.mintXetToken(t.Context(), "hosted", ""); err == nil || token != "" {
+		t.Fatalf("mintXetToken with no actor = %q, %v; want an error", token, err)
 	}
 }

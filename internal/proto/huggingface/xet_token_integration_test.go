@@ -29,6 +29,9 @@ func TestHFXetToken_WriteTokenResponseAgreesWithItsHeaders(t *testing.T) {
 	if body.AccessToken == "" || body.CasURL != f.ts.URL+"/huggingface/"+hostedRepo+"/cas" {
 		t.Fatalf("body = %+v", body)
 	}
+	if got := r.header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
 	if got := r.header.Get("X-Xet-Access-Token"); got != body.AccessToken {
 		t.Errorf("X-Xet-Access-Token disagrees with the body")
 	}

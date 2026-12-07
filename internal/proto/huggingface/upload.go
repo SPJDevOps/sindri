@@ -1113,6 +1113,7 @@ func (h *handler) handleXetToken(w http.ResponseWriter, r *http.Request, rt rout
 	}
 	casURL := endpoint + "/cas"
 	exp := strconv.FormatInt(expires.Unix(), 10)
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Xet-Access-Token", token)
 	w.Header().Set("X-Xet-Expiration", exp)
 	w.Header().Set("X-Xet-Cas-Url", casURL)

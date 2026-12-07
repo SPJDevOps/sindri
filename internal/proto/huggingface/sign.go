@@ -281,6 +281,9 @@ func uploadURL(endpoint, path, query string) string {
 // when it expires. The token is "sxet1.<kid>.<expires>.<actor>.<sig>", the key id
 // and actor in unpadded base64url, bound to the "XET" method and the xet action.
 func (k *keyring) mintXetToken(ctx context.Context, repo, actor string) (string, time.Time, error) {
+	if actor == "" {
+		return "", time.Time{}, errors.New("minting a Xet token needs an actor")
+	}
 	key, err := k.current(ctx)
 	if err != nil {
 		return "", time.Time{}, err
