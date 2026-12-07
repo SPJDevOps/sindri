@@ -105,6 +105,16 @@ type HfStagedBlob struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
+type HfStagedBlobRange struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Actor      string    `json:"actor"`
+	BlobDigest string    `json:"blob_digest"`
+	XorbHash   string    `json:"xorb_hash"`
+	ChunkStart int32     `json:"chunk_start"`
+	ChunkEnd   int32     `json:"chunk_end"`
+	FileOffset int64     `json:"file_offset"`
+}
+
 type HfStagedBlobXorb struct {
 	RepoID     uuid.UUID `json:"repo_id"`
 	Actor      string    `json:"actor"`
@@ -140,6 +150,23 @@ type HfStagedXorbLease struct {
 	XorbHash    string    `json:"xorb_hash"`
 	LeaseID     uuid.UUID `json:"lease_id"`
 	LeasedUntil time.Time `json:"leased_until"`
+}
+
+type HfXorbChunk struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	XorbHash   string    `json:"xorb_hash"`
+	ChunkCount int32     `json:"chunk_count"`
+	ChunkIndex []byte    `json:"chunk_index"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type HfXorbRange struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	XorbHash   string    `json:"xorb_hash"`
+	ChunkStart int32     `json:"chunk_start"`
+	ChunkEnd   int32     `json:"chunk_end"`
+	BlobDigest string    `json:"blob_digest"`
+	FileOffset int64     `json:"file_offset"`
 }
 
 type Job struct {

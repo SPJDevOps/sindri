@@ -504,7 +504,7 @@ func (h *handler) rebuildFile(ctx context.Context, repo, actor string, f xet.Fil
 			return err
 		}
 		if staged && size == plan.Size {
-			err := h.reg.LinkHFBlobXorbs(ctx, repo, actor, want, names, h.now().Add(registry.HFStagedBlobTTL))
+			err := h.reg.LinkHFBlobXorbs(ctx, repo, actor, want, names, nil, h.now().Add(registry.HFStagedBlobTTL))
 			if err == nil || !errors.Is(err, registry.ErrHFNotStaged) {
 				return err
 			}

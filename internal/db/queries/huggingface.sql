@@ -225,6 +225,59 @@ INSERT INTO hf_staged_blob_xorbs (repo_id, actor, blob_digest, xorb_hash)
 SELECT $1, $2, $3, unnest(sqlc.arg('hashes')::text[])
 ON CONFLICT DO NOTHING;
 
+-- name: InsertHFStagedBlobRanges :exec
+-- Records where the terms of a rebuilt staged file landed in it. The staged blob
+-- row must exist: the foreign key says so. A retry repeats rows harmlessly.
+INSERT INTO hf_staged_blob_ranges (repo_id, actor, blob_digest, xorb_hash, chunk_start, chunk_end, file_offset)
+SELECT $1, $2, $3, unnest(sqlc.arg('xorb_hashes')::text[]), unnest(sqlc.arg('chunk_starts')::int[]),
+       unnest(sqlc.arg('chunk_ends')::int[]), unnest(sqlc.arg('file_offsets')::bigint[])
+ON CONFLICT DO NOTHING;
+
+-- name: PromoteHFStagedBlobRanges :exec
+-- Promotes the ranges of the staged blobs a commit placed to the repository's
+-- knowledge. Run in the consuming transaction, before the staged rows go.
+INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_digest, file_offset)
+SELECT g.repo_id, g.xorb_hash, g.chunk_start, g.chunk_end, g.blob_digest, g.file_offset
+FROM hf_staged_blob_ranges g
+WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests')::text[])
+ON CONFLICT DO NOTHING;
+
+-- name: CopyHFStagedXorbChunks :exec
+-- Keeps the chunk list of every staged xorb of this scope that the named blobs'
+-- ranges refer to, wherever its staged row still exists.
+INSERT INTO hf_xorb_chunks (repo_id, xorb_hash, chunk_count, chunk_index)
+SELECT x.repo_id, x.xorb_hash, x.chunk_count, x.chunk_index
+FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND x.xorb_hash IN (
+      SELECT g.xorb_hash FROM hf_staged_blob_ranges g
+      WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests')::text[]))
+ON CONFLICT DO NOTHING;
+
+-- name: ListHFXorbPlacedRanges :many
+-- The ranges of these xorbs in this repository whose blob is still placed in
+-- it. Placement is checked here, in the one statement, every time (I2).
+SELECT r.xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset
+FROM hf_xorb_ranges r
+JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
+WHERE r.repo_id = $1 AND r.xorb_hash = ANY(sqlc.arg('hashes')::text[])
+ORDER BY r.xorb_hash, r.chunk_start, r.chunk_end, r.file_offset;
+
+-- name: ListHFXorbChunkLists :many
+-- The kept chunk lists of these xorbs in this repository, with the index.
+SELECT xorb_hash, chunk_count, chunk_index FROM hf_xorb_chunks
+WHERE repo_id = $1 AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
+-- name: ListHFXorbKnowledgeCounts :many
+-- The chunk count of each xorb that has at least one placed range, without the
+-- index, so a shard's work can be capped before any index is read.
+SELECT c.xorb_hash, c.chunk_count FROM hf_xorb_chunks c
+WHERE c.repo_id = $1 AND c.xorb_hash = ANY(sqlc.arg('hashes')::text[])
+  AND EXISTS (
+      SELECT 1 FROM hf_xorb_ranges r
+      JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
+      WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash);
+
 -- name: LockConsumedHFStagedXorbs :many
 -- Step one of consuming xorbs, in the transaction that deletes the consumed
 -- staged blobs and before it, so the links are still there. Locks, in hash
@@ -274,8 +327,23 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
 ), leases_gone AS (
     DELETE FROM hf_staged_xorb_leases WHERE leased_until <= now() RETURNING 1
+), ranges_gone AS (
+    -- Knowledge whose source blob is no longer placed in its repository is dead.
+    DELETE FROM hf_xorb_ranges r
+    WHERE NOT EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
+    RETURNING r.repo_id, r.xorb_hash
+), chunks_gone AS (
+    -- Sibling statements share one snapshot and so do not see ranges_gone's
+    -- deletes: a chunk list is dead when no range of it is still placed.
+    DELETE FROM hf_xorb_chunks c
+    WHERE NOT EXISTS (
+        SELECT 1 FROM hf_xorb_ranges r
+        JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
+        WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash)
+    RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone))::bigint AS removed;
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone)
+      + (SELECT count(*) FROM ranges_gone) + (SELECT count(*) FROM chunks_gone))::bigint AS removed;
 
 -- name: GetBlobSize :one
 SELECT size FROM blobs WHERE digest = $1;

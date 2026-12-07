@@ -142,6 +142,11 @@ DELETE FROM hf_staged_parts WHERE blob_digest = $1 AND expires_at <= now();
 -- The same for a xorb whose commit never came.
 DELETE FROM hf_staged_xorbs WHERE blob_digest = $1 AND expires_at <= now();
 
+-- name: GCDeleteHFXorbRangesOfBlob :exec
+-- A blob being collected is unplaced, so the knowledge of where xorb chunks sit
+-- inside it is dead. The rows reference the blob, so they go before it.
+DELETE FROM hf_xorb_ranges WHERE blob_digest = $1;
+
 -- name: GCDeleteSubjectOwners :exec
 DELETE FROM subject_owners WHERE digest = $1;
 

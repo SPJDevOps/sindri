@@ -232,6 +232,32 @@ type StageHFBlobParams struct {
 	Expires time.Time
 }
 
+// HFFileRange is one term of a rebuilt file: chunks [ChunkStart, ChunkEnd) of a
+// xorb, which begin at FileOffset in the file.
+type HFFileRange struct {
+	XorbHash   string
+	ChunkStart uint32
+	ChunkEnd   uint32
+	FileOffset int64
+}
+
+func insertHFRanges(ctx context.Context, q *db.Queries, repoID uuid.UUID, actor string, blob model.Digest, ranges []HFFileRange) error {
+	if len(ranges) == 0 {
+		return nil
+	}
+	p := db.InsertHFStagedBlobRangesParams{RepoID: repoID, Actor: actor, BlobDigest: blob.String()}
+	for _, g := range ranges {
+		p.XorbHashes = append(p.XorbHashes, g.XorbHash)
+		p.ChunkStarts = append(p.ChunkStarts, int32(g.ChunkStart)) //nolint:gosec // G115: a chunk index is bounded by the xorb's chunk cap
+		p.ChunkEnds = append(p.ChunkEnds, int32(g.ChunkEnd))       //nolint:gosec // G115: as above
+		p.FileOffsets = append(p.FileOffsets, g.FileOffset)
+	}
+	if err := q.InsertHFStagedBlobRanges(ctx, p); err != nil {
+		return fmt.Errorf("recording the ranges of %s: %w", blob, err)
+	}
+	return nil
+}
+
 // StageHFBlob streams the object through the CAS, hashing it, and records a
 // staged blob for (repository, actor). It never trusts the oid: the bytes are
 // hashed even when a blob of that digest already exists, because a caller who
@@ -560,6 +586,17 @@ func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, 
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	q := r.q.WithTx(tx)
+	// Keep what the consumed files learned before any row goes: where each term
+	// of a file landed, and the chunk list of each xorb a term names that is
+	// still staged in this scope. A later upload that names those xorbs is
+	// rebuilt from the placed file. A range whose xorb row is already gone and
+	// that has no kept chunk list is useless; the purge removes it.
+	if err := q.PromoteHFStagedBlobRanges(ctx, db.PromoteHFStagedBlobRangesParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
+		return fmt.Errorf("promoting the ranges of consumed blobs: %w", err)
+	}
+	if err := q.CopyHFStagedXorbChunks(ctx, db.CopyHFStagedXorbChunksParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
+		return fmt.Errorf("keeping the chunk lists of consumed xorbs: %w", err)
+	}
 	// Lock the xorbs, then decide about leases in a separate statement. A lease
 	// that committed before the locks is visible to the second statement's fresh
 	// snapshot; one that comes later waits on the row lock until this transaction
@@ -791,6 +828,92 @@ func (r *Registry) HFXorbChunkCounts(ctx context.Context, repoName, actor string
 	return out, nil
 }
 
+// HFPlacedRange is where chunks [ChunkStart, ChunkEnd) of a xorb sit in a blob
+// placed in the repository, starting at FileOffset.
+type HFPlacedRange struct {
+	ChunkStart uint32
+	ChunkEnd   uint32
+	Blob       model.Digest
+	FileOffset int64
+}
+
+// HFKnownXorb is what the repository still knows of a xorb a commit consumed:
+// its chunk list as the staged index was stored, and where its chunks sit in
+// files that are still placed here.
+type HFKnownXorb struct {
+	ChunkIndex []byte
+	ChunkCount int
+	Ranges     []HFPlacedRange
+}
+
+// HFXorbKnowledge returns, for each of these xorbs, the chunk list and the
+// ranges whose blob is still placed in this repository, for any actor: content
+// placed in a repository is that repository's. Placement is checked in the same
+// query that reads the ranges (I2), every time. A xorb with no placed range, or
+// whose chunk list was not kept, is absent from the map. The caller reads
+// bytes only through bounded range reads and re-hashes every chunk.
+func (r *Registry) HFXorbKnowledge(ctx context.Context, repoName string, hashes []string) (map[string]HFKnownXorb, error) {
+	out := map[string]HFKnownXorb{}
+	if len(hashes) == 0 {
+		return out, nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.q.ListHFXorbPlacedRanges(ctx, db.ListHFXorbPlacedRangesParams{RepoID: repo.ID, Hashes: hashes})
+	if err != nil {
+		return nil, fmt.Errorf("reading placed xorb ranges: %w", err)
+	}
+	if len(rows) == 0 {
+		return out, nil
+	}
+	ranges := map[string][]HFPlacedRange{}
+	var named []string
+	for _, row := range rows {
+		d, err := model.ParseDigest(row.BlobDigest)
+		if err != nil {
+			return nil, fmt.Errorf("stored digest %q: %w", row.BlobDigest, err)
+		}
+		if _, ok := ranges[row.XorbHash]; !ok {
+			named = append(named, row.XorbHash)
+		}
+		ranges[row.XorbHash] = append(ranges[row.XorbHash], HFPlacedRange{
+			ChunkStart: uint32(row.ChunkStart), ChunkEnd: uint32(row.ChunkEnd), Blob: d, FileOffset: row.FileOffset, //nolint:gosec // G115: the columns hold non-negative chunk indexes
+		})
+	}
+	lists, err := r.q.ListHFXorbChunkLists(ctx, db.ListHFXorbChunkListsParams{RepoID: repo.ID, Hashes: named})
+	if err != nil {
+		return nil, fmt.Errorf("reading kept chunk lists: %w", err)
+	}
+	for _, l := range lists {
+		out[l.XorbHash] = HFKnownXorb{ChunkIndex: l.ChunkIndex, ChunkCount: int(l.ChunkCount), Ranges: ranges[l.XorbHash]}
+	}
+	return out, nil
+}
+
+// HFXorbKnowledgeCounts returns the chunk count of each of these xorbs that
+// HFXorbKnowledge would return, without reading an index, so a caller can bound
+// its work first.
+func (r *Registry) HFXorbKnowledgeCounts(ctx context.Context, repoName string, hashes []string) (map[string]int64, error) {
+	out := map[string]int64{}
+	if len(hashes) == 0 {
+		return out, nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.q.ListHFXorbKnowledgeCounts(ctx, db.ListHFXorbKnowledgeCountsParams{RepoID: repo.ID, Hashes: hashes})
+	if err != nil {
+		return nil, fmt.Errorf("counting known xorb chunks: %w", err)
+	}
+	for _, row := range rows {
+		out[row.XorbHash] = int64(row.ChunkCount)
+	}
+	return out, nil
+}
+
 // LeaseHFXorbs leases the xorbs this actor staged for this repository that
 // have not expired, until the given time, under a fresh lease id, and lifts
 // their expiry to at least that time so they stay garbage-collection roots. It
@@ -860,6 +983,9 @@ type StageHFRebuiltParams struct {
 	XorbHashes []string
 	// Expires is when the staging lapses if no commit consumes it.
 	Expires time.Time
+	// Ranges say where each term of the file landed in it. A commit that places
+	// the file promotes them to the repository's knowledge of those xorbs.
+	Ranges []HFFileRange
 }
 
 // StageHFRebuilt streams a rebuilt file through the CAS, checking its size and
@@ -894,6 +1020,9 @@ func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (
 			return model.Digest{}, fmt.Errorf("linking %s to its xorbs: %w", info.Digest, err)
 		}
 	}
+	if err := insertHFRanges(ctx, q, repo.ID, p.Actor, info.Digest, p.Ranges); err != nil {
+		return model.Digest{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return model.Digest{}, fmt.Errorf("committing the staged blob %s: %w", info.Digest, err)
 	}
@@ -908,7 +1037,7 @@ func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (
 // since consumption only deletes xorb rows that a link names and nothing reads a
 // link otherwise. If the staged blob row does not exist or has expired it fails
 // with ErrHFNotStaged and writes nothing.
-func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string, expires time.Time) error {
+func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string, ranges []HFFileRange, expires time.Time) error {
 	if len(xorbHashes) == 0 {
 		return nil
 	}
@@ -932,6 +1061,9 @@ func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, 
 	if err := q.InsertHFBlobXorbs(ctx, db.InsertHFBlobXorbsParams{RepoID: repo.ID, Actor: actor, BlobDigest: blob.String(), Hashes: xorbHashes}); err != nil {
 		return fmt.Errorf("linking %s to its xorbs: %w", blob, err)
 	}
+	if err := insertHFRanges(ctx, q, repo.ID, actor, blob, ranges); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("committing the links of %s: %w", blob, err)
 	}
@@ -939,7 +1071,9 @@ func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, 
 }
 
 // PurgeExpiredHFStaging deletes the rows of staging that expired, never bytes:
-// the garbage collector reclaims a blob no other root reaches (ADR 19).
+// the garbage collector reclaims a blob no other root reaches (ADR 19). It also
+// drops the knowledge of xorb ranges whose blob is no longer placed in their
+// repository, and the chunk lists left with no range.
 func (r *Registry) PurgeExpiredHFStaging(ctx context.Context) (int64, error) {
 	n, err := r.q.DeleteExpiredHFStaging(ctx)
 	if err != nil {

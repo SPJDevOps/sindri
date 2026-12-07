@@ -779,16 +779,16 @@ func TestLinkHFBlobXorbs_LinksAStagedBlobAndRefusesAnUnstagedOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := time.Now().Add(registry.HFStagedBlobTTL)
-	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}, exp); err != nil {
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}, nil, exp); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}, exp); err != nil {
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}, nil, exp); err != nil {
 		t.Fatalf("linking twice: %v", err)
 	}
 	if n := f.count(`SELECT count(*) FROM hf_staged_blob_xorbs`); n != 2 {
 		t.Fatalf("%d links, want 2", n)
 	}
-	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "bob", d, []string{"a"}, exp)
+	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "bob", d, []string{"a"}, nil, exp)
 	if !errors.Is(err, registry.ErrHFNotStaged) {
 		t.Fatalf("LinkHFBlobXorbs for another actor = %v, want ErrHFNotStaged", err)
 	}
@@ -801,20 +801,20 @@ func TestLinkHFBlobXorbs_ExtendsTheStagedBlobExpiryAndNeverShortensIt(t *testing
 		t.Fatal(err)
 	}
 	f.exec(`UPDATE hf_staged_blobs SET expires_at = now() + interval '1 minute'`)
-	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, time.Now().Add(registry.HFStagedBlobTTL)); err != nil {
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, nil, time.Now().Add(registry.HFStagedBlobTTL)); err != nil {
 		t.Fatal(err)
 	}
 	if n := f.count(`SELECT count(*) FROM hf_staged_blobs WHERE expires_at > now() + interval '23 hours'`); n != 1 {
 		t.Fatalf("the link did not extend the staged blob's expiry (%d rows extended)", n)
 	}
-	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, time.Now().Add(time.Minute)); err != nil {
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, nil, time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if n := f.count(`SELECT count(*) FROM hf_staged_blobs WHERE expires_at > now() + interval '23 hours'`); n != 1 {
 		t.Fatal("a link with an earlier expiry shortened the staged blob's")
 	}
 	f.exec(`UPDATE hf_staged_blobs SET expires_at = now() - interval '1 minute'`)
-	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, time.Now().Add(registry.HFStagedBlobTTL))
+	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a"}, nil, time.Now().Add(registry.HFStagedBlobTTL))
 	if !errors.Is(err, registry.ErrHFNotStaged) {
 		t.Fatalf("LinkHFBlobXorbs of an expired blob = %v, want ErrHFNotStaged", err)
 	}
@@ -956,4 +956,160 @@ func TestCreateHFRepoID_RefusesAProxyAnIDWithoutANamespaceAndAnotherProtocol(t *
 func sha256Digest(b []byte) model.Digest {
 	sum := sha256.Sum256(b)
 	return model.NewDigest(model.AlgorithmSHA256, sum[:])
+}
+
+// ---- xorb knowledge (dedup across uploads) ----
+
+// consumeWithRanges stages a xorb and a file rebuilt from it with one range,
+// places the file in "hf-hosted", and consumes the staging. It returns the
+// file's digest.
+func (f *evictFixture) consumeWithRanges(actor, content string, xorb []byte) model.Digest {
+	f.t.Helper()
+	if _, err := f.stageXorb("hf-hosted", actor, xorb, verifyAll); err != nil {
+		f.t.Fatal(err)
+	}
+	d, err := f.reg.StageHFRebuilt(f.t.Context(), registry.StageHFRebuiltParams{
+		Repo: "hf-hosted", Actor: actor, Size: int64(len(content)), Want: sha256Digest([]byte(content)),
+		Body: strings.NewReader(content), XorbHashes: []string{xorbHash(xorb)}, Expires: time.Now().Add(time.Hour),
+		Ranges: []registry.HFFileRange{{XorbHash: xorbHash(xorb), ChunkStart: 0, ChunkEnd: 3, FileOffset: 5}},
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.exec(`INSERT INTO repository_blobs (repo_id, digest) SELECT id, $1 FROM repositories WHERE name = 'hf-hosted'`, d.String())
+	if err := f.reg.ConsumeHFStaged(f.t.Context(), "hf-hosted", actor, []model.Digest{d}); err != nil {
+		f.t.Fatal(err)
+	}
+	return d
+}
+
+func TestConsumeHFStaged_PromotesTheRangesAndKeepsTheChunkListOfTheConsumedXorb(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb whose knowledge is kept")
+	var staged []byte
+	f.consumeWithRanges("alice", "the rebuilt file", body)
+	if err := f.db.Pool().QueryRow(t.Context(), `SELECT chunk_index FROM hf_xorb_chunks WHERE xorb_hash = $1`, xorbHash(body)).Scan(&staged); err != nil {
+		t.Fatalf("no kept chunk list: %v", err)
+	}
+	if len(staged) == 0 {
+		t.Fatal("the kept chunk list is empty")
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE xorb_hash = $1 AND chunk_start = 0 AND chunk_end = 3 AND file_offset = 5`, xorbHash(body)); n != 1 {
+		t.Fatalf("%d promoted ranges, want 1", n)
+	}
+	if n := f.xorbRows("alice"); n != 0 {
+		t.Fatalf("the consumed xorb still has %d staged rows", n)
+	}
+	got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []string{xorbHash(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, ok := got[xorbHash(body)]
+	if !ok || !bytes.Equal(k.ChunkIndex, staged) || k.ChunkCount != 3 || len(k.Ranges) != 1 || k.Ranges[0].FileOffset != 5 || k.Ranges[0].ChunkEnd != 3 {
+		t.Fatalf("HFXorbKnowledge = %+v, want the xorb with its list and one range", got)
+	}
+}
+
+func TestHFXorbKnowledge_IsTheRepositorysForAnyActorAndNoOtherRepositorys(t *testing.T) {
+	f := newHFFixture(t)
+	if _, err := f.reg.CreateRepository(t.Context(), registry.CreateRepositoryParams{
+		Name: "hf-other", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("a xorb known to one repository")
+	f.consumeWithRanges("alice", "a file", body)
+	got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []string{xorbHash(body), "absent"})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("knowledge for the repository = %v, %v, want one xorb (the actor plays no part)", got, err)
+	}
+	if got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-other", []string{xorbHash(body)}); err != nil || len(got) != 0 {
+		t.Fatalf("knowledge for another repository = %v, %v, want none", got, err)
+	}
+}
+
+func TestHFXorbKnowledge_AnUnplacedBlobHidesItsRangesAndThePurgeRemovesThem(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb whose file is unplaced")
+	f.consumeWithRanges("alice", "a file", body)
+	f.exec(`DELETE FROM repository_blobs`)
+	if got, err := f.reg.HFXorbKnowledge(t.Context(), "hf-hosted", []string{xorbHash(body)}); err != nil || len(got) != 0 {
+		t.Fatalf("knowledge after unplacing = %v, %v, want none", got, err)
+	}
+	if got, err := f.reg.HFXorbKnowledgeCounts(t.Context(), "hf-hosted", []string{xorbHash(body)}); err != nil || len(got) != 0 {
+		t.Fatalf("counts after unplacing = %v, %v, want none", got, err)
+	}
+	n, err := f.reg.PurgeExpiredHFStaging(t.Context())
+	if err != nil || n != 2 {
+		t.Fatalf("PurgeExpiredHFStaging = %d, %v, want the range and the chunk list (2)", n, err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges`) + f.count(`SELECT count(*) FROM hf_xorb_chunks`); n != 0 {
+		t.Fatalf("%d knowledge rows remain after the purge", n)
+	}
+}
+
+func TestPurgeExpiredHFStaging_KeepsKnowledgeOfAPlacedBlob(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb whose file stays placed")
+	f.consumeWithRanges("alice", "a file", body)
+	if _, err := f.reg.PurgeExpiredHFStaging(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges`) + f.count(`SELECT count(*) FROM hf_xorb_chunks`); n != 2 {
+		t.Fatalf("%d knowledge rows remain, want 2", n)
+	}
+}
+
+func TestHFXorbKnowledgeCounts_ReturnsChunkCountsWithoutTheIndex(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a counted known xorb")
+	f.consumeWithRanges("alice", "a file", body)
+	got, err := f.reg.HFXorbKnowledgeCounts(t.Context(), "hf-hosted", []string{xorbHash(body), "absent"})
+	if err != nil || len(got) != 1 || got[xorbHash(body)] != 3 {
+		t.Fatalf("HFXorbKnowledgeCounts = %v, %v, want one count of 3", got, err)
+	}
+	if got, err := f.reg.HFXorbKnowledgeCounts(t.Context(), "hf-hosted", nil); err != nil || len(got) != 0 {
+		t.Fatalf("counts of no hashes = %v, %v, want none", got, err)
+	}
+}
+
+func TestLinkHFBlobXorbs_RecordsTheRangesOfARetrySkipAndRepeatsHarmlessly(t *testing.T) {
+	f := newHFFixture(t)
+	d, err := f.stageRebuilt("alice", "a file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges := []registry.HFFileRange{
+		{XorbHash: "a", ChunkStart: 0, ChunkEnd: 2, FileOffset: 0},
+		{XorbHash: "b", ChunkStart: 1, ChunkEnd: 4, FileOffset: 100},
+	}
+	exp := time.Now().Add(registry.HFStagedBlobTTL)
+	for range 2 {
+		if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}, ranges, exp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blob_ranges`); n != 2 {
+		t.Fatalf("%d staged ranges, want 2", n)
+	}
+}
+
+func TestStageHFRebuilt_RecordsRangesAndDroppingTheStagedBlobDropsThem(t *testing.T) {
+	f := newHFFixture(t)
+	if _, err := f.reg.StageHFRebuilt(t.Context(), registry.StageHFRebuiltParams{
+		Repo: "hf-hosted", Actor: "alice", Size: 4, Want: sha256Digest([]byte("file")), Body: strings.NewReader("file"),
+		Expires: time.Now().Add(time.Hour), Ranges: []registry.HFFileRange{{XorbHash: "a", ChunkStart: 0, ChunkEnd: 1, FileOffset: 0}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blob_ranges`); n != 1 {
+		t.Fatalf("%d staged ranges, want 1", n)
+	}
+	f.exec(`UPDATE hf_staged_blobs SET expires_at = now() - interval '1 minute'`)
+	if _, err := f.reg.PurgeExpiredHFStaging(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blob_ranges`); n != 0 {
+		t.Fatalf("%d staged ranges remain, want 0", n)
+	}
 }
