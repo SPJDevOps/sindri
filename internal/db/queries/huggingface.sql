@@ -184,10 +184,42 @@ SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index
 WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
   AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
 
--- name: DeleteHFStagedXorbs :exec
--- The commit consumed these: the files that reference them root the blobs now.
-DELETE FROM hf_staged_xorbs
+-- name: LeaseHFStagedXorbs :many
+-- Leases the unexpired xorbs of this scope for a shard rebuild, and lifts their
+-- expiry to cover the lease so the rows stay roots. Expired rows are skipped.
+UPDATE hf_staged_xorbs
+SET leased_until = sqlc.arg('until')::timestamptz,
+    expires_at   = GREATEST(expires_at, sqlc.arg('until')::timestamptz)
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY(sqlc.arg('hashes')::text[])
+RETURNING xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index;
+
+-- name: ReleaseHFStagedXorbs :exec
+UPDATE hf_staged_xorbs SET leased_until = NULL
 WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
+-- name: InsertHFBlobXorbs :exec
+-- Links a staged blob to the xorbs it was rebuilt from. The staged blob row must
+-- exist: the foreign key says so.
+INSERT INTO hf_staged_blob_xorbs (repo_id, actor, blob_digest, xorb_hash)
+SELECT $1, $2, $3, unnest(sqlc.arg('hashes')::text[])
+ON CONFLICT DO NOTHING;
+
+-- name: DeleteConsumedHFStagedXorbs :exec
+-- Run in the transaction that deletes the consumed staged blobs, before it, so
+-- the links are still there. Removes the xorbs those blobs were rebuilt from
+-- that no other staged blob of the scope still links and that no shard leases.
+DELETE FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND (x.leased_until IS NULL OR x.leased_until <= now())
+  AND EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND l.blob_digest = ANY(sqlc.arg('digests')::text[]))
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND NOT (l.blob_digest = ANY(sqlc.arg('digests')::text[])));
 
 -- name: DeleteExpiredHFStaging :one
 -- Rows only, never bytes: an expired row stops being a root, and the garbage

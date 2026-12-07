@@ -670,6 +670,60 @@ func TestGC_AStagedXorbIsARootUntilItsRowExpiresAndIsCollectedAfter(t *testing.T
 	}
 }
 
+func TestGC_ALeasedXorbIsKeptAndACollectedOneGoesAfterConsumption(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	if _, err := f.reg.CreateRepository(ctx, registry.CreateRepositoryParams{
+		Name: "hf", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatalf("CreateRepository: %v", err)
+	}
+	body := "a leased xorb"
+	if _, err := f.reg.StageHFXorb(ctx, registry.StageHFXorbParams{
+		Repo: "hf", Actor: "a", XorbHash: "leased", Size: int64(len(body)), Body: strings.NewReader(body),
+		Expires: time.Now().Add(time.Hour),
+		Verify: func(r io.Reader) (registry.HFXorbIndex, error) {
+			n, err := io.Copy(io.Discard, r)
+			return registry.HFXorbIndex{Hash: "leased", UncompressedSize: n, ChunkCount: 1, Index: []byte{1}}, err
+		},
+	}); err != nil {
+		t.Fatalf("StageHFXorb: %v", err)
+	}
+	var d string
+	if err := f.db.Pool().QueryRow(ctx, `SELECT blob_digest FROM hf_staged_xorbs WHERE xorb_hash = 'leased'`).Scan(&d); err != nil {
+		t.Fatal(err)
+	}
+	xorb, err := model.ParseDigest(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := "the rebuilt file"
+	fd, err := f.reg.StageHFRebuilt(ctx, registry.StageHFRebuiltParams{
+		Repo: "hf", Actor: "a", Size: int64(len(file)), Want: sha256Of([]byte(file)), Body: strings.NewReader(file),
+		XorbHashes: []string{"leased"}, Expires: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("StageHFRebuilt: %v", err)
+	}
+	if _, err := f.reg.LeaseHFXorbs(ctx, "hf", "a", []string{"leased"}, time.Now().Add(6*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	f.age()
+	f.assertNotCandidate("a leased staged xorb", xorb)
+	f.collect()
+	f.assertSurvives("a leased staged xorb", xorb)
+
+	if err := f.reg.ReleaseHFXorbs(ctx, "hf", "a", []string{"leased"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.ConsumeHFStaged(ctx, "hf", "a", []model.Digest{fd}); err != nil {
+		t.Fatal(err)
+	}
+	f.age()
+	f.collect()
+	f.assertCollected("a consumed staged xorb", xorb)
+}
+
 // --- Proxy content and placeholders ---------------------------------------
 
 func (f *fixture) proxyRepo() {

@@ -468,22 +468,226 @@ func TestStageHFXorb_ConcurrentUploadsOfOneHashInsertOnce(t *testing.T) {
 	}
 }
 
-func TestConsumeHFStagedXorbs_RemovesTheRowsOfThisScopeOnly(t *testing.T) {
+// stageRebuilt stages a file rebuilt from the given xorb hashes and returns its digest.
+func (f *evictFixture) stageRebuilt(actor string, content string, xorbs ...string) (model.Digest, error) {
+	f.t.Helper()
+	return f.reg.StageHFRebuilt(f.t.Context(), registry.StageHFRebuiltParams{
+		Repo: "hf-hosted", Actor: actor, Size: int64(len(content)), Want: sha256Digest([]byte(content)),
+		Body: strings.NewReader(content), XorbHashes: xorbs, Expires: time.Now().Add(time.Hour),
+	})
+}
+
+func (f *evictFixture) xorbRows(actor string) int {
+	f.t.Helper()
+	return f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE actor = $1`, actor)
+}
+
+func TestLeaseHFXorbs_ALeaseIsVisibleAndExtendsTheExpiry(t *testing.T) {
 	f := newHFFixture(t)
-	body := []byte("consumed")
+	body := []byte("a leased xorb")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(6 * time.Hour)
+	got, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body), "absent"}, until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[xorbHash(body)].Size != int64(len(body)) || got[xorbHash(body)].ChunkCount != 3 {
+		t.Fatalf("LeaseHFXorbs = %+v, want only the staged xorb", got)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE leased_until > now() + interval '5 hours' AND expires_at >= leased_until`); n != 1 {
+		t.Fatalf("%d rows leased with the expiry lifted, want 1", n)
+	}
+	if err := f.reg.ReleaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE leased_until IS NULL`); n != 1 {
+		t.Fatalf("%d rows unleased after release, want 1", n)
+	}
+}
+
+func TestLeaseHFXorbs_SkipsExpiredRowsAndOtherScopes(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("an expired xorb")
 	for _, actor := range []string{"alice", "bob"} {
 		if _, err := f.stageXorb("hf-hosted", actor, body, verifyAll); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := f.reg.ConsumeHFStagedXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}); err != nil {
+	f.exec(`UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 minute' WHERE actor = 'alice'`)
+	got, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("LeaseHFXorbs of an expired row = %v, %v, want nothing", got, err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE leased_until IS NOT NULL`); n != 0 {
+		t.Fatalf("%d rows leased, want 0 (expired and other-actor rows must not lease)", n)
+	}
+}
+
+func TestConsumeHFStaged_ReleasingTheLeaseThenConsumingDeletesAXorbOnlyThatBlobUsed(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb for one file")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE actor = 'bob'`); n != 1 {
-		t.Fatalf("bob has %d rows, want 1", n)
+	if _, err := f.stageXorb("hf-hosted", "bob", body, verifyAll); err != nil {
+		t.Fatal(err)
 	}
-	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE actor = 'alice'`); n != 0 {
-		t.Fatalf("alice has %d rows, want 0", n)
+	if _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	d, err := f.stageRebuilt("alice", "the rebuilt file", xorbHash(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.ReleaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.ConsumeHFStaged(t.Context(), "hf-hosted", "alice", []model.Digest{d}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.xorbRows("alice"); n != 0 {
+		t.Fatalf("alice has %d xorb rows, want 0", n)
+	}
+	if n := f.xorbRows("bob"); n != 1 {
+		t.Fatalf("bob has %d xorb rows, want 1", n)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blobs WHERE actor = 'alice'`) + f.count(`SELECT count(*) FROM hf_staged_blob_xorbs`); n != 0 {
+		t.Fatalf("%d staged blob or link rows remain", n)
+	}
+}
+
+func TestConsumeHFStaged_AXorbSharedWithAnotherStagedBlobSurvives(t *testing.T) {
+	f := newHFFixture(t)
+	shared, only := []byte("shared xorb"), []byte("only xorb")
+	for _, b := range [][]byte{shared, only} {
+		if _, err := f.stageXorb("hf-hosted", "alice", b, verifyAll); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d1, err := f.stageRebuilt("alice", "file one", xorbHash(shared), xorbHash(only))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.stageRebuilt("alice", "file two", xorbHash(shared)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.ConsumeHFStaged(t.Context(), "hf-hosted", "alice", []model.Digest{d1}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE xorb_hash = $1`, xorbHash(shared)); n != 1 {
+		t.Fatalf("the shared xorb has %d rows, want 1", n)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_xorbs WHERE xorb_hash = $1`, xorbHash(only)); n != 0 {
+		t.Fatalf("the unshared xorb has %d rows, want 0", n)
+	}
+}
+
+func TestConsumeHFStaged_ALeasedXorbSurvives(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb another shard leases")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	d, err := f.stageRebuilt("alice", "a file", xorbHash(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reg.LeaseHFXorbs(t.Context(), "hf-hosted", "alice", []string{xorbHash(body)}, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.ConsumeHFStaged(t.Context(), "hf-hosted", "alice", []model.Digest{d}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.xorbRows("alice"); n != 1 {
+		t.Fatalf("the leased xorb has %d rows, want 1", n)
+	}
+}
+
+func TestPurgeExpiredHFStaging_ExpiringAStagedBlobDropsItsLinks(t *testing.T) {
+	f := newHFFixture(t)
+	body := []byte("a xorb")
+	if _, err := f.stageXorb("hf-hosted", "alice", body, verifyAll); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.stageRebuilt("alice", "a file", xorbHash(body)); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blob_xorbs`); n != 1 {
+		t.Fatalf("%d links, want 1", n)
+	}
+	f.exec(`UPDATE hf_staged_blobs SET expires_at = now() - interval '1 minute'`)
+	if _, err := f.reg.PurgeExpiredHFStaging(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blob_xorbs`); n != 0 {
+		t.Fatalf("%d links remain after the staged blob expired", n)
+	}
+}
+
+func TestStageHFRebuilt_AWrongDigestOrSizeStagesNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		want model.Digest
+		size int64
+		is   error
+	}{
+		{"wrong digest", sha256Digest([]byte("something else")), int64(len("the bytes")), cas.ErrDigestMismatch},
+		{"wrong size", model.Digest{}, int64(len("the bytes")) + 1, cas.ErrSizeMismatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHFFixture(t)
+			_, err := f.reg.StageHFRebuilt(t.Context(), registry.StageHFRebuiltParams{
+				Repo: "hf-hosted", Actor: "alice", Size: tc.size, Want: tc.want, Body: strings.NewReader("the bytes"),
+				XorbHashes: []string{"x"}, Expires: time.Now().Add(time.Hour),
+			})
+			if !errors.Is(err, tc.is) || errors.Is(err, registry.ErrStagingStorage) {
+				t.Fatalf("StageHFRebuilt = %v, want %v as a content error", err, tc.is)
+			}
+			if n := f.count(`SELECT count(*) FROM hf_staged_blobs`) + f.count(`SELECT count(*) FROM hf_staged_blob_xorbs`); n != 0 {
+				t.Fatalf("%d rows staged after a refusal", n)
+			}
+		})
+	}
+}
+
+func TestLinkHFBlobXorbs_LinksAStagedBlobAndRefusesAnUnstagedOne(t *testing.T) {
+	f := newHFFixture(t)
+	d, err := f.stageRebuilt("alice", "a file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "alice", d, []string{"a", "b"}); err != nil {
+		t.Fatalf("linking twice: %v", err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_staged_blob_xorbs`); n != 2 {
+		t.Fatalf("%d links, want 2", n)
+	}
+	err = f.reg.LinkHFBlobXorbs(t.Context(), "hf-hosted", "bob", d, []string{"a"})
+	if !errors.Is(err, registry.ErrHFNotStaged) {
+		t.Fatalf("LinkHFBlobXorbs for another actor = %v, want ErrHFNotStaged", err)
+	}
+}
+
+func TestOpenHFBlobRange_ReadsTheRequestedBytes(t *testing.T) {
+	f := newHFFixture(t)
+	info, err := f.cas.PutBytes(t.Context(), []byte("0123456789"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := f.reg.OpenHFBlobRange(t.Context(), info.Digest, 3, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rc.Close() }()
+	got, err := io.ReadAll(rc)
+	if err != nil || string(got) != "3456" {
+		t.Fatalf("range = %q, %v, want 3456", got, err)
 	}
 }
 
@@ -582,4 +786,9 @@ func TestCreateHFRepoID_RefusesAProxyAnIDWithoutANamespaceAndAnotherProtocol(t *
 	if _, err := f.reg.CreateHFRepoID(t.Context(), "no-such", model.HFModels, "acme/x"); !errors.Is(err, registry.ErrNotFound) {
 		t.Errorf("a missing repository = %v, want ErrNotFound", err)
 	}
+}
+
+func sha256Digest(b []byte) model.Digest {
+	sum := sha256.Sum256(b)
+	return model.NewDigest(model.AlgorithmSHA256, sum[:])
 }

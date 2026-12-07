@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/spj/sindri/internal/cas"
 	"github.com/spj/sindri/internal/db"
@@ -538,7 +539,10 @@ func (r *Registry) BlobSize(ctx context.Context, digest model.Digest) (int64, bo
 }
 
 // ConsumeHFStaged removes the staging rows a commit has placed. The files rows
-// root the blobs now.
+// root the blobs now. In the same transaction it releases the xorbs those
+// blobs were rebuilt from, unless another staged blob of the scope still links
+// one or a shard still leases it. The xorb rows go first, while the links that
+// name them exist; deleting the staged blobs then drops the links by cascade.
 func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, digests []model.Digest) error {
 	if len(digests) == 0 {
 		return nil
@@ -551,8 +555,20 @@ func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, 
 	for i, d := range digests {
 		ds[i] = d.String()
 	}
-	if err := r.q.DeleteHFStagedBlobs(ctx, db.DeleteHFStagedBlobsParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning to consume staged uploads: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	if err := q.DeleteConsumedHFStagedXorbs(ctx, db.DeleteConsumedHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
+		return fmt.Errorf("consuming staged xorbs: %w", err)
+	}
+	if err := q.DeleteHFStagedBlobs(ctx, db.DeleteHFStagedBlobsParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
 		return fmt.Errorf("consuming staged blobs: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing the consumption of staged uploads: %w", err)
 	}
 	return nil
 }
@@ -741,9 +757,37 @@ func (r *Registry) HFXorbsStaged(ctx context.Context, repoName, actor string, ha
 	return out, nil
 }
 
-// ConsumeHFStagedXorbs removes the staging rows a commit has used. The commit's
-// own rows root the blobs now.
-func (r *Registry) ConsumeHFStagedXorbs(ctx context.Context, repoName, actor string, hashes []string) error {
+// LeaseHFXorbs leases the xorbs this actor staged for this repository that
+// have not expired, until the given time, and lifts their expiry to at least
+// that time so they stay garbage-collection roots. It returns only the rows now
+// leased: a hash absent from the map is not staged, or lapsed. A leased row is
+// never consumed by a commit.
+func (r *Registry) LeaseHFXorbs(ctx context.Context, repoName, actor string, hashes []string, until time.Time) (map[string]HFStagedXorb, error) {
+	out := map[string]HFStagedXorb{}
+	if len(hashes) == 0 {
+		return out, nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.q.LeaseHFStagedXorbs(ctx, db.LeaseHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Until: until, Hashes: hashes})
+	if err != nil {
+		return nil, fmt.Errorf("leasing staged xorbs: %w", err)
+	}
+	for _, row := range rows {
+		d, err := model.ParseDigest(row.BlobDigest)
+		if err != nil {
+			return nil, fmt.Errorf("stored digest %q: %w", row.BlobDigest, err)
+		}
+		out[row.XorbHash] = HFStagedXorb{BlobDigest: d, Size: row.Size, UncompressedSize: row.UncompressedSize, ChunkCount: int(row.ChunkCount), Index: row.ChunkIndex}
+	}
+	return out, nil
+}
+
+// ReleaseHFXorbs ends the lease LeaseHFXorbs took. The expiry it lifted stays,
+// so a released xorb waits for its commit as any staged one does.
+func (r *Registry) ReleaseHFXorbs(ctx context.Context, repoName, actor string, hashes []string) error {
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -751,8 +795,104 @@ func (r *Registry) ConsumeHFStagedXorbs(ctx context.Context, repoName, actor str
 	if err != nil {
 		return err
 	}
-	if err := r.q.DeleteHFStagedXorbs(ctx, db.DeleteHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Hashes: hashes}); err != nil {
-		return fmt.Errorf("consuming staged xorbs: %w", err)
+	if err := r.q.ReleaseHFStagedXorbs(ctx, db.ReleaseHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Hashes: hashes}); err != nil {
+		return fmt.Errorf("releasing staged xorbs: %w", err)
+	}
+	return nil
+}
+
+// OpenHFBlobRange reads n bytes of a blob from off, through the CAS. It does
+// no placement check, which is safe only for its one caller: the adapter's
+// rebuild, which passes digests from rows LeaseHFXorbs returned for the
+// caller's own scope. It is not an HTTP surface and nothing else may use it.
+func (r *Registry) OpenHFBlobRange(ctx context.Context, digest model.Digest, off, n int64) (io.ReadCloser, error) {
+	rc, err := r.cas.GetRange(ctx, digest, off, n)
+	if err != nil {
+		return nil, fmt.Errorf("reading %d bytes of %s at %d: %w", n, digest, off, err)
+	}
+	return rc, nil
+}
+
+// StageHFRebuiltParams describes a file the adapter rebuilt from staged xorbs.
+type StageHFRebuiltParams struct {
+	Repo  string
+	Actor string
+	// Size is the file's length. Want is its sha256, or the zero digest when the
+	// shard carried none, in which case only the size is checked.
+	Size int64
+	Want model.Digest
+	Body io.Reader
+	// XorbHashes are the xorbs the file was rebuilt from.
+	XorbHashes []string
+	// Expires is when the staging lapses if no commit consumes it.
+	Expires time.Time
+}
+
+// StageHFRebuilt streams a rebuilt file through the CAS, checking its size and
+// sha256, and records it as a staged blob together with its xorb links in one
+// transaction. It returns the file's digest. A wrong size or digest is
+// cas.ErrSizeMismatch or cas.ErrDigestMismatch and stages nothing; any other
+// failure of the store is marked ErrStagingStorage. Staging places nothing:
+// only an authorized commit does (I2).
+func (r *Registry) StageHFRebuilt(ctx context.Context, p StageHFRebuiltParams) (model.Digest, error) {
+	repo, err := r.hostedHFRepo(ctx, p.Repo)
+	if err != nil {
+		return model.Digest{}, err
+	}
+	info, err := r.putVerified(ctx, p.Body, p.Want, p.Size)
+	if err != nil {
+		if errors.Is(err, cas.ErrDigestMismatch) || errors.Is(err, cas.ErrSizeMismatch) {
+			return model.Digest{}, fmt.Errorf("staging a rebuilt file: %w", err)
+		}
+		return model.Digest{}, fmt.Errorf("%w: staging a rebuilt file: %w", ErrStagingStorage, err)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return model.Digest{}, fmt.Errorf("beginning to stage %s: %w", info.Digest, err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := r.q.WithTx(tx)
+	if err := q.UpsertHFStagedBlob(ctx, db.UpsertHFStagedBlobParams{
+		RepoID: repo.ID, BlobDigest: info.Digest.String(), Size: info.Size, Actor: p.Actor, ExpiresAt: p.Expires,
+	}); err != nil {
+		return model.Digest{}, fmt.Errorf("recording the staged blob %s: %w", info.Digest, err)
+	}
+	if len(p.XorbHashes) > 0 {
+		if err := q.InsertHFBlobXorbs(ctx, db.InsertHFBlobXorbsParams{RepoID: repo.ID, Actor: p.Actor, BlobDigest: info.Digest.String(), Hashes: p.XorbHashes}); err != nil {
+			return model.Digest{}, fmt.Errorf("linking %s to its xorbs: %w", info.Digest, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Digest{}, fmt.Errorf("committing the staged blob %s: %w", info.Digest, err)
+	}
+	return info.Digest, nil
+}
+
+// LinkHFBlobXorbs records that a blob this actor already staged was built from
+// these xorbs. It serves a shard retry, which skips the rebuild when the file
+// is staged, and writes links only: if the staged blob row does not exist or
+// has expired it fails with ErrHFNotStaged and writes nothing.
+func (r *Registry) LinkHFBlobXorbs(ctx context.Context, repoName, actor string, blob model.Digest, xorbHashes []string) error {
+	if len(xorbHashes) == 0 {
+		return nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return err
+	}
+	if _, staged, err := r.HFBlobStaged(ctx, repoName, actor, blob); err != nil {
+		return err
+	} else if !staged {
+		return fmt.Errorf("%w: %s", ErrHFNotStaged, blob)
+	}
+	if err := r.q.InsertHFBlobXorbs(ctx, db.InsertHFBlobXorbsParams{RepoID: repo.ID, Actor: actor, BlobDigest: blob.String(), Hashes: xorbHashes}); err != nil {
+		// The staged row can vanish between the check and the insert; the foreign
+		// key then refuses the link.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return fmt.Errorf("%w: %s", ErrHFNotStaged, blob)
+		}
+		return fmt.Errorf("linking %s to its xorbs: %w", blob, err)
 	}
 	return nil
 }

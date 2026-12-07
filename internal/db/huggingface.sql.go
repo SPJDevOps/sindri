@@ -13,6 +13,34 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteConsumedHFStagedXorbs = `-- name: DeleteConsumedHFStagedXorbs :exec
+DELETE FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND (x.leased_until IS NULL OR x.leased_until <= now())
+  AND EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND l.blob_digest = ANY($3::text[]))
+  AND NOT EXISTS (
+      SELECT 1 FROM hf_staged_blob_xorbs l
+      WHERE l.repo_id = x.repo_id AND l.actor = x.actor AND l.xorb_hash = x.xorb_hash
+        AND NOT (l.blob_digest = ANY($3::text[])))
+`
+
+type DeleteConsumedHFStagedXorbsParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	Digests []string  `json:"digests"`
+}
+
+// Run in the transaction that deletes the consumed staged blobs, before it, so
+// the links are still there. Removes the xorbs those blobs were rebuilt from
+// that no other staged blob of the scope still links and that no shard leases.
+func (q *Queries) DeleteConsumedHFStagedXorbs(ctx context.Context, arg DeleteConsumedHFStagedXorbsParams) error {
+	_, err := q.db.Exec(ctx, deleteConsumedHFStagedXorbs, arg.RepoID, arg.Actor, arg.Digests)
+	return err
+}
+
 const deleteExpiredHFStaging = `-- name: DeleteExpiredHFStaging :one
 WITH blobs_gone AS (
     DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
@@ -82,23 +110,6 @@ type DeleteHFStagedPartsParams struct {
 
 func (q *Queries) DeleteHFStagedParts(ctx context.Context, arg DeleteHFStagedPartsParams) error {
 	_, err := q.db.Exec(ctx, deleteHFStagedParts, arg.RepoID, arg.Actor, arg.Oid)
-	return err
-}
-
-const deleteHFStagedXorbs = `-- name: DeleteHFStagedXorbs :exec
-DELETE FROM hf_staged_xorbs
-WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY($3::text[])
-`
-
-type DeleteHFStagedXorbsParams struct {
-	RepoID uuid.UUID `json:"repo_id"`
-	Actor  string    `json:"actor"`
-	Hashes []string  `json:"hashes"`
-}
-
-// The commit consumed these: the files that reference them root the blobs now.
-func (q *Queries) DeleteHFStagedXorbs(ctx context.Context, arg DeleteHFStagedXorbsParams) error {
-	_, err := q.db.Exec(ctx, deleteHFStagedXorbs, arg.RepoID, arg.Actor, arg.Hashes)
 	return err
 }
 
@@ -328,6 +339,31 @@ func (q *Queries) HFPackageHasLedgerHistory(ctx context.Context, packageID uuid.
 	return has_history, err
 }
 
+const insertHFBlobXorbs = `-- name: InsertHFBlobXorbs :exec
+INSERT INTO hf_staged_blob_xorbs (repo_id, actor, blob_digest, xorb_hash)
+SELECT $1, $2, $3, unnest($4::text[])
+ON CONFLICT DO NOTHING
+`
+
+type InsertHFBlobXorbsParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Actor      string    `json:"actor"`
+	BlobDigest string    `json:"blob_digest"`
+	Hashes     []string  `json:"hashes"`
+}
+
+// Links a staged blob to the xorbs it was rebuilt from. The staged blob row must
+// exist: the foreign key says so.
+func (q *Queries) InsertHFBlobXorbs(ctx context.Context, arg InsertHFBlobXorbsParams) error {
+	_, err := q.db.Exec(ctx, insertHFBlobXorbs,
+		arg.RepoID,
+		arg.Actor,
+		arg.BlobDigest,
+		arg.Hashes,
+	)
+	return err
+}
+
 const insertHFRefEvent = `-- name: InsertHFRefEvent :exec
 INSERT INTO hf_ref_events (repository, package, ref, kind, from_commit, to_commit, actor, message)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -418,6 +454,65 @@ func (q *Queries) LatestHFRevisionDoc(ctx context.Context, arg LatestHFRevisionD
 	var blob_digest pgtype.Text
 	err := row.Scan(&blob_digest)
 	return blob_digest, err
+}
+
+const leaseHFStagedXorbs = `-- name: LeaseHFStagedXorbs :many
+UPDATE hf_staged_xorbs
+SET leased_until = $3::timestamptz,
+    expires_at   = GREATEST(expires_at, $3::timestamptz)
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY($4::text[])
+RETURNING xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index
+`
+
+type LeaseHFStagedXorbsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Until  time.Time `json:"until"`
+	Hashes []string  `json:"hashes"`
+}
+
+type LeaseHFStagedXorbsRow struct {
+	XorbHash         string `json:"xorb_hash"`
+	BlobDigest       string `json:"blob_digest"`
+	Size             int64  `json:"size"`
+	UncompressedSize int64  `json:"uncompressed_size"`
+	ChunkCount       int32  `json:"chunk_count"`
+	ChunkIndex       []byte `json:"chunk_index"`
+}
+
+// Leases the unexpired xorbs of this scope for a shard rebuild, and lifts their
+// expiry to cover the lease so the rows stay roots. Expired rows are skipped.
+func (q *Queries) LeaseHFStagedXorbs(ctx context.Context, arg LeaseHFStagedXorbsParams) ([]LeaseHFStagedXorbsRow, error) {
+	rows, err := q.db.Query(ctx, leaseHFStagedXorbs,
+		arg.RepoID,
+		arg.Actor,
+		arg.Until,
+		arg.Hashes,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LeaseHFStagedXorbsRow{}
+	for rows.Next() {
+		var i LeaseHFStagedXorbsRow
+		if err := rows.Scan(
+			&i.XorbHash,
+			&i.BlobDigest,
+			&i.Size,
+			&i.UncompressedSize,
+			&i.ChunkCount,
+			&i.ChunkIndex,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listHFCommitFiles = `-- name: ListHFCommitFiles :many
@@ -800,6 +895,22 @@ func (q *Queries) LockHFStagedXorb(ctx context.Context, arg LockHFStagedXorbPara
 	var expired bool
 	err := row.Scan(&expired)
 	return expired, err
+}
+
+const releaseHFStagedXorbs = `-- name: ReleaseHFStagedXorbs :exec
+UPDATE hf_staged_xorbs SET leased_until = NULL
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY($3::text[])
+`
+
+type ReleaseHFStagedXorbsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Actor  string    `json:"actor"`
+	Hashes []string  `json:"hashes"`
+}
+
+func (q *Queries) ReleaseHFStagedXorbs(ctx context.Context, arg ReleaseHFStagedXorbsParams) error {
+	_, err := q.db.Exec(ctx, releaseHFStagedXorbs, arg.RepoID, arg.Actor, arg.Hashes)
+	return err
 }
 
 const setVersionManifest = `-- name: SetVersionManifest :exec
