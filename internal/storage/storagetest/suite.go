@@ -69,6 +69,7 @@ func RunSuite(t *testing.T, newStore NewStoreFunc, opts ...Option) {
 		{"DeleteRemovesBlobAndIsIdempotent", testDelete},
 		{"StagedUploadCommitsUnderItsDigest", testStagedUploadCommit},
 		{"AppendReturnsARunningOffset", testAppendOffsets},
+		{"AppendWrapsTheSourceReaderError", testAppendWrapsReaderError},
 		{"AbortedUploadLeavesNothingBehind", testAbortUpload},
 		{"UnknownUploadIsErrUploadNotFound", testUnknownUpload},
 		{"ConcurrentPutsOfOneDigestAllSucceed", testConcurrentPut},
@@ -333,6 +334,40 @@ func testAppendOffsets(t *testing.T, s storage.BlobStore) {
 		if got != want {
 			t.Fatalf("Append(%q) offset = %d, want %d", chunk, got, want)
 		}
+	}
+}
+
+// failingReader yields data and then fails with err.
+type failingReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// testAppendWrapsReaderError pins that a failing source reader surfaces as an
+// error the caller can match with errors.Is: the Hugging Face adapter tells a
+// client that stalled apart from a storage failure by it.
+func testAppendWrapsReaderError(t *testing.T, s storage.BlobStore) {
+	ctx := t.Context()
+	readerErr := errors.New("source reader failed")
+
+	id, err := s.CreateUpload(ctx)
+	if err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+	t.Cleanup(func() { _ = s.AbortUpload(context.WithoutCancel(ctx), id) })
+
+	_, err = s.Append(ctx, id, &failingReader{data: []byte("partial"), err: readerErr})
+	if !errors.Is(err, readerErr) {
+		t.Fatalf("Append with a failing reader = %v, want an error wrapping the reader's", err)
 	}
 }
 
