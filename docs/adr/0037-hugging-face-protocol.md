@@ -1160,9 +1160,17 @@ work). Consume at commit, as decided above, breaks a client that trusts its own 
   - `hf_staged_blob_ranges`: written by `StageHFRebuilt` when a rebuild places each term (xorb,
     chunk range, file offset), keyed to the staged blob and dropped with it by cascade.
   - `hf_xorb_ranges`: where `ConsumeHFStaged` promotes those ranges, in its transaction, for the
-    blobs the commit placed. The promotion skips a range that a still-placed range of the same
-    xorb already covers. `CopyHFStagedXorbChunks` copies the chunk lists in the same
-    transaction, before the xorb rows are deleted.
+    blobs the commit placed. The promotion skips nothing a placed range already covers: xet-core
+    fragments a new xorb into many short terms, and an older file can be deleted later, so the
+    newer file's range is what keeps that knowledge. Identical (xorb, chunks, blob, offset) rows
+    are one, by the primary key. A hostile writer could still grow one xorb's rows without
+    bound, so the promotion adds nothing to a xorb that already has
+    `maxPromotedRangesPerXorb` (4096) ranges in the repository. `CopyHFStagedXorbChunks` copies
+    the chunk lists in the same transaction, before the xorb rows are deleted, and on a list
+    that is already kept it refreshes `created_at` (see the purge below).
+  - The consume runs **detached** from the request (`context.WithoutCancel`, 30 s timeout),
+    because it now carries knowledge: a client that disconnects after the commit must not lose
+    it. A failure is still only logged, and the rows expire.
 - **Decision 4, repository scope, not actor scope.** Knowledge is keyed by repository. A xorb
   hash is content, and the file it went into is now repository content, readable by anyone who
   may read the repository (`auth.Authorize` has already run). The same hash in another
@@ -1183,14 +1191,24 @@ work). Consume at commit, as decided above, breaks a client that trusts its own 
   index, and the file's sha256 is computed by Sindri. The staged layout of a known xorb is
   synthetic (every chunk stored), only so the plan and `CheckLayout` accept it; reads go to the
   ranges, never to those offsets.
-- **Decision 4, bounds.** `HFXorbKnowledge` returns at most 16 ranges per xorb, the widest
-  first and then the newest, because every later upload that reuses a xorb can add ranges.
-  `checkShardWork` counts a known xorb's chunks (`HFXorbKnowledgeCounts`, no index read) toward
+- **Decision 4, bounds.** `HFXorbKnowledge` reads **per term**, not per xorb. The handler passes
+  the (xorb, chunk start, chunk end) of every term that names a known xorb, and for each the
+  query returns the placed ranges that intersect it, at most `end - start` of them (a minimum
+  cover never needs more), the widest overlap first and then the newest, through `unnest` over
+  arrays and a `LATERAL` subquery. A first design capped a xorb at its 16 widest ranges; sparse
+  edits give one xorb hundreds of short ranges, and the cap dropped the ones a later term
+  needed. The rows returned are bounded by the chunks the terms span, and `checkShardWork`
+  refuses (413) a shard whose distinct known terms span more than `maxShardIndexChunks`, so the
+  read is bounded by the same cap. The adapter merges the ranges of all terms of a xorb into
+  one set that `cover` and the reader use. After the lists are fetched, `addKnown` re-sums the
+  chunks of every staged and known xorb against the cap and refuses with 413 if they exceed it,
+  which closes the race between counting and fetching. `checkShardWork` counts a known xorb's chunks (`HFXorbKnowledgeCounts`, no index read) toward
   `MaxShardChunks` like a staged one, so reusing a cache costs what uploading it would. A xorb
   that is staged by this actor wins over the kept knowledge: one source per xorb.
 - **Decision 4, defence against poisoned knowledge.**
   - *A retry-skip records no ranges.* When a shard is retried and its file is already staged
-    with the same size, `LinkHFBlobXorbs` runs with `nil` ranges. That path rests on a sha256
+    with the same size, `LinkHFBlobXorbs` runs. It **takes no ranges parameter**, so the
+    defence lives in the API and not in a caller passing `nil`. That path rests on a sha256
     claim and never read the terms against the bytes. A range is repository knowledge once the
     file is placed, so only a rebuild Sindri itself produced from the terms may say where they
     landed; otherwise a client could stage a file, claim the terms in a shard, and teach the
@@ -1210,7 +1228,11 @@ work). Consume at commit, as decided above, breaks a client that trusts its own 
   rows. A blob the collector takes is unplaced, so its ranges were already dead. Ranges root
   nothing: no GC mark query reads them, so knowledge never keeps a blob alive. `DeleteExpiredHFStaging` also
   drops ranges whose blob is no longer placed and then chunk lists with no placed range, so
-  the tables do not outgrow the files.
+  the tables do not outgrow the files. A chunk list goes only when it is also **more than an
+  hour old**. A consume promotes ranges and keeps the list in one transaction, but the
+  purge's statements share one snapshot that can predate that commit and see a list with no
+  range yet. The copy refreshes `created_at` on conflict, so a list a consume just used is
+  never old enough for an older snapshot to take.
 - **Decision 4, rollback.** A binary from before migration 00027 does not read the new tables
   but also does not know to delete ranges before a blob. Its collector fails the foreign key on
   a blob that has ranges and skips it, so such blobs **leak until the next upgrade**, with no
@@ -1232,8 +1254,9 @@ work). Consume at commit, as decided above, breaks a client that trusts its own 
     lease), since nothing was placed to rebuild from;
   - a term naming a xorb whose placed file was later deleted (or marked gone upstream), since
     the view no longer lists it;
-  - a term whose chunks are covered only by ranges outside the 16 widest, or are not covered
-    by any range at all (a partial overlap that none of the earlier files holds).
+  - a term whose chunks are not covered by the placed ranges that intersect it (a partial
+    overlap that none of the earlier files holds). Chunks held by ranges of two different files
+    are covered.
   The 400 is decided at the edge, before any rebuild, from the staged and kept knowledge
   together (`knownXorb.covers`). A placed file that turns out to disagree with its kept list
   during the rebuild is different: it is Sindri's fault, and a `500`.
