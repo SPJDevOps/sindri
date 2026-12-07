@@ -143,9 +143,9 @@ func TestParseShard_RefusesMalformed(t *testing.T) {
 		{"TruncatedInsideVerification", good[:0xa0]},
 		{"TruncatedInsideMetadataExtension", good[:0xd0]},
 		{"MissingFileBookend", good[:0xf0]},
-		{"missing CAS info", good[:0x120]},
-		{"truncated inside CAS chunks", good[:0x120+48+100]},
-		{"missing CAS bookend", good[:len(good)-48]},
+		{"MissingCASInfo", good[:0x120]},
+		{"TruncatedInsideCASChunks", good[:0x120+48+100]},
+		{"MissingCASBookend", good[:len(good)-48]},
 		{"TruncatedBookend", good[:len(good)-1]},
 		{"FlippedTag", mutate(func(b []byte) []byte { b[3] ^= 0xff; return b })},
 		{"WrongVersion", mutate(func(b []byte) []byte { b[32] = 3; return b })},
@@ -153,7 +153,7 @@ func TestParseShard_RefusesMalformed(t *testing.T) {
 		{"HugeFooterSize", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint64(b[40:], 1<<40); return b })},
 		{"InflatedTermCount", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 0xffffffff); return b })},
 		{"TermCountPastTheInput", mutate(func(b []byte) []byte { binary.LittleEndian.PutUint32(b[0x30+36:], 1000); return b })},
-		{"CAS chunk count past the input", mutate(func(b []byte) []byte {
+		{"CASChunkCountPastTheInput", mutate(func(b []byte) []byte {
 			binary.LittleEndian.PutUint32(b[0x120+36:], MaxXorbChunks)
 			return b
 		})},
@@ -168,7 +168,7 @@ func TestParseShard_RefusesMalformed(t *testing.T) {
 			return b
 		})},
 		{"TrailingByte", append(bytes.Clone(good), 0)},
-		{"trailing footer-sized bytes", append(bytes.Clone(good), make([]byte, 200)...)},
+		{"TrailingFooterSizedBytes", append(bytes.Clone(good), make([]byte, 200)...)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

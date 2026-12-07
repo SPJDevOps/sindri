@@ -62,8 +62,9 @@ type CASInfo struct {
 	// NumBytesInXorb is num_bytes_in_xorb: the xorb's uncompressed size as the
 	// client wrote it. Nothing in parsing checks it against the chunks.
 	NumBytesInXorb uint32
-	// NumBytesOnDisk is num_bytes_on_disk: the xorb's serialized body size as
-	// the client wrote it. Unchecked here too.
+	// NumBytesOnDisk is num_bytes_on_disk. Clients always write 0 here
+	// (xet-core XorbChunkSequenceHeader::new), so it carries no information:
+	// never compare it with a staged size. Unchecked here.
 	NumBytesOnDisk uint32
 }
 
