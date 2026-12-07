@@ -121,7 +121,9 @@ func TestHFXetUpload_RefusesABadToken(t *testing.T) {
 		{"ExpiredToken", expired},
 		{"OIDCBearerInsteadOfAXetToken", writerToken},
 		{"AdminBearerInsteadOfAXetToken", adminToken},
-		{"TamperedSignature", fresh[:len(fresh)-1] + flip(fresh[len(fresh)-1])},
+		// Not the last character: an unpadded base64 signature leaves its final
+		// character's low bits unused, so changing only those decodes to the same bytes.
+		{"TamperedSignature", fresh[:len(fresh)-2] + flip(fresh[len(fresh)-2]) + fresh[len(fresh)-1:]},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
