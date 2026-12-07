@@ -5,6 +5,8 @@ package huggingface
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -559,4 +561,177 @@ func TestHFXetShard_ARefusedFileDecidesWhatHappensToItsNeighbours(t *testing.T) 
 			t.Errorf("the retry read %d ranges, want only the second file's 1 term", got)
 		}
 	})
+}
+
+// consumed uploads and commits two files, one from xorb a and one from xorb b,
+// so the commits consume both and the repository keeps what it knows of them.
+// It returns the placed contents.
+func (e shardEnv) consumed() (fromA, fromB []byte) {
+	e.f.t.Helper()
+	files := []struct {
+		path string
+		sp   span
+	}{{"a.bin", span{e.a, 0, 3}}, {"b.bin", span{e.b, 0, 2}}}
+	var contents [][]byte
+	for _, fl := range files {
+		file, content := newTestFile(fl.sp)
+		e.f.wantStatus(e.f.postShard(e.token, hostedRepo, 1, e.shard(file)), http.StatusOK)
+		body := commitBody("add", "", []commitFile{{path: fl.path, lfs: content}})
+		e.f.wantCommit(e.f.commitRoute(writerToken, hostedRepo, "acme/widget", "main", body))
+		contents = append(contents, content)
+	}
+	if n := e.f.staged(); n != 0 {
+		e.f.t.Fatalf("staged xorbs after the commits = %d, want 0", n)
+	}
+	return contents[0], contents[1]
+}
+
+// reuse is a shard of a file that reuses what consumed placed, as a client does
+// from its local xorb cache, plus a new xorb z for the rest.
+func (e shardEnv) reuse(t *testing.T, token string, version int, withNew bool) (response, []byte) {
+	t.Helper()
+	spans := []span{{e.a, 1, 3}, {e.b, 0, 1}, {e.a, 0, 2}}
+	xorbs := []xet.CASInfo{casInfoOf(e.a), casInfoOf(e.b)}
+	if withNew {
+		z := newTestXorb(t, chunkOf(900, 6), chunkOf(400, 7))
+		e.f.postXorb(token, hostedRepo, z)
+		spans = append(spans, span{z, 0, 2}, span{e.b, 1, 2})
+		xorbs = append(xorbs, casInfoOf(z))
+	}
+	file, content := newTestFile(spans...)
+	return e.f.postShard(token, hostedRepo, version, writeShard([]xet.FileInfo{file}, xorbs)), content
+}
+
+func (e shardEnv) wantReuseCommits(t *testing.T, token string, content []byte, path string) {
+	t.Helper()
+	body := commitBody("add", "", []commitFile{{path: path, lfs: content}})
+	e.f.wantCommit(e.f.commitRoute(token, hostedRepo, "acme/widget", "main", body))
+	got := e.f.get("/huggingface/" + hostedRepo + "/acme/widget/resolve/main/" + path)
+	e.f.wantStatus(got, http.StatusOK)
+	if !bytes.Equal(got.body, content) {
+		t.Errorf("downloaded %d bytes, want %d, and they differ", len(got.body), len(content))
+	}
+}
+
+func TestHFXetShard_ASecondUploadReusesXorbsAnEarlierCommitConsumed(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		for _, withNew := range []bool{false, true} {
+			name := map[int]string{1: "V1", 2: "V2"}[version] + map[bool]string{false: "KnownOnly", true: "WithANewXorb"}[withNew]
+			t.Run(name, func(t *testing.T) {
+				e := newShardEnv(t)
+				e.consumed()
+				r, content := e.reuse(t, e.token, version, withNew)
+				e.f.wantStatus(r, http.StatusOK)
+				if version == 2 {
+					ev := events(t, r)
+					if last := ev[len(ev)-1]; last["type"] != "result" {
+						t.Fatalf("events = %s", r.body)
+					}
+				}
+				// The reuse recorded where its terms landed, so a third upload can
+				// reuse them in turn.
+				e.wantReuseCommits(t, writerToken, content, "reused.bin")
+			})
+		}
+	}
+}
+
+func TestHFXetShard_AnotherActorInTheSameRepositoryReusesTheSameXorbs(t *testing.T) {
+	e := newShardEnv(t)
+	e.consumed()
+	token := e.f.xetToken(adminToken, hostedRepo)
+	r, content := e.reuse(t, token, 1, true)
+	e.f.wantStatus(r, http.StatusOK)
+	e.wantReuseCommits(t, adminToken, content, "reused.bin")
+}
+
+func TestHFXetShard_AnotherRepositoryCannotReuseXorbsPlacedElsewhere(t *testing.T) {
+	e := newShardEnv(t)
+	e.consumed()
+	e.f.createID(otherToken, otherRepo, "acme/widget")
+	token := e.f.xetToken(otherToken, otherRepo)
+	file, _ := newTestFile(span{e.a, 0, 3})
+	r := e.f.do(token, http.MethodPost, casShardPath(otherRepo, 1), e.shard(file))
+	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "HF_XET_CACHE") {
+		t.Fatalf("a shard naming another repository's xorb = %d %s, want 400 with the cache hint", r.status, r.body)
+	}
+	e.f.wantNothingStaged()
+}
+
+func TestHFXetShard_RefusesAKnownXorbOnceItsFilesAreNoLongerPlaced(t *testing.T) {
+	e := newShardEnv(t)
+	fromA, _ := e.consumed()
+	// A xorb is known through a file placed here. Take a.bin out of the
+	// repository and what the repository knew of xorb a goes with it.
+	sum := sha256.Sum256(fromA)
+	e.f.exec(`DELETE FROM files WHERE blob_digest = $1`, "sha256:"+hex.EncodeToString(sum[:]))
+	file, _ := newTestFile(span{e.a, 0, 3})
+	r := e.f.postShard(e.token, hostedRepo, 1, e.shard(file))
+	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "HF_XET_CACHE") {
+		t.Fatalf("a shard naming an unplaced xorb = %d %s, want 400 with the cache hint", r.status, r.body)
+	}
+	e.f.wantNothingStaged()
+}
+
+func TestHFXetShard_RefusesATermNoPlacedRangeHolds(t *testing.T) {
+	e := newShardEnv(t)
+	e.consumed()
+	// Only a's chunks 0-2 were placed (a.bin used them all); narrow the range
+	// to chunk 0 and a term over chunk 1 has nothing to be read from.
+	e.f.exec(`UPDATE hf_xorb_ranges SET chunk_end = 1 WHERE xorb_hash = $1`, e.a.hash().String())
+	file, _ := newTestFile(span{e.a, 0, 2})
+	r := e.f.postShard(e.token, hostedRepo, 1, e.shard(file))
+	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "HF_XET_CACHE") {
+		t.Fatalf("a shard over uncovered chunks = %d %s, want 400 with the cache hint", r.status, r.body)
+	}
+	e.f.wantNothingStaged()
+}
+
+func TestHFXetShard_KnowledgeThatDisagreesWithPlacedBytesIsA500AndStagesNothing(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(map[int]string{1: "V1", 2: "V2"}[version], func(t *testing.T) {
+			e := newShardEnv(t)
+			e.consumed()
+			// Shift a's range 700 bytes into its 8700-byte file: the read stays inside
+			// the file and returns the wrong bytes, which fail at the hash.
+			e.f.exec(`UPDATE hf_xorb_ranges SET file_offset = 700 WHERE xorb_hash = $1`, e.a.hash().String())
+			file, _ := newTestFile(span{e.a, 0, 2})
+			r := e.f.postShard(e.token, hostedRepo, version, e.shard(file))
+			if version == 1 {
+				if r.status != http.StatusInternalServerError {
+					t.Fatalf("= %d %s, want 500", r.status, r.body)
+				}
+			} else {
+				ev := events(t, r)
+				last := ev[len(ev)-1]
+				if last["type"] != "error" || last["retryable"] != true {
+					t.Fatalf("events = %s, want a retryable error", r.body)
+				}
+			}
+			e.f.wantNothingStaged()
+		})
+	}
+}
+
+func TestHFXetShard_TheWorkCapsCountKnownXorbs(t *testing.T) {
+	tests := []struct {
+		name string
+		opts fixtureOptions
+	}{
+		{"MoreTermXorbsThanTheCap", fixtureOptions{maxXorbs: 1}},
+		// Xorb a holds 3 chunks and b 2; each is staged alone, within the cap.
+		{"MoreIndexChunksThanTheCap", fixtureOptions{maxIndexChunks: 4}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newShardEnvWith(t, tc.opts)
+			e.consumed()
+			file, _ := newTestFile(span{e.a, 0, 3}, span{e.b, 0, 2})
+			r := e.f.postShard(e.token, hostedRepo, 1, e.shard(file))
+			if r.status != http.StatusRequestEntityTooLarge {
+				t.Fatalf("= %d %s, want 413 before anything is read", r.status, r.body)
+			}
+			e.f.wantNothingStaged()
+		})
+	}
 }

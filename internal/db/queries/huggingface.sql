@@ -243,8 +243,10 @@ WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests'
   -- A range that a placed range of the same xorb already covers adds nothing.
   AND NOT EXISTS (
       SELECT 1 FROM hf_xorb_ranges e
-      JOIN repository_blobs rb ON rb.repo_id = e.repo_id AND rb.digest = e.blob_digest
       WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash
+        AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = e.repo_id AND rb.digest = e.blob_digest)
+           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
+                      WHERE pp.repo_id = e.repo_id AND pf.blob_digest = e.blob_digest AND pf.upstream_gone_at IS NULL))
         AND e.chunk_start <= g.chunk_start AND e.chunk_end >= g.chunk_end)
 ON CONFLICT DO NOTHING;
 
@@ -271,8 +273,10 @@ SELECT xorb_hash, chunk_start, chunk_end, blob_digest, file_offset FROM (
            row_number() OVER (PARTITION BY r.xorb_hash
                               ORDER BY (r.chunk_end - r.chunk_start) DESC, r.created_at DESC, r.chunk_start, r.file_offset) AS rn
     FROM hf_xorb_ranges r
-    JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
     WHERE r.repo_id = $1 AND r.xorb_hash = ANY(sqlc.arg('hashes')::text[])
+      AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
+           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
+                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL))
 ) ranked
 WHERE rn <= sqlc.arg('per_xorb')::int
 ORDER BY xorb_hash, rn;
@@ -289,8 +293,10 @@ SELECT c.xorb_hash, c.chunk_count FROM hf_xorb_chunks c
 WHERE c.repo_id = $1 AND c.xorb_hash = ANY(sqlc.arg('hashes')::text[])
   AND EXISTS (
       SELECT 1 FROM hf_xorb_ranges r
-      JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
-      WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash);
+      WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
+        AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
+           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
+                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL)));
 
 -- name: LockConsumedHFStagedXorbs :many
 -- Step one of consuming xorbs, in the transaction that deletes the consumed
@@ -344,7 +350,9 @@ WITH blobs_gone AS (
 ), ranges_gone AS (
     -- Knowledge whose source blob is no longer placed in its repository is dead.
     DELETE FROM hf_xorb_ranges r
-    WHERE NOT EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
+    WHERE NOT (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
+           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
+                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL))
     RETURNING r.repo_id, r.xorb_hash
 ), chunks_gone AS (
     -- Sibling statements share one snapshot and so do not see ranges_gone's
@@ -352,8 +360,10 @@ WITH blobs_gone AS (
     DELETE FROM hf_xorb_chunks c
     WHERE NOT EXISTS (
         SELECT 1 FROM hf_xorb_ranges r
-        JOIN repository_blobs rb ON rb.repo_id = r.repo_id AND rb.digest = r.blob_digest
-        WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash)
+        WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
+          AND (EXISTS (SELECT 1 FROM repository_blobs rb WHERE rb.repo_id = r.repo_id AND rb.digest = r.blob_digest)
+           OR EXISTS (SELECT 1 FROM files pf JOIN versions pv ON pv.id = pf.version_id JOIN packages pp ON pp.id = pv.package_id
+                      WHERE pp.repo_id = r.repo_id AND pf.blob_digest = r.blob_digest AND pf.upstream_gone_at IS NULL)))
     RETURNING 1
 )
 SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone)
