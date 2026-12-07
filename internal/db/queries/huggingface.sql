@@ -136,6 +136,51 @@ ORDER BY part_number;
 -- name: DeleteHFStagedParts :exec
 DELETE FROM hf_staged_parts WHERE repo_id = $1 AND actor = $2 AND oid = $3;
 
+-- name: UpsertHFStagedXorb :one
+-- A verified xorb waiting for the commit that references it. A row that exists
+-- keeps its first bytes and only has its expiry refreshed; the caller learns
+-- whether it inserted. xmax is 0 on a row this statement inserted and non-zero
+-- on one the DO UPDATE branch rewrote (the updater's transaction id is stored
+-- there), which is how Postgres tells the two apart in one round trip. A
+-- concurrent second upload of the same hash in the scope blocks on the first
+-- insert, then takes the update branch and reports false.
+INSERT INTO hf_staged_xorbs (repo_id, actor, xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (repo_id, actor, xorb_hash)
+DO UPDATE SET expires_at = GREATEST(hf_staged_xorbs.expires_at, EXCLUDED.expires_at)
+RETURNING (xmax = 0) AS inserted;
+
+-- name: TouchHFStagedXorb :one
+-- Extends the expiry of an unexpired row of this scope and says whether there
+-- was one. The upload then need not send the body again.
+WITH touched AS (
+    UPDATE hf_staged_xorbs SET expires_at = GREATEST(expires_at, sqlc.arg('expires_at')::timestamptz)
+    WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at > now()
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM touched)::bool AS existed;
+
+-- name: DeleteExpiredHFStagedXorb :exec
+-- Clears this scope's lapsed row for the hash before a fresh upload, so the
+-- upsert inserts the new bytes and never revives a row whose blob is going.
+DELETE FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at <= now();
+
+-- name: GetHFStagedXorb :one
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = $3 AND expires_at > now();
+
+-- name: ListHFStagedXorbs :many
+-- The unexpired xorbs this actor staged for this repository, for several hashes.
+SELECT xorb_hash, blob_digest, size, uncompressed_size, chunk_count, chunk_index FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND expires_at > now()
+  AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
+-- name: DeleteHFStagedXorbs :exec
+-- The commit consumed these: the files that reference them root the blobs now.
+DELETE FROM hf_staged_xorbs
+WHERE repo_id = $1 AND actor = $2 AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
 -- name: DeleteExpiredHFStaging :one
 -- Rows only, never bytes: an expired row stops being a root, and the garbage
 -- collector reclaims the blob when nothing else reaches it. The sweep deletes
@@ -145,8 +190,10 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
 ), parts_gone AS (
     DELETE FROM hf_staged_parts WHERE expires_at <= now() RETURNING 1
+), xorbs_gone AS (
+    DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone))::bigint AS removed;
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone))::bigint AS removed;
 
 -- name: GetBlobSize :one
 SELECT size FROM blobs WHERE digest = $1;

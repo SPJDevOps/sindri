@@ -52,6 +52,11 @@ var (
 	// ErrHFPartsMismatch means a completion named parts that are not the ones
 	// stored: a missing part, an extra one, or an etag that is not the part's.
 	ErrHFPartsMismatch = errors.New("parts do not match the stored parts")
+
+	// ErrXorbHashMismatch means the xorb's bytes are valid but hash (by the Xet
+	// rule) to something other than the hash the upload claimed. Nothing is
+	// staged.
+	ErrXorbHashMismatch = errors.New("xorb does not hash to the claimed hash")
 )
 
 // HFSigningKey is one key that signs or verifies upload URLs.
@@ -541,6 +546,176 @@ func (r *Registry) ConsumeHFStaged(ctx context.Context, repoName, actor string, 
 	}
 	if err := r.q.DeleteHFStagedBlobs(ctx, db.DeleteHFStagedBlobsParams{RepoID: repo.ID, Actor: actor, Digests: ds}); err != nil {
 		return fmt.Errorf("consuming staged blobs: %w", err)
+	}
+	return nil
+}
+
+// HFXorbIndex is what a verified xorb yielded: its Xet hash, the length of its
+// chunks once decompressed, how many chunks it holds, and the compact chunk
+// index a later commit needs. The registry stores it and never interprets it, so
+// it imports no protocol package: the adapter's callback builds it.
+type HFXorbIndex struct {
+	Hash             string
+	UncompressedSize int64
+	ChunkCount       int
+	Index            []byte
+}
+
+// StageHFXorbParams describes one xorb arriving by a single upload.
+type StageHFXorbParams struct {
+	Repo  string
+	Actor string
+	// XorbHash is the Xet hash the upload names. Size is the length of the body.
+	XorbHash string
+	Size     int64
+	Body     io.Reader
+	// Expires is when the staging lapses if no commit consumes it.
+	Expires time.Time
+	// Verify reads the whole body, checks it is a well-formed xorb, and returns
+	// what it learned. It sees exactly the bytes that are stored.
+	Verify func(io.Reader) (HFXorbIndex, error)
+}
+
+// StageHFXorb stores a xorb's raw bytes as a blob through the CAS and records it
+// for (repository, actor) under its Xet hash. Verify reads the body while the
+// same bytes stream into the CAS, so nothing is buffered, and the xorb is
+// staged only if Verify accepts it and names XorbHash. It reports whether this
+// call inserted the row: a xorb already staged in this scope has its expiry
+// extended, its body is not read, and the first bytes are kept. Staging places
+// nothing: only an authorized commit does (I2).
+func (r *Registry) StageHFXorb(ctx context.Context, p StageHFXorbParams) (inserted bool, err error) {
+	if p.XorbHash == "" || p.Size <= 0 || p.Verify == nil {
+		return false, fmt.Errorf("%w: a xorb needs a hash, a size, and a verifier", ErrInvalidInput)
+	}
+	repo, err := r.hostedHFRepo(ctx, p.Repo)
+	if err != nil {
+		return false, err
+	}
+	// A lapsed row of this scope is cleared first, so a fresh upload inserts its
+	// own bytes and never revives a row whose blob the collector may be taking.
+	if err := r.q.DeleteExpiredHFStagedXorb(ctx, db.DeleteExpiredHFStagedXorbParams{RepoID: repo.ID, Actor: p.Actor, XorbHash: p.XorbHash}); err != nil {
+		return false, fmt.Errorf("clearing a lapsed staged xorb %s: %w", p.XorbHash, err)
+	}
+	existed, err := r.q.TouchHFStagedXorb(ctx, db.TouchHFStagedXorbParams{RepoID: repo.ID, Actor: p.Actor, XorbHash: p.XorbHash, ExpiresAt: p.Expires})
+	if err != nil {
+		return false, fmt.Errorf("touching the staged xorb %s: %w", p.XorbHash, err)
+	}
+	if existed {
+		return false, nil
+	}
+
+	idx, info, err := r.streamXorb(ctx, p)
+	if err != nil {
+		return false, err
+	}
+	inserted, err = r.q.UpsertHFStagedXorb(ctx, db.UpsertHFStagedXorbParams{
+		RepoID: repo.ID, Actor: p.Actor, XorbHash: p.XorbHash, BlobDigest: info.Digest.String(), Size: info.Size,
+		UncompressedSize: idx.UncompressedSize, ChunkCount: int32(idx.ChunkCount), //nolint:gosec // G115: a xorb holds far fewer chunks than an int32 counts
+		ChunkIndex: idx.Index, ExpiresAt: p.Expires,
+	})
+	if err != nil {
+		return false, fmt.Errorf("recording the staged xorb %s: %w", p.XorbHash, err)
+	}
+	return inserted, nil
+}
+
+// streamXorb tees the body into a CAS upload and the verifier at once. The
+// upload's Append runs in a goroutine fed by a pipe; every path joins it.
+func (r *Registry) streamXorb(ctx context.Context, p StageHFXorbParams) (HFXorbIndex, storage.BlobInfo, error) {
+	up, err := r.cas.NewUpload(storage.WithSizeHint(ctx, p.Size))
+	if err != nil {
+		return HFXorbIndex{}, storage.BlobInfo{}, fmt.Errorf("opening a staged upload: %w", err)
+	}
+	pr, pw := io.Pipe()
+	appended := make(chan error, 1)
+	go func() {
+		_, err := up.Append(ctx, pr)
+		// Whatever ended Append, a verifier still writing must not block.
+		_ = pr.CloseWithError(err)
+		appended <- err
+	}()
+
+	// One byte more than claimed, so a body that is too long fails the size
+	// check and not just a read that stops early.
+	tee := io.TeeReader(io.LimitReader(p.Body, p.Size+1), pw)
+	idx, verr := p.Verify(tee)
+	var leftover int64
+	if verr == nil {
+		// Bytes the verifier did not read are not a xorb of the claimed size.
+		leftover, verr = io.Copy(io.Discard, tee)
+	}
+	_ = pw.CloseWithError(verr)
+	appendErr := <-appended
+	fail := func(err error) (HFXorbIndex, storage.BlobInfo, error) {
+		_ = up.Abort(context.WithoutCancel(ctx))
+		return HFXorbIndex{}, storage.BlobInfo{}, err
+	}
+	switch {
+	case verr != nil:
+		return fail(fmt.Errorf("verifying xorb %s: %w", p.XorbHash, verr))
+	case appendErr != nil:
+		return fail(fmt.Errorf("staging xorb %s: %w", p.XorbHash, appendErr))
+	case leftover > 0:
+		return fail(fmt.Errorf("%w: the verifier left %d bytes of xorb %s unread", cas.ErrSizeMismatch, leftover, p.XorbHash))
+	case up.Size() != p.Size:
+		return fail(fmt.Errorf("%w: received %d bytes of xorb %s, claimed %d", cas.ErrSizeMismatch, up.Size(), p.XorbHash, p.Size))
+	case idx.Hash != p.XorbHash:
+		return fail(fmt.Errorf("%w: %s, not %s", ErrXorbHashMismatch, idx.Hash, p.XorbHash))
+	}
+	info, err := up.Commit(ctx, model.Digest{}, p.Size)
+	if err != nil {
+		return HFXorbIndex{}, storage.BlobInfo{}, fmt.Errorf("committing xorb %s: %w", p.XorbHash, err)
+	}
+	return idx, info, nil
+}
+
+// HFStagedXorb is a staged xorb as a commit reads it back.
+type HFStagedXorb struct {
+	BlobDigest       model.Digest
+	Size             int64
+	UncompressedSize int64
+	ChunkCount       int
+	Index            []byte
+}
+
+// HFXorbsStaged returns, for each hash this actor staged for this repository
+// and that has not expired, the blob and what verification learned. A hash
+// absent from the map is not staged.
+func (r *Registry) HFXorbsStaged(ctx context.Context, repoName, actor string, hashes []string) (map[string]HFStagedXorb, error) {
+	out := map[string]HFStagedXorb{}
+	if len(hashes) == 0 {
+		return out, nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.q.ListHFStagedXorbs(ctx, db.ListHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Hashes: hashes})
+	if err != nil {
+		return nil, fmt.Errorf("reading staged xorbs: %w", err)
+	}
+	for _, row := range rows {
+		d, err := model.ParseDigest(row.BlobDigest)
+		if err != nil {
+			return nil, fmt.Errorf("stored digest %q: %w", row.BlobDigest, err)
+		}
+		out[row.XorbHash] = HFStagedXorb{BlobDigest: d, Size: row.Size, UncompressedSize: row.UncompressedSize, ChunkCount: int(row.ChunkCount), Index: row.ChunkIndex}
+	}
+	return out, nil
+}
+
+// ConsumeHFStagedXorbs removes the staging rows a commit has used. The commit's
+// own rows root the blobs now.
+func (r *Registry) ConsumeHFStagedXorbs(ctx context.Context, repoName, actor string, hashes []string) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	repo, err := r.hostedHFRepo(ctx, repoName)
+	if err != nil {
+		return err
+	}
+	if err := r.q.DeleteHFStagedXorbs(ctx, db.DeleteHFStagedXorbsParams{RepoID: repo.ID, Actor: actor, Hashes: hashes}); err != nil {
+		return fmt.Errorf("consuming staged xorbs: %w", err)
 	}
 	return nil
 }

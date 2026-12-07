@@ -325,6 +325,7 @@ func (c *Collector) sweepOne(ctx context.Context, cand Candidate) (outcome, erro
 		{"placements", q.GCDeletePlacements},
 		{"expired staged uploads", q.GCDeleteExpiredStagedBlobs},
 		{"expired staged upload parts", q.GCDeleteExpiredStagedParts},
+		{"expired staged xorbs", q.GCDeleteExpiredStagedXorbs},
 		{"owners", q.GCDeleteSubjectOwners},
 		{"provenance", q.GCDeleteProvenance},
 		{"the subject", q.GCDeleteSubject},
