@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -412,60 +413,193 @@ func xxh32Short(b []byte) uint32 {
 	return h
 }
 
-func TestDecodeChunk_RefusesAnLZ4BlockSizeAbove256KiB(t *testing.T) {
+// lz4Hand assembles an LZ4 frame without a content size or checksums from
+// raw blocks, each given as its size word (high bit: stored) and body. flg and
+// bd are written as given and the header checksum is computed for them.
+func lz4Hand(flg, bd byte, blocks ...lz4HandBlock) []byte {
+	f := []byte{0x04, 0x22, 0x4D, 0x18, flg, bd, 0}
+	f[6] = byte(xxh32Short(f[4:6]) >> 8)
+	for _, b := range blocks {
+		word := uint32(len(b.body))
+		if b.stored {
+			word |= 0x80000000
+		}
+		f = binary.LittleEndian.AppendUint32(f, word)
+		f = append(f, b.body...)
+	}
+	return append(f, 0, 0, 0, 0)
+}
+
+type lz4HandBlock struct {
+	stored bool
+	body   []byte
+}
+
+// lz4LinkedFrame is a frame of two linked blocks (FLG bit 5 clear). The second
+// block is "X", a four byte match 10 bytes back (into the first block), and
+// five literals, so it only decodes with the first block as its dictionary.
+func lz4LinkedFrame(independent bool) (frame, want []byte) {
+	first := []byte("0123456789abcdefghij")
+	second := append([]byte{0x10, 'X', 0x0a, 0x00, 0x50}, "hello"...)
+	want = append(append(append([]byte(nil), first...), 'X'), first[11:15]...)
+	want = append(want, "hello"...)
+	flg := byte(0x40)
+	if independent {
+		flg |= 0x20
+	}
+	return lz4Hand(flg, 4<<4, lz4HandBlock{true, first}, lz4HandBlock{false, second}), want
+}
+
+func TestDecodeChunk_AcceptsEveryStandardLZ4BlockSize(t *testing.T) {
+	data := sampleData(3000, 9)
+	for _, size := range []struct {
+		name string
+		size lz4.BlockSize
+	}{
+		{"64KiB", lz4.Block64Kb}, {"256KiB", lz4.Block256Kb},
+		{"1MiB", lz4.Block1Mb}, {"4MiB", lz4.Block4Mb},
+	} {
+		t.Run(size.name, func(t *testing.T) {
+			got, err := lz4Frame(lz4FrameWithBlockSize(t, data, size.size), len(data))
+			if err != nil {
+				t.Fatalf("lz4Frame: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Fatal("decoded bytes differ from the input")
+			}
+		})
+	}
+}
+
+func TestDecodeChunk_DecodesLZ4FrameVariants(t *testing.T) {
+	data := sampleData(70000, 4) // more than one 64 KiB block
+	linked, linkedWant := lz4LinkedFrame(false)
+	stored := bytes.Repeat([]byte{0xA5, 0x5A, 0x01}, 21846)[:64<<10] // exactly the 64 KiB block maximum
+	withExtras := func(opts ...lz4.Option) []byte {
+		var buf bytes.Buffer
+		w := lz4.NewWriter(&buf)
+		if err := w.Apply(append([]lz4.Option{lz4.BlockSizeOption(lz4.Block64Kb)}, opts...)...); err != nil {
+			t.Fatalf("lz4 options: %v", err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("lz4 write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("lz4 close: %v", err)
+		}
+		return buf.Bytes()
+	}
+	cases := []struct {
+		name    string
+		payload []byte
+		want    []byte
+	}{
+		{"IndependentBlocks", withExtras(), data},
+		{"ContentSizePresent", withExtras(lz4.SizeOption(uint64(len(data)))), data},
+		{"BlockChecksums", withExtras(lz4.BlockChecksumOption(true)), data},
+		{"NoContentChecksum", withExtras(lz4.ChecksumOption(false)), data},
+		{"LinkedBlocksUseThePreviousOutputAsDictionary", linked, linkedWant},
+		{"StoredBlockOfExactlyTheBlockMaximum", lz4Hand(0x60, 4<<4, lz4HandBlock{true, stored}), stored},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := lz4Frame(c.payload, len(c.want))
+			if err != nil {
+				t.Fatalf("lz4Frame: %v", err)
+			}
+			if !bytes.Equal(got, c.want) {
+				t.Fatal("decoded bytes differ from the input")
+			}
+		})
+	}
+}
+
+func TestDecodeChunk_AcceptsBlockSizeIndexes6And7(t *testing.T) {
+	// The index only bounds a block's compressed size, so it can be patched.
+	data := sampleData(1000, 9)
+	frame := lz4FrameWithBlockSize(t, data, lz4.Block64Kb)
+	for _, idx := range []byte{6, 7} {
+		f := bytes.Clone(frame)
+		f[5] = idx << 4
+		f[6] = byte(xxh32Short(f[4:6]) >> 8)
+		got, err := lz4Frame(f, len(data))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Errorf("index %d: err = %v, equal = %v", idx, err, bytes.Equal(got, data))
+		}
+	}
+}
+
+func TestDecodeChunk_RefusesAMalformedLZ4Frame(t *testing.T) {
 	data := sampleData(1000, 9)
 	frame64 := lz4FrameWithBlockSize(t, data, lz4.Block64Kb)
-	// withBD rewrites the BD byte and recomputes the header checksum, so the
-	// frame is refused by our check and not by the decoder's checksum.
-	withBD := func(bd byte) []byte {
+	// patch rewrites FLG and BD and recomputes the header checksum, so the
+	// frame is refused by our checks and not by a checksum.
+	patch := func(flg, bd byte) []byte {
 		f := bytes.Clone(frame64)
-		f[5] = bd
+		f[4], f[5] = flg, bd
 		f[6] = byte(xxh32Short(f[4:6]) >> 8)
 		return f
 	}
-	// The block size word sits after magic, FLG, BD and the header checksum.
 	withBlockWord := func(word uint32) []byte {
 		f := bytes.Clone(frame64)
 		binary.LittleEndian.PutUint32(f[7:], word)
 		return f
 	}
+	flg := frame64[4]
+	independentWithMatch, _ := lz4LinkedFrame(true)
 	cases := []struct {
 		name    string
 		payload []byte
-		wantErr bool
+		want    int
+		wantMsg string // a fragment only the frame walker's refusal carries
 	}{
-		{"BlockSize64KiBIsAccepted", frame64, false},
-		{"BlockSize256KiBIsAccepted", lz4FrameWithBlockSize(t, data, lz4.Block256Kb), false},
-		{"BlockSize1MiBIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block1Mb), true},
-		{"BlockSize4MiBIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block4Mb), true},
-		{"BlockSizeIndex6IsRefused", withBD(6 << 4), true},
-		{"BlockSizeIndex7IsRefused", withBD(7 << 4), true},
-		{"BlockSizeIndex3IsRefused", withBD(3 << 4), true},
-		{"ReservedBit7IsRefused", withBD(0x80 | 4<<4), true},
-		{"ReservedLowBitsAreRefused", withBD(4<<4 | 1), true},
-		{"PayloadEndingAfterFLGIsRefused", frame64[:5], true},
-		{"PayloadEndingAfterMagicIsRefused", frame64[:4], true},
-		{"SecondFrameWith4MiBBlocksIsRefused", append(lz4FrameOf(t, data[:500]), lz4FrameWithBlockSize(t, data[500:], lz4.Block4Mb)...), true},
-		{"SecondFrameWith64KiBBlocksIsRefused", append(lz4FrameOf(t, data[:500]), lz4FrameOf(t, data[500:])...), true},
-		{"TrailingGarbageAfterTheEndMarkIsRefused", append(bytes.Clone(frame64), 0xFF), true},
-		{"BlockWordAboveTheBlockMaximumIsRefused", withBlockWord(64<<10 + 1), true},
-		{"UncompressedBlockWordAboveTheBlockMaximumIsRefused", withBlockWord(0x80000000 | (64<<10 + 1)), true},
-		{"TruncatedBlockIsRefused", frame64[:len(frame64)-8], true},
-		{"MissingEndMarkIsRefused", frame64[:len(frame64)-4], true},
+		{"BlockSizeIndex3", patch(flg, 3<<4), len(data), "block maximum size index 3"},
+		{"ReservedBit7InBD", patch(flg, 0x80|4<<4), len(data), "reserved bits"},
+		{"ReservedLowBitsInBD", patch(flg, 4<<4|1), len(data), "reserved bits"},
+		{"UnsupportedFLGVersion", patch(flg&0x3F|0x80, 4<<4), len(data), "unsupported FLG"},
+		{"FLGReservedBit", patch(flg|0x02, 4<<4), len(data), "unsupported FLG"},
+		{"PayloadEndingAfterFLG", frame64[:5], len(data), "header is truncated"},
+		{"PayloadEndingAfterMagic", frame64[:4], len(data), "header is truncated"},
+		{"SecondFrameWith4MiBBlocks", append(lz4FrameOf(t, data[:500]), lz4FrameWithBlockSize(t, data[500:], lz4.Block4Mb)...), len(data), "after the end of the frame"},
+		{"SecondFrameWith64KiBBlocks", append(lz4FrameOf(t, data[:500]), lz4FrameOf(t, data[500:])...), len(data), "after the end of the frame"},
+		{"TrailingGarbageAfterTheEndMark", append(bytes.Clone(frame64), 0xFF), len(data), "after the end of the frame"},
+		{"BlockWordAboveTheBlockMaximum", withBlockWord(64<<10 + 1), len(data), "exceeds the 65536 byte block maximum"},
+		{"StoredBlockWordAboveTheBlockMaximum", withBlockWord(0x80000000 | (64<<10 + 1)), len(data), "exceeds the 65536 byte block maximum"},
+		{"TruncatedBlock", frame64[:len(frame64)-8], len(data), "truncated"},
+		{"MissingEndMark", frame64[:len(frame64)-8], len(data), "truncated before the end mark"},
+		{"MissingContentChecksum", frame64[:len(frame64)-4], len(data), "truncated content checksum"},
+		{"BlockDecompressingPastTheDeclaredSize", frame64, len(data) - 1, "does not decode within"},
+		{"StoredBlockPastTheDeclaredSize", lz4Hand(0x60, 4<<4, lz4HandBlock{true, make([]byte, 100)}), 99, "more than 99 bytes"},
+		{"OutputShorterThanDeclared", frame64, len(data) + 1, "decodes to 1000 bytes"},
+		{"MatchIntoThePreviousBlockOfAnIndependentFrame", independentWithMatch, 30, "does not decode"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := lz4Frame(c.payload, len(data))
-			if !c.wantErr {
-				if err != nil {
-					t.Fatalf("lz4Frame error = %v, want nil", err)
-				}
-				return
-			}
+			_, err := lz4Frame(c.payload, c.want)
 			if !errors.Is(err, ErrMalformedXorb) {
 				t.Fatalf("lz4Frame error = %v, want ErrMalformedXorb", err)
 			}
+			if !strings.Contains(err.Error(), "lz4 frame: ") || !strings.Contains(err.Error(), c.wantMsg) {
+				t.Fatalf("lz4Frame error = %q, want the frame walker's %q", err, c.wantMsg)
+			}
 		})
+	}
+}
+
+func TestDecodeChunk_LZ4MemoryIsBoundedByTheDeclaredSizeNotTheBlockIndex(t *testing.T) {
+	// A 4 MiB-block frame whose chunk declares 1000 bytes allocates about
+	// that, not a 4 MiB block buffer.
+	data := sampleData(1000, 9)
+	frame := lz4FrameWithBlockSize(t, data, lz4.Block4Mb)
+	allocs := testing.AllocsPerRun(1, func() { _, _ = lz4Frame(frame, len(data)) })
+	var m1, m2 runtime.MemStats
+	runtime.ReadMemStats(&m1)
+	if _, err := lz4Frame(frame, len(data)); err != nil {
+		t.Fatalf("lz4Frame: %v", err)
+	}
+	runtime.ReadMemStats(&m2)
+	if got := m2.TotalAlloc - m1.TotalAlloc; got > 64<<10 {
+		t.Errorf("decoding allocated %d bytes (%v allocs), want far below a 4 MiB block", got, allocs)
 	}
 }
 
