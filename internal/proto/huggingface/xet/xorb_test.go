@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -28,18 +29,7 @@ func header(version uint8, compressed uint32, scheme Scheme, uncompressed uint32
 
 func lz4FrameOf(t testing.TB, data []byte) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	w := lz4.NewWriter(&buf)
-	if err := w.Apply(lz4.BlockSizeOption(lz4.Block64Kb)); err != nil {
-		t.Fatalf("lz4 block size: %v", err)
-	}
-	if _, err := w.Write(data); err != nil {
-		t.Fatalf("lz4 write: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("lz4 close: %v", err)
-	}
-	return buf.Bytes()
+	return lz4FrameWithBlockSize(t, data, lz4.Block64Kb)
 }
 
 // bg4Group is the forward byte-grouping 4 of bg4_split in bg4.rs.
@@ -401,11 +391,42 @@ func lz4FrameWithBlockSize(t testing.TB, data []byte, size lz4.BlockSize) []byte
 	return buf.Bytes()
 }
 
+// xxh32Short is XXH32 with seed 0 for inputs under 16 bytes, enough for an
+// LZ4 frame descriptor (FLG, BD and the optional fields it announces).
+func xxh32Short(b []byte) uint32 {
+	const p1, p2, p3, p4, p5 = 2654435761, 2246822519, 3266489917, 668265263, 374761393
+	rotl := func(x uint32, r int) uint32 { return x<<r | x>>(32-r) }
+	h := uint32(p5) + uint32(len(b))
+	for len(b) >= 4 {
+		h = rotl(h+binary.LittleEndian.Uint32(b)*p3, 17) * p4
+		b = b[4:]
+	}
+	for _, c := range b {
+		h = rotl(h+uint32(c)*p5, 11) * p1
+	}
+	h ^= h >> 15
+	h *= p2
+	h ^= h >> 13
+	h *= p3
+	h ^= h >> 16
+	return h
+}
+
 func TestDecodeChunk_RefusesAnLZ4BlockSizeAbove256KiB(t *testing.T) {
 	data := sampleData(1000, 9)
+	frame64 := lz4FrameWithBlockSize(t, data, lz4.Block64Kb)
+	// withBD rewrites the BD byte and recomputes the header checksum, so the
+	// frame is refused by our check and not by the decoder's checksum.
 	withBD := func(bd byte) []byte {
-		f := bytes.Clone(lz4FrameWithBlockSize(t, data, lz4.Block64Kb))
-		f[5] = bd // the header checksum is not reached: the check is first
+		f := bytes.Clone(frame64)
+		f[5] = bd
+		f[6] = byte(xxh32Short(f[4:6]) >> 8)
+		return f
+	}
+	// The block size word sits after magic, FLG, BD and the header checksum.
+	withBlockWord := func(word uint32) []byte {
+		f := bytes.Clone(frame64)
+		binary.LittleEndian.PutUint32(f[7:], word)
 		return f
 	}
 	cases := []struct {
@@ -413,17 +434,24 @@ func TestDecodeChunk_RefusesAnLZ4BlockSizeAbove256KiB(t *testing.T) {
 		payload []byte
 		wantErr bool
 	}{
-		{"BlockSize64KiBIsAccepted", lz4FrameWithBlockSize(t, data, lz4.Block64Kb), false},
+		{"BlockSize64KiBIsAccepted", frame64, false},
 		{"BlockSize256KiBIsAccepted", lz4FrameWithBlockSize(t, data, lz4.Block256Kb), false},
 		{"BlockSize1MiBIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block1Mb), true},
 		{"BlockSize4MiBIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block4Mb), true},
 		{"BlockSizeIndex6IsRefused", withBD(6 << 4), true},
 		{"BlockSizeIndex7IsRefused", withBD(7 << 4), true},
-		{"BlockSizeIndex0to3IsRefused", withBD(3 << 4), true},
+		{"BlockSizeIndex3IsRefused", withBD(3 << 4), true},
 		{"ReservedBit7IsRefused", withBD(0x80 | 4<<4), true},
 		{"ReservedLowBitsAreRefused", withBD(4<<4 | 1), true},
-		{"PayloadEndingAfterFLGIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block64Kb)[:5], true},
-		{"PayloadEndingAfterMagicIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block64Kb)[:4], true},
+		{"PayloadEndingAfterFLGIsRefused", frame64[:5], true},
+		{"PayloadEndingAfterMagicIsRefused", frame64[:4], true},
+		{"SecondFrameWith4MiBBlocksIsRefused", append(lz4FrameOf(t, data[:500]), lz4FrameWithBlockSize(t, data[500:], lz4.Block4Mb)...), true},
+		{"SecondFrameWith64KiBBlocksIsRefused", append(lz4FrameOf(t, data[:500]), lz4FrameOf(t, data[500:])...), true},
+		{"TrailingGarbageAfterTheEndMarkIsRefused", append(bytes.Clone(frame64), 0xFF), true},
+		{"BlockWordAboveTheBlockMaximumIsRefused", withBlockWord(64<<10 + 1), true},
+		{"UncompressedBlockWordAboveTheBlockMaximumIsRefused", withBlockWord(0x80000000 | (64<<10 + 1)), true},
+		{"TruncatedBlockIsRefused", frame64[:len(frame64)-8], true},
+		{"MissingEndMarkIsRefused", frame64[:len(frame64)-4], true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -447,6 +475,12 @@ func TestParseXorb_RealHFXetBG4Vector(t *testing.T) {
 	x, err := ParseXorb(bytes.NewReader(raw), DefaultLimits())
 	if err != nil {
 		t.Fatalf("ParseXorb: %v", err)
+	}
+	if len(x.Chunks) != 4 {
+		t.Errorf("chunks = %d, want 4", len(x.Chunks))
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(input)); got != "162be1c31960c888430069e56795abebd2b60f5ea0e0e51a3172c9063967e6c8" {
+		t.Errorf("input sha256 = %s", got)
 	}
 	if x.Size != int64(len(raw)) || x.UncompressedSize != int64(len(input)) {
 		t.Fatalf("sizes = %d/%d, want %d/%d", x.Size, x.UncompressedSize, len(raw), len(input))
