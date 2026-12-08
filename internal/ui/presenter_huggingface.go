@@ -87,23 +87,19 @@ func (huggingFacePresenter) setup(in cmdInput) []cmdStep {
 }
 func (huggingFacePresenter) setupNotes(cmdInput) []string { return nil }
 
-// xetNote is on every upload command: the client picks Xet when hf_xet is
-// installed, and Sindri serves Xet upload from v1.11.0 (ADR 37 decision 4).
-const xetNote = "HF_HUB_DISABLE_XET=1 is needed until Xet upload arrives in v1.11.0"
-
 // publish shows the first upload to a hosted repository: the hf command and the
-// same through Python. Both turn Xet off, because a client with hf_xet installed
-// would otherwise try the Xet protocol, which this release does not serve.
+// same through Python. Neither sets a variable: Sindri serves Xet upload, and
+// HF_HUB_DISABLE_XET=1 only forces LFS (ADR 37).
 func (huggingFacePresenter) publish(in cmdInput) []cmdStep {
 	endpoint := in.hfEndpoint()
 	return []cmdStep{
 		{
-			Caption: "Upload a directory as a model; " + xetNote,
-			Text:    "HF_HUB_DISABLE_XET=1 HF_ENDPOINT=" + endpoint + " hf upload ORG/NAME ./dir",
+			Caption: "Upload a directory as a model",
+			Text:    "HF_ENDPOINT=" + endpoint + " hf upload ORG/NAME ./dir",
 		},
 		{
-			Caption: "The same from Python; " + xetNote,
-			Text: "import os\nos.environ[\"HF_HUB_DISABLE_XET\"] = \"1\"\nos.environ[\"HF_ENDPOINT\"] = \"" + endpoint + "\"\n" +
+			Caption: "The same from Python",
+			Text: "import os\nos.environ[\"HF_ENDPOINT\"] = \"" + endpoint + "\"\n" +
 				"from huggingface_hub import HfApi\n\napi = HfApi()\napi.create_repo(\"ORG/NAME\", exist_ok=True)\n" +
 				"api.upload_folder(folder_path=\"./dir\", repo_id=\"ORG/NAME\")",
 		},

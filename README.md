@@ -150,15 +150,12 @@ What comes next, in order. The full plan and the reasons for the order are in
 
 1. **npm provenance verification.** Signature verification for OCI images shipped in 1.9
    ([Signatures](docs/signatures.md)); the same check for npm provenance is next.
-2. **Xet upload for Hugging Face.** Models and datasets are served, hosted, proxied and
-   virtual, and uploaded over LFS; clients with `hf_xet` set `HF_HUB_DISABLE_XET=1` until Xet
-   upload follows.
-3. **High availability.** Several replicas behind a load balancer, with upload sessions
+2. **High availability.** Several replicas behind a load balancer, with upload sessions
    shared between them, and separate `--api-only` and `--worker-only` modes. Today Sindri
    runs as one replica, because upload sessions live in memory.
-4. **A Kubernetes admission webhook** that refuses an image not approved for that
+3. **A Kubernetes admission webhook** that refuses an image not approved for that
    environment.
-5. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
+4. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
    Helm's own repository format first. Helm charts as OCI artifacts work today.
 
 **On request, not scheduled:** native Google Cloud Storage and Azure Blob Storage, and OCI
