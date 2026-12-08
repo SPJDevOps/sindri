@@ -565,7 +565,7 @@ func TestDecodeChunk_RefusesAMalformedLZ4Frame(t *testing.T) {
 		{"TrailingGarbageAfterTheEndMark", append(bytes.Clone(frame64), 0xFF), len(data), "after the end of the frame"},
 		{"BlockWordAboveTheBlockMaximum", withBlockWord(64<<10 + 1), len(data), "exceeds the 65536 byte block maximum"},
 		{"StoredBlockWordAboveTheBlockMaximum", withBlockWord(0x80000000 | (64<<10 + 1)), len(data), "exceeds the 65536 byte block maximum"},
-		{"TruncatedBlock", frame64[:len(frame64)-8], len(data), "truncated"},
+		{"TruncatedBlock", frame64[:12], len(data), "truncated block"},
 		{"MissingEndMark", frame64[:len(frame64)-8], len(data), "truncated before the end mark"},
 		{"MissingContentChecksum", frame64[:len(frame64)-4], len(data), "truncated content checksum"},
 		{"BlockDecompressingPastTheDeclaredSize", frame64, len(data) - 1, "does not decode within"},

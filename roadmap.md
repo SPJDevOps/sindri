@@ -842,7 +842,7 @@ publish is scanned, and promotion is refused above a severity.
 | 15, Nov 17–29 | UI first look ✅ | SIN-90, 91, 100, 98, 92, 96, 119; 97, 93, 99 | v1.7.0, v1.7.1, v1.8.0 ✅ |
 | 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
 | 17, Dec 3–6 (closed early) | M15 Hugging Face ✅ | SIN-129, 47, 130, 131, 132, 111, 137; 139, 142 | v1.10.0, v1.10.1 ✅ |
-| 18, Dec 8–28 | M15 Xet upload | SIN-136 | v1.11.0 |
+| 18, Dec 8 (closed early) | M15 Xet upload ✅ | SIN-136; 143 follow-up | v1.11.0 ✅ |
 | 19, Dec 29–Jan 4 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
@@ -1732,6 +1732,36 @@ and an accidentally committed coverage profile is no longer tracked (#118). CI o
 the release workflow passed on 9629b56. v1.10.2 is published with binaries, the 1.10.2 and
 1.10.2-trivy images (amd64 and arm64), the 1.10.2 chart, and the docs site.
 
+**v1.11.0 ✅ (2026-12-08): Xet upload (SIN-136). M15 is complete, and the epic SIN-127 is
+closed.** `huggingface_hub` with `hf_xet` uploads to a hosted repository with no client
+setting. Xet is a transfer format only: Sindri verifies every chunk, xorb, verification and
+file hash itself and stores each file whole, by sha256, through `cas`. Four stacked PRs, each
+with an Opus review whose findings were fixed with tests:
+- #120, the pure `xet` format package: hashing, the xorb and shard parsers, fuzzed.
+- #121, the write token, xorb staging as a GC root, and the CAS routes, dark.
+- #122 and #123: shard verification, the rebuild, consume at commit, and Xet switched on; then
+  knowledge of consumed xorbs, so that a client whose three-week shard cache names them
+  rebuilds from the placed file (migration 00027).
+- #124, the real-client proof, the docs, and LZ4 decoding block by block: one frame per chunk,
+  any standard block size, into a buffer bounded by the chunk's declared size, because
+  huggingface.js writes 4 MiB-block frames.
+
+**Gate run, 2026-12-08.** `make lint`, `make test`, `make test-integration` and `make docs`
+passed, CI on main passed on f99644d, and each
+xet fuzz target ran for 30 s. `scripts/huggingface-gate.sh` passed with `huggingface_hub`
+2.6.0 and `hf_xet` 1.8.0, 1.33.0 and `hf_xet` 1.6.0 (both over Xet), and 0.36.2 (over LFS),
+covering dedup across uploads, another actor, a retried xorb, expired staging and the
+documented cache-clearing remedy, a forced token refresh, and 1 GiB over Xet at a 62 MiB peak
+RSS. `scripts/vllm-gate.sh` passed all three cases with the upload leg over Xet. Not proven
+with a real client: an upload behind the Nginx test instance, an upload into S3 storage, and a
+huggingface.js upload.
+
+The release workflow passed on f99644d, and v1.11.0 is published with binaries, the 1.11.0
+and 1.11.0-trivy images (amd64 and arm64), the 1.11.0 chart, and the docs site. Two nits from
+the last review land with this roadmap update: a test that now names the truncated-block
+refusal, and ADR 37's reason for the one-frame rule. Follow-up: SIN-143, `list_repo_commits`
+answers 404.
+
 ---
 
 ### Later
@@ -1754,12 +1784,12 @@ ones that block adoption are fixed.
 announcement. Sprint 17 started early on Dec 3. ADR 37's client spike found that
 `huggingface_hub` 2.x with `hf_xet` installed uploads only through Xet, so v1.10.0 ships
 downloads and LFS upload (with `HF_HUB_DISABLE_XET=1`), and Xet upload, about three weeks
-of work, ships as v1.11.0 in Sprint 18 (Dec 8–28, one three-week sprint
-started early on Dec 8, SIN-136), before
+of work, shipped as v1.11.0 in Sprint 18 (planned for Dec 8–28, closed early on Dec 8,
+SIN-136), before
 high availability, which moves to Sprint 19 (Dec 29–Jan 4) as v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
 admission webhook (SIN-40) follows M13.
 
-**M15, Hugging Face as the fourth protocol.** Shipped in v1.10.0 apart from Xet upload, which follows in v1.11.0 (SIN-136). Committed on 2026-11-16: the Hub download
+**M15, Hugging Face as the fourth protocol.** Shipped in v1.10.0, with Xet upload in v1.11.0 (SIN-136); the epic SIN-127 is closed. Committed on 2026-11-16: the Hub download
 protocol for models and datasets behind `HF_ENDPOINT`, hosted, proxy, and virtual, proxying
 huggingface.co with hosted names that proxies cannot shadow. An organisation can then keep
 models on its own infrastructure, air-gapped included, behind the same lifecycle gates and

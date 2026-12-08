@@ -1297,9 +1297,10 @@ later), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0 (the oldest 1.33 allows) an
   that would pass that size, or a total other than it, is refused. The block-size index then only
   bounds a block's compressed size in the walk. Memory is the chunk's size plus its payload
   whatever the index says. Frame, block and content checksums are not checked: each chunk's BLAKE3
-  hash is verified against the xorb afterwards. One frame is still required because
-  `pierrec/lz4`'s stream reader follows a concatenated second frame, and the walk must see the
-  whole payload.
+  hash is verified against the xorb afterwards. One frame is still required: the decoder reads
+  the payload to its end, so a second frame or any byte after the first frame's end mark is
+  refused rather than left unread. (The first version of this PR decoded with `pierrec/lz4`'s
+  stream reader, which follows a concatenated second frame; that is how the rule arose.)
   - *Rejected: refusing block-size index 6 and 7.* The first version of this PR did, to cut the
     transient buffer of `pierrec/lz4`'s stream reader (a whole block of the declared size, in two
     pooled buffers) from 4 MiB. It refused every `huggingface.js` upload with `400`, which is a
