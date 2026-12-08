@@ -1316,7 +1316,7 @@ later), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0 (the oldest 1.33 allows) an
   refreshes before the first CAS call and succeeds. The only way for a client to send an expired
   token is a clock more than the 30-minute token life out, so the docs ask for clocks in sync.
 - **Decision 9, 0.36 uploads over LFS.** `huggingface_hub` 0.36.2 never uses Xet to upload: it
-  negotiates LFS through `info/lfs/objects/batch`, whether or not `hf_xet` is installed.
+  negotiates LFS through `info/lfs/objects/batch` (measured with `hf_xet` 1.1.10 installed).
 - **Decision 4, docs and UI.** `docs/clients/huggingface.md`, `docs/clients/vllm.md`, the README
   and the UI's upload commands no longer say to set `HF_HUB_DISABLE_XET`. The guide gains a Xet
   section with the `cas/v2/shards` remedy, and `docs/upgrading.md` a section for 1.11.

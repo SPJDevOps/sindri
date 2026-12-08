@@ -332,7 +332,8 @@ differently:
   Hugging Face repository with no client setting, and `HF_HUB_DISABLE_XET=1` is no longer
   needed. It still forces LFS. Migrations 00025, 00026 and 00027 are additive: staged xorbs
   and their leases, the ranges of a rebuilt file, and the chunk lists and ranges that let a
-  later upload skip bytes the repository already holds. See
+  later upload skip bytes the repository already holds, and the `hf_placed_blobs` view of the
+  blobs placed in each repository. See
   [Xet](clients/huggingface.md#xet), which also says what to do about a
   `400 Bad Request` for `cas/v2/shards`.
 - **The routes under `/huggingface/<repo>/cas/` answer without the bearer verifier.** The

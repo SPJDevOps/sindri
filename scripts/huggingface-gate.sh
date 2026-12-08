@@ -405,6 +405,11 @@ want "step 15 xorbs of the retry with a fresh cache" "$(xorbs)" 1
 want_ge "step 15 shards of the retry" "$(shards)" 1
 echo "  the staged xorb was posted again (200) and the retry committed"
 
+DOC="${ROOT}/docs/clients/huggingface.md"
+doc_block() {
+  awk -v begin="<!-- hf:$1 -->" -v end="<!-- /hf:$1 -->" \
+    '$0==begin{f=1;next}$0==end{f=0}f' "${DOC}" | sed '1d;$d'
+}
 echo "== 16. expired staging: the client fails naming cas/v2/shards, and clearing its Xet cache is the remedy"
 gate_file "${WORK}/expire.bin" 12
 cat > "${WORK}/expire.py" <<'PY'
@@ -436,7 +441,10 @@ up env HF_HOME="${EXP_HOME}" "${PY}" "${WORK}/expire.py" "${WORK}/expire.bin" ""
 want "step 16 xorbs while the cache believes they are staged" "$(xorbs)" 0
 want "step 16 successful shards" "$(shards)" 0
 ls -d "${EXP_HOME}"/xet/http___localhost-* >/dev/null 2>&1 || fail "the client has no Xet cache directory for this endpoint"
-rm -rf "${EXP_HOME}"/xet/http___localhost-*
+doc_block xet-cache-clear > "${WORK}/xet-cache-clear.sh"
+[ -s "${WORK}/xet-cache-clear.sh" ] || fail "docs/clients/huggingface.md has no xet-cache-clear block"
+env -u HF_XET_CACHE HF_ENDPOINT="${HOSTED}" HF_HOME="${EXP_HOME}" bash "${WORK}/xet-cache-clear.sh"
+if ls -d "${EXP_HOME}"/xet/http___localhost-* >/dev/null 2>&1; then fail "the documented command left the endpoint's Xet cache directory"; fi
 mark
 up env HF_HOME="${EXP_HOME}" "${PY}" "${WORK}/expire.py" "${WORK}/expire.bin" "" "${UPID}" ok
 want "step 16 xorbs after clearing the cache" "$(xorbs)" 1
@@ -588,11 +596,6 @@ echo "== 22. the Python scripts on docs/clients/huggingface.md run as written"
 # hf-internal-testing/tiny-random-bert through the proxy. The scripts get an
 # unreachable HTTPS proxy, so one that forgot its endpoint cannot quietly reach
 # huggingface.co instead: only Sindri, on localhost, is exempt.
-DOC="${ROOT}/docs/clients/huggingface.md"
-doc_block() {
-  awk -v begin="<!-- hf:$1 -->" -v end="<!-- /hf:$1 -->" \
-    '$0==begin{f=1;next}$0==end{f=0}f' "${DOC}" | sed '1d;$d'
-}
 DOCRUN="${WORK}/docrun"
 mkdir -p "${DOCRUN}/model-dir"
 for name in python-download python-upload; do

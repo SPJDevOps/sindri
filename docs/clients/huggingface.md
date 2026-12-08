@@ -315,18 +315,23 @@ Uploading 1 GiB over Xet peaks at about 62 MiB of server memory.
 `HTTP status client error (400 Bad Request)` for that URL, and not the reason the server
 gave. This happens when the client reuses a local cache of an earlier upload that never
 committed, and whose staged bytes on the server have since expired after 24 hours, or whose
-file has been deleted. Remove the cache directory for that endpoint and upload again. The
-cache is `${HF_XET_CACHE:-$HOME/.cache/huggingface/xet}`, and its subdirectories are named
-after the endpoint, such as `http___localhost-<hash>`:
+file has been deleted. Remove the cache directories for that server and upload again. The
+cache is `${HF_XET_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/xet}`. Each subdirectory is
+named after the endpoint's first 16 characters, with every character that is not a letter or
+digit replaced by `_`, then a hash, such as `http___localhost-<hash>`. This removes the
+directories of every repository on the same Sindri server, which costs the client only its
+deduplication cache for that server:
 
+<!-- hf:xet-cache-clear -->
 ```bash
-ls "${HF_XET_CACHE:-$HOME/.cache/huggingface/xet}"
-rm -rf "${HF_XET_CACHE:-$HOME/.cache/huggingface/xet}"/http___localhost-*
+CACHE="${HF_XET_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/xet}"
+PREFIX="$(printf '%s' "$HF_ENDPOINT" | cut -c1-16 | tr -c '[:alnum:]\n' '_')"
+find "$CACHE" -mindepth 1 -maxdepth 1 -type d -name "$PREFIX-*" -print -exec rm -rf {} +
 ```
+<!-- /hf:xet-cache-clear -->
 
-If `HF_HOME` is set, the default is `$HF_HOME/xet`. Keep the client's clock in sync with the
-server: Xet write tokens live for 30 minutes, and a client whose clock is further out than
-that sends a token the server has already expired.
+Keep the client's clock in sync with the server: Xet write tokens live for 30 minutes, and a
+client whose clock is further out than that sends a token the server has already expired.
 
 ## What is not served yet
 

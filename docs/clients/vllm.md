@@ -133,9 +133,9 @@ hf download "$MODEL" --local-dir ./model-dir \
 <!-- /vllm:download -->
 
 On the disconnected side, upload it. Upload goes to the hosted repository itself, not the
-virtual one. It
-goes through the address in Sindri's `publicUrl`, such as your Ingress host, because
-Sindri's answers carry URLs built from it. Downloads have no such rule, so vLLM in a
+virtual one. It goes
+through the address in Sindri's `publicUrl`, such as your Ingress host, because Sindri's
+answers carry URLs built from it. Downloads have no such rule, so vLLM in a
 cluster can read through the Service address:
 
 <!-- vllm:upload -->
