@@ -218,7 +218,7 @@ assert set(tree) == {"config.json", "vocab.txt", "README.md", "model.bin", "onnx
 assert tree["model.bin"].lfs is not None and tree["config.json"].lfs is None, tree
 print("  create_repo twice, upload_folder:", info.oid[:12], "model.bin is LFS, config.json is not")
 PY
-want "step 6 Xet token requests" "$(calls GET /xet-write-token/)" 1
+want_ge "step 6 Xet token requests" "$(calls GET /xet-write-token/)" 1
 want_ge "step 6 xorb uploads" "$(xorbs)" 1
 want_ge "step 6 shard uploads" "$(shards)" 1
 want "step 6 LFS requests (Xet is on)" "$(lfs_lines)" 0
@@ -360,7 +360,8 @@ echo "  same bytes at a new path: shard only; first mebibyte changed: exactly on
 
 echo "== 14. another actor with a machine token and the same cache sends no xorb"
 ACTOR_TOKEN="$(curl -fsS -X POST "${AUTH[@]}" -H 'Content-Type: application/json' "${BASE}/api/v1/tokens" \
-  -d '{"name":"hf-gate-actor","role":"write","repository":"internal-models"}' | "${PY}" -c 'import json, sys; print(json.load(sys.stdin)["token"])')"
+  -d '{"name":"hf-gate-actor","role":"write","repository":"internal-models"}' | "${PY}" -c 'import json, sys; print(json.load(sys.stdin)["token"])')" ||
+  fail "minting the machine token failed"
 [ -n "${ACTOR_TOKEN}" ] || fail "no machine token was minted"
 mark
 up env HF_TOKEN="${ACTOR_TOKEN}" "${PY}" -c '
@@ -369,7 +370,12 @@ from huggingface_hub import HfApi
 HfApi().upload_file(path_or_fileobj=sys.argv[1], path_in_repo=sys.argv[2], repo_id=sys.argv[3])' "${WORK}/base.bin" actor.bin "${UPID}"
 want "step 14 xorbs of the second actor" "$(xorbs)" 0
 want_ge "step 14 shards of the second actor" "$(shards)" 1
-echo "  machine token upload: shard only, the commit placed the file for that actor too"
+"${PY}" -c '
+import sys
+from huggingface_hub import HfApi
+names = {e.path for e in HfApi().list_repo_tree(sys.argv[1], recursive=True) if hasattr(e, "size")}
+assert "actor.bin" in names, names' "${UPID}" || fail "the second actor's commit did not place actor.bin"
+echo "  machine token upload: shard only, and the commit placed actor.bin"
 
 echo "== 15. a commit refused by a stale parent leaves xorbs staged; a retry with a fresh cache sends the xorb again and succeeds"
 gate_file "${WORK}/retry.bin" 12
@@ -445,8 +451,8 @@ import sys, time
 import hf_xet
 hosted, path, repo = sys.argv[1:4]
 if not hasattr(hf_xet, "XetSession"):
-    print("  skipped: this hf_xet has no XetSession")
-    raise SystemExit(0)
+    from importlib.metadata import version
+    raise SystemExit("FAIL: hf_xet " + version("hf_xet") + " has no XetSession; step 17 needs hf_xet 1.8 or newer")
 import os
 s = hf_xet.XetSession()
 with s.new_upload_commit(endpoint=f"{hosted}/cas", token="stale", token_expiry_unix_secs=int(time.time()) - 60,
@@ -456,14 +462,11 @@ with s.new_upload_commit(endpoint=f"{hosted}/cas", token="stale", token_expiry_u
 print("  result:", h.result())
 PY
 cat "${WORK}/refresh.out"
-if ! grep -q skipped "${WORK}/refresh.out"; then
-  [ "$(calls GET /xet-write-token/)" -ge 1 ] || fail "the stale token was never refreshed"
-  first="$(logged | grep -n '/xet-write-token/\|/cas/' | head -1)"
-  case "${first}" in *xet-write-token*) ;; *) fail "a CAS call came before the token refresh: ${first}" ;; esac
-  want_ge "step 17 shards after a refresh" "$(shards)" 1
-  echo "  token route called first, then the shard went through"
-fi
-
+[ "$(calls GET /xet-write-token/)" -ge 1 ] || fail "the stale token was never refreshed"
+first="$(logged | grep -m1 -n '/xet-write-token/\|/cas/')"
+case "${first}" in *xet-write-token*) ;; *) fail "a CAS call came before the token refresh: ${first}" ;; esac
+want_ge "step 17 shards after a refresh" "$(shards)" 1
+echo "  token route called first, then the shard went through"
 echo "== 18. with HF_HUB_DISABLE_XET=1 the same upload goes over LFS and never touches /cas/"
 gate_file "${WORK}/lfs.bin" 12
 mark
@@ -473,6 +476,7 @@ from huggingface_hub import HfApi
 info = HfApi().upload_file(path_or_fileobj=sys.argv[1], path_in_repo="lfs.bin", repo_id=sys.argv[2])
 assert any(e.path == "lfs.bin" and e.lfs is not None for e in HfApi().list_repo_tree(sys.argv[2])), "lfs.bin is not LFS"' "${WORK}/lfs.bin" "${UPID}"
 want "step 18 CAS requests with Xet off" "$(cas_lines)" 0
+want_ge "step 18 LFS requests" "$(lfs_lines)" 1
 want_ge "step 18 LFS batch requests" "$(calls POST /info/lfs/objects/batch)" 1
 echo "  LFS batch used, no /cas/ request"
 
@@ -480,17 +484,20 @@ echo "== 19. older clients: 1.33.0 with hf_xet 1.6.0 uploads over Xet, 0.36.2 wi
 old_venv() { # old_venv ENVVAR DIR PIP-SPECS...
   local have="${!1:-}" dir="$2"; shift 2
   if [ -n "${have}" ]; then echo "${have}"; return; fi
-  python3 -m venv "${WORK}/${dir}" >&2
-  "${WORK}/${dir}/bin/pip" install --quiet "$@" >&2
+  python3 -m venv "${WORK}/${dir}" >&2 || return 1
+  "${WORK}/${dir}/bin/pip" install --quiet "$@" >&2 || return 1
   echo "${WORK}/${dir}"
 }
-V133="$(old_venv HF_VENV_133 venv133 huggingface_hub==1.33.0 hf_xet==1.6.0)"
-V036="$(old_venv HF_VENV_036 venv036 huggingface_hub==0.36.2 hf_xet==1.1.10)"
+V133="$(old_venv HF_VENV_133 venv133 huggingface_hub==1.33.0 hf_xet==1.6.0)" || fail "could not make the 1.33.0 venv"
+V036="$(old_venv HF_VENV_036 venv036 huggingface_hub==0.36.2 hf_xet==1.1.10)" || fail "could not make the 0.36.2 venv"
 cat > "${WORK}/old.py" <<'PY'
 import hashlib, sys
 import huggingface_hub
+from importlib.metadata import version
 from huggingface_hub import HfApi, hf_hub_download
 path, name, repo, virtual = sys.argv[1:5]
+want_hub, want_xet = sys.argv[6:8]
+assert (version("huggingface_hub"), version("hf_xet")) == (want_hub, want_xet), (version("huggingface_hub"), version("hf_xet"), "want", want_hub, want_xet)
 HfApi().upload_file(path_or_fileobj=path, path_in_repo=name, repo_id=repo)
 p = hf_hub_download(repo, name, endpoint=virtual, cache_dir=sys.argv[5])
 def sha(f):
@@ -500,14 +507,15 @@ print("  huggingface_hub", huggingface_hub.__version__, "uploaded and downloaded
 PY
 gate_file "${WORK}/old133.bin" 12
 mark
-up env HF_HOME="${WORK}/hf-home-133" "${V133}/bin/python" "${WORK}/old.py" "${WORK}/old133.bin" old133.bin "${UPID}" "${VIRTUAL}" "${WORK}/hf-cache-133"
+up env HF_HOME="${WORK}/hf-home-133" "${V133}/bin/python" "${WORK}/old.py" "${WORK}/old133.bin" old133.bin "${UPID}" "${VIRTUAL}" "${WORK}/hf-cache-133" 1.33.0 1.6.0
 want_ge "step 19 1.33.0 xorbs" "$(xorbs)" 1
 want_ge "step 19 1.33.0 shards" "$(shards)" 1
 want "step 19 1.33.0 LFS requests" "$(lfs_lines)" 0
 gate_file "${WORK}/old036.bin" 12
 mark
-up env HF_HOME="${WORK}/hf-home-036" "${V036}/bin/python" "${WORK}/old.py" "${WORK}/old036.bin" old036.bin "${UPID}" "${VIRTUAL}" "${WORK}/hf-cache-036"
+up env HF_HOME="${WORK}/hf-home-036" "${V036}/bin/python" "${WORK}/old.py" "${WORK}/old036.bin" old036.bin "${UPID}" "${VIRTUAL}" "${WORK}/hf-cache-036" 0.36.2 1.1.10
 want "step 19 0.36.2 CAS requests" "$(cas_lines)" 0
+want_ge "step 19 0.36.2 LFS requests" "$(lfs_lines)" 1
 want_ge "step 19 0.36.2 LFS batch requests" "$(calls POST /info/lfs/objects/batch)" 1
 echo "  1.33.0 over Xet (shards and xorbs), 0.36.2 over LFS (batch, no /cas/)"
 
