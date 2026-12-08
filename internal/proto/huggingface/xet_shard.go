@@ -60,9 +60,17 @@ const (
 	// hold, which is what the leased indexes' memory is made of.
 	maxShardXorbs       = 1 << 14
 	maxShardIndexChunks = 1 << 21
+	// maxShardKnownTerms caps the distinct terms of known xorbs one shard may
+	// carry. The knowledge read runs a lookup per term, so this bounds its
+	// round of lookups; the rows it returns are at most the sum of the terms'
+	// validated spans, which maxShardIndexChunks bounds.
+	maxShardKnownTerms = 1 << 16
 	// leaseTimeout bounds leasing and releasing, which run detached from the
 	// request so a client that gave up cannot leave a lease behind.
 	leaseTimeout = 30 * time.Second
+	// consumeTimeout bounds ConsumeHFStaged after a commit, which runs detached
+	// from the request because it keeps the repository's knowledge.
+	consumeTimeout = 30 * time.Second
 )
 
 // acquire takes a slot of sem, waiting under the request context. A request
@@ -248,8 +256,125 @@ func (s *stallReader) abort() {
 // shardXorbs are the staged xorbs a shard may use: what this actor staged in
 // this repository, unexpired, and now leased to this request.
 type shardXorbs struct {
+	// staged holds every xorb a term may name: the leased ones, and the known
+	// ones with the synthetic layout knownXorbs builds.
 	staged map[xet.Hash]xet.StagedXorb
 	blobs  map[xet.Hash]model.Digest
+	// known holds, for a xorb a commit consumed, where its chunks sit in files
+	// placed in this repository. A xorb is in blobs or in known, never both.
+	known map[xet.Hash]knownXorb
+	// bad holds the ranges whose placed bytes failed a re-hash in this request:
+	// no later read of the request tries them again.
+	bad map[registry.HFPlacedRange]bool
+}
+
+// newShardXorbs returns an empty set with every map made, so no builder can hit
+// a nil-map write, in abandon (bad) or when adding a known xorb.
+func newShardXorbs(n int) shardXorbs {
+	return shardXorbs{
+		staged: make(map[xet.Hash]xet.StagedXorb, n),
+		blobs:  make(map[xet.Hash]model.Digest, n),
+		known:  map[xet.Hash]knownXorb{},
+		bad:    map[registry.HFPlacedRange]bool{},
+	}
+}
+
+// knownXorb is a consumed xorb the repository still knows: ranges of placed
+// files hold its chunks as plaintext, and prefix[i] is the plaintext size of
+// chunks [0, i).
+type knownXorb struct {
+	ranges []registry.HFPlacedRange
+	prefix []int64
+}
+
+// errKnowledgeCorrupt means bytes placed in this repository disagree with what
+// the repository kept of the xorb they came from. Sindri's data is wrong, so
+// it is a logged 500, never the client's fault.
+var errKnowledgeCorrupt = errors.New("placed bytes disagree with the kept xorb knowledge")
+
+// errChunkMismatch marks, inside errKnowledgeCorrupt, bytes that read fully and
+// did not hash, as opposed to a span that ended early.
+var errChunkMismatch = errors.New("chunk does not hash")
+
+// addKnown decodes the knowledge of unstaged xorbs and adds each as a staged
+// xorb with a synthetic stored layout (every chunk stored, scheme none), which
+// is what PlanFile needs and CheckLayout can verify. Its offsets mean nothing
+// for reads: those go to the placed ranges. Ranges outside the chunk list are
+// dropped, and a xorb left with none is not known. The chunks of every staged
+// and known xorb are re-summed against maxChunks, because the counts the work
+// cap used were read before the lists were fetched and a concurrent writer may
+// have changed what the repository keeps in between.
+func (x *shardXorbs) addKnown(known map[string]registry.HFKnownXorb, maxChunks int64) error {
+	for name, k := range known {
+		hash, err := xet.ParseHash(name)
+		if err != nil {
+			return fmt.Errorf("known xorb name %q: %w", name, err)
+		}
+		if _, ok := x.staged[hash]; ok {
+			continue // one source per xorb: the staged copy wins
+		}
+		chunks, err := xet.DecodeIndex(k.ChunkIndex)
+		if err != nil {
+			return fmt.Errorf("reading the kept chunk list of xorb %s: %w", name, err)
+		}
+		kx := knownXorb{prefix: make([]int64, len(chunks)+1)}
+		var stored int64
+		for i := range chunks {
+			size := int64(chunks[i].UncompressedSize)
+			chunks[i].Offset = stored
+			chunks[i].CompressedSize = chunks[i].UncompressedSize
+			chunks[i].Scheme = 0
+			stored += xet.ChunkHeaderSize + size
+			kx.prefix[i+1] = kx.prefix[i] + size
+		}
+		for _, r := range k.Ranges {
+			if r.ChunkStart < r.ChunkEnd && int64(r.ChunkEnd) <= int64(len(chunks)) && r.FileOffset >= 0 {
+				kx.ranges = append(kx.ranges, r)
+			}
+		}
+		if len(kx.ranges) == 0 {
+			continue
+		}
+		sx := xet.StagedXorb{Hash: hash, Size: stored, Chunks: chunks}
+		if err := sx.CheckLayout(); err != nil {
+			return err
+		}
+		x.staged[hash] = sx
+		x.known[hash] = kx
+	}
+	var total int64
+	for _, sx := range x.staged {
+		total += int64(len(sx.Chunks))
+	}
+	if total > maxChunks {
+		return fmt.Errorf("%w: the shard's xorbs hold %d chunks, more than %d", xet.ErrLimit, total, maxChunks)
+	}
+	return nil
+}
+
+// cover returns the placed range that covers chunk pos and reaches furthest,
+// so a term one range holds is read in one span. Ranges in bad are skipped.
+func (k knownXorb) cover(pos uint32, bad map[registry.HFPlacedRange]bool) (registry.HFPlacedRange, bool) {
+	var best registry.HFPlacedRange
+	found := false
+	for _, r := range k.ranges {
+		if !bad[r] && r.ChunkStart <= pos && pos < r.ChunkEnd && (!found || r.ChunkEnd > best.ChunkEnd) {
+			best, found = r, true
+		}
+	}
+	return best, found
+}
+
+// covers reports whether placed ranges hold every chunk of [start, end).
+func (k knownXorb) covers(start, end uint32) bool {
+	for pos := start; pos < end; {
+		r, ok := k.cover(pos, nil)
+		if !ok {
+			return false
+		}
+		pos = r.ChunkEnd
+	}
+	return true
 }
 
 func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt route, g grant) {
@@ -284,7 +409,7 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 	// and the chunks they hold. Only term xorbs are read, so only they are
 	// leased; a xorb named by CAS info alone is never used.
 	names := shardTermXorbNames(shard)
-	if err := h.checkShardWork(r.Context(), rt.repo, g.actor, names); err != nil {
+	if err := h.checkShardWork(r.Context(), rt.repo, g.actor, names, shardTerms(shard, names)); err != nil {
 		h.writeShardFault(w, r, err)
 		return
 	}
@@ -318,9 +443,46 @@ func (h *handler) handleCASShard(w http.ResponseWriter, r *http.Request, rt rout
 		h.writeShardFault(w, r, err)
 		return
 	}
+	// A xorb that is not staged may be one a commit consumed, which the
+	// repository still knows through files placed in it.
+	var unstaged []string
+	for _, n := range names {
+		if hash, err := xet.ParseHash(n); err == nil {
+			if _, ok := xorbs.staged[hash]; !ok {
+				unstaged = append(unstaged, n)
+			}
+		}
+	}
+	if len(unstaged) > 0 {
+		// Refuse terms the kept chunk lists cannot hold before the query, so what it
+		// is given is already inside each list.
+		terms, err := h.validKnownTerms(r.Context(), rt.repo, shardTerms(shard, unstaged), unstaged)
+		if errors.Is(err, errBadKnownTerm) {
+			writeAPIError(w, hubError{http.StatusBadRequest, "", errUnstagedXorb})
+			return
+		}
+		var known map[string]registry.HFKnownXorb
+		if err == nil {
+			known, err = h.reg.HFXorbKnowledge(r.Context(), rt.repo, terms)
+		}
+		if err == nil {
+			err = xorbs.addKnown(known, h.maxIndexChunks)
+		}
+		if err != nil {
+			h.writeShardFault(w, r, err)
+			return
+		}
+	}
 	for _, f := range shard.Files {
 		for _, t := range f.Terms {
 			if _, ok := xorbs.staged[t.XorbHash]; !ok {
+				writeAPIError(w, hubError{http.StatusBadRequest, "", errUnstagedXorb})
+				return
+			}
+			// Every chunk of a known xorb's term must be held by a placed range.
+			// A range outside the chunk list is left for PlanFile to refuse.
+			if k, ok := xorbs.known[t.XorbHash]; ok && t.ChunkStart < t.ChunkEnd &&
+				int(t.ChunkEnd) < len(k.prefix) && !k.covers(t.ChunkStart, t.ChunkEnd) {
 				writeAPIError(w, hubError{http.StatusBadRequest, "", errUnstagedXorb})
 				return
 			}
@@ -375,6 +537,45 @@ func (h *handler) streamShard(w http.ResponseWriter, r *http.Request, rt route, 
 const errUnstagedXorb = "a referenced xorb was not uploaded to this repository by this user; " +
 	"if the client reused a local cache, clear HF_XET_CACHE and upload again"
 
+// shardTerms lists the terms of the shard that name one of these xorbs, so the
+// knowledge read can fetch the ranges each term needs.
+func shardTerms(s xet.Shard, names []string) []registry.HFXorbTerm {
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	var out []registry.HFXorbTerm
+	for _, f := range s.Files {
+		for _, t := range f.Terms {
+			if x := t.XorbHash.String(); want[x] {
+				out = append(out, registry.HFXorbTerm{Xorb: x, ChunkStart: t.ChunkStart, ChunkEnd: t.ChunkEnd})
+			}
+		}
+	}
+	return out
+}
+
+// errBadKnownTerm marks a term over a xorb whose kept chunk list is missing, or
+// whose chunks are not inside it.
+var errBadKnownTerm = errors.New("a term the kept chunk list cannot hold")
+
+// validKnownTerms checks every term of a known xorb against the kept chunk
+// count: the xorb must have a list, and the term must be a non-empty range
+// inside it. A term outside would be refused by PlanFile anyway.
+func (h *handler) validKnownTerms(ctx context.Context, repo string, terms []registry.HFXorbTerm, unstaged []string) ([]registry.HFXorbTerm, error) {
+	counts, err := h.reg.HFXorbKnowledgeCounts(ctx, repo, unstaged)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range terms {
+		n, ok := counts[t.Xorb]
+		if !ok || t.ChunkStart >= t.ChunkEnd || int64(t.ChunkEnd) > n {
+			return nil, errBadKnownTerm
+		}
+	}
+	return terms, nil
+}
+
 // shardTermXorbNames lists the xorbs a shard's terms name, once each. Only these
 // are ever read, so only these are leased.
 func shardTermXorbNames(s xet.Shard) []string {
@@ -392,8 +593,9 @@ func shardTermXorbNames(s xet.Shard) []string {
 }
 
 // checkShardWork refuses a shard that names too many xorbs, or whose staged
-// xorbs hold too many chunks, before their indexes are fetched.
-func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names []string) error {
+// xorbs hold too many chunks, before their indexes are fetched. terms are the
+// shard's terms, which bound the knowledge read.
+func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names []string, terms []registry.HFXorbTerm) error {
 	if len(names) > h.maxXorbs {
 		return fmt.Errorf("%w: the shard's terms name %d xorbs, more than %d", xet.ErrLimit, len(names), h.maxXorbs)
 	}
@@ -405,6 +607,39 @@ func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names 
 	for _, n := range counts {
 		total += n
 	}
+	// Xorbs that are not staged count through what the repository kept of them,
+	// so that reusing a cache costs the same as uploading it.
+	var unstaged []string
+	for _, n := range names {
+		if _, ok := counts[n]; !ok {
+			unstaged = append(unstaged, n)
+		}
+	}
+	kcounts, err := h.reg.HFXorbKnowledgeCounts(ctx, repo, unstaged)
+	if err != nil {
+		return err
+	}
+	for _, n := range kcounts {
+		total += n
+	}
+	// The per-term read returns up to one row per chunk a term spans, so the
+	// chunks the distinct terms of known xorbs span are bounded the same way.
+	seen := map[registry.HFXorbTerm]bool{}
+	var span int64
+	for _, t := range terms {
+		n, ok := kcounts[t.Xorb]
+		if !ok || t.ChunkStart >= t.ChunkEnd || seen[t] {
+			continue
+		}
+		seen[t] = true
+		span += min(int64(t.ChunkEnd), n) - min(int64(t.ChunkStart), n)
+	}
+	if len(seen) > h.maxKnownTerms {
+		return fmt.Errorf("%w: the shard has %d distinct terms of known xorbs, more than %d", xet.ErrLimit, len(seen), h.maxKnownTerms)
+	}
+	if span > h.maxIndexChunks {
+		return fmt.Errorf("%w: the shard's terms of known xorbs span %d chunks, more than %d", xet.ErrLimit, span, h.maxIndexChunks)
+	}
 	if total > h.maxIndexChunks {
 		return fmt.Errorf("%w: the shard's xorbs hold %d chunks, more than %d", xet.ErrLimit, total, h.maxIndexChunks)
 	}
@@ -414,10 +649,7 @@ func (h *handler) checkShardWork(ctx context.Context, repo, actor string, names 
 // stagedXorbs decodes the leased rows. Sindri wrote these indexes, so one that
 // does not decode is an internal fault, not a bad request.
 func stagedXorbs(leased map[string]registry.HFStagedXorb) (shardXorbs, error) {
-	out := shardXorbs{
-		staged: make(map[xet.Hash]xet.StagedXorb, len(leased)),
-		blobs:  make(map[xet.Hash]model.Digest, len(leased)),
-	}
+	out := newShardXorbs(len(leased))
 	for name, row := range leased {
 		hash, err := xet.ParseHash(name)
 		if err != nil {
@@ -492,13 +724,17 @@ func (h *handler) rebuildShard(ctx context.Context, repo, actor string, shard xe
 
 func (h *handler) rebuildFile(ctx context.Context, repo, actor string, f xet.FileInfo, plan xet.FilePlan, xorbs shardXorbs) error {
 	names := planXorbNames(plan)
+	ranges := planFileRanges(plan, xorbs)
 	var want model.Digest
 	if f.SHA256 != nil {
 		want = model.NewDigest(model.AlgorithmSHA256, f.SHA256[:])
 		// A retry: the file is already staged, so only the links are missing. The
 		// link rests on the sha256 claim alone, which is safe: it joins this
 		// caller's own staged blob to this caller's own leased xorbs, in rows
-		// scoped to the caller. It places nothing and reveals nothing.
+		// scoped to the caller. It places nothing and reveals nothing. It records
+		// no ranges: the staged bytes were never checked against these terms, and
+		// a range is repository knowledge once the file is placed. Only a rebuild
+		// that Sindri produced from the terms may say where they landed.
 		size, staged, err := h.reg.HFBlobStaged(ctx, repo, actor, want)
 		if err != nil {
 			return err
@@ -510,13 +746,36 @@ func (h *handler) rebuildFile(ctx context.Context, repo, actor string, f xet.Fil
 			}
 		}
 	}
-	rd := newRebuildReader(ctx, plan, xorbs.blobs, h.reg.OpenHFBlobRange)
+	rd := newRebuildReader(ctx, plan, xorbs, h.reg.OpenHFBlobRange)
+	rd.drop = func(ctx context.Context, xorb xet.Hash, rng registry.HFPlacedRange) {
+		if err := h.reg.DeleteHFXorbRange(ctx, repo, xorb.String(), rng); err != nil {
+			h.log.ErrorContext(ctx, "hugging face shard: dropping a bad xorb range", slog.String("error", err.Error()))
+			return
+		}
+		h.log.WarnContext(ctx, "hugging face shard: dropped a xorb range whose placed bytes do not hash",
+			slog.String("xorb", xorb.String()), slog.String("blob", rng.Blob.String()))
+	}
 	defer rd.stop()
 	_, err := h.reg.StageHFRebuilt(ctx, registry.StageHFRebuiltParams{
-		Repo: repo, Actor: actor, Size: plan.Size, Want: want, Body: rd, XorbHashes: names,
+		Repo: repo, Actor: actor, Size: plan.Size, Want: want, Body: rd, XorbHashes: names, Ranges: ranges,
 		Expires: h.now().Add(registry.HFStagedBlobTTL),
 	})
 	return err
+}
+
+// planFileRanges says where each term of a planned file lands in it: the
+// running sum of the terms' sizes. A commit that places the file keeps them as
+// the repository's knowledge of those xorbs.
+func planFileRanges(p xet.FilePlan, xorbs shardXorbs) []registry.HFFileRange {
+	out := make([]registry.HFFileRange, 0, len(p.Terms))
+	var off int64
+	for _, t := range p.Terms {
+		out = append(out, registry.HFFileRange{XorbHash: t.Xorb.String(), ChunkStart: t.Start, ChunkEnd: t.End, FileOffset: off})
+		for _, c := range xorbs.staged[t.Xorb].Chunks[t.Start:t.End] {
+			off += int64(c.UncompressedSize)
+		}
+	}
+	return out
 }
 
 // planXorbNames lists the xorbs a plan reads, once each.
@@ -535,25 +794,34 @@ func planXorbNames(p xet.FilePlan) []string {
 // openRange opens n bytes of a blob from off.
 type openRange func(ctx context.Context, d model.Digest, off, n int64) (io.ReadCloser, error)
 
-// rebuildReader yields a file's bytes by walking its plan: one bounded range
-// read per term, closed before the next term's opens, with each chunk decoded
-// and re-hashed in turn. It holds at most one chunk.
+// rebuildReader yields a file's bytes by walking its plan. A term on a staged
+// xorb is one bounded range read of the xorb blob, its chunks decoded and
+// re-hashed in turn. A term on a known xorb is read as plaintext from the
+// placed files that hold its chunks, one bounded span per covering range, split
+// by the known sizes and re-hashed against the plan. Each reader is closed
+// before the next opens, and it holds at most one chunk.
 type rebuildReader struct {
 	ctx   context.Context
 	next  func() (xet.TermReads, bool)
 	halt  func()
-	blobs map[xet.Hash]model.Digest
+	xorbs shardXorbs
 	open  openRange
 	term  xet.TermReads
-	i     int
-	rc    io.ReadCloser
-	buf   []byte
-	err   error
+	// i is the next chunk of the term; segLeft the chunks left in the open span.
+	i       int
+	segLeft int
+	rc      io.ReadCloser
+	// cur is the placed range the open span of a known xorb is read from.
+	cur registry.HFPlacedRange
+	// drop, when set, removes a range whose bytes fail the re-hash twice.
+	drop func(ctx context.Context, xorb xet.Hash, rng registry.HFPlacedRange)
+	buf  []byte
+	err  error
 }
 
-func newRebuildReader(ctx context.Context, plan xet.FilePlan, blobs map[xet.Hash]model.Digest, open openRange) *rebuildReader {
+func newRebuildReader(ctx context.Context, plan xet.FilePlan, xorbs shardXorbs, open openRange) *rebuildReader {
 	next, halt := iter.Pull(iter.Seq[xet.TermReads](plan.TermReads))
-	return &rebuildReader{ctx: ctx, next: next, halt: halt, blobs: blobs, open: open}
+	return &rebuildReader{ctx: ctx, next: next, halt: halt, xorbs: xorbs, open: open}
 }
 
 // stop ends the walk and closes the term's reader still open.
@@ -586,34 +854,136 @@ func (r *rebuildReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// chunk decodes the next chunk, moving to the next term when this one is done.
-func (r *rebuildReader) chunk() ([]byte, error) {
-	if r.rc == nil || r.i >= r.term.Len() {
-		if err := r.closeTerm(); err != nil {
-			return nil, err
-		}
+// advance closes the open span and opens the next: the rest of the term, or the
+// next term's first.
+func (r *rebuildReader) advance() error {
+	if err := r.closeTerm(); err != nil {
+		return err
+	}
+	if r.i >= r.term.Len() {
 		t, ok := r.next()
 		if !ok {
-			return nil, io.EOF
+			return io.EOF
 		}
-		blob, ok := r.blobs[t.Term.Xorb]
-		if !ok {
-			return nil, fmt.Errorf("xorb %s has no staged blob", t.Term.Xorb)
+		r.term, r.i = t, 0
+	}
+	xorb := r.term.Term.Xorb
+	if k, ok := r.xorbs.known[xorb]; ok {
+		return r.openKnown(xorb, k)
+	}
+	blob, ok := r.xorbs.blobs[xorb]
+	if !ok {
+		return fmt.Errorf("xorb %s has no staged blob", xorb)
+	}
+	rc, err := r.open(r.ctx, blob, r.term.Offset, r.term.Length)
+	if err != nil {
+		return err
+	}
+	r.rc, r.segLeft = rc, r.term.Len()
+	return nil
+}
+
+// openKnown opens the span of placed plaintext that holds the term's chunks
+// from the next one on, as far as one range reaches.
+func (r *rebuildReader) openKnown(xorb xet.Hash, k knownXorb) error {
+	pos := r.term.Term.Start + uint32(r.i) //nolint:gosec // G115: i is below the term's chunk count, a uint32 range
+	rng, ok := k.cover(pos, r.xorbs.bad)
+	if !ok {
+		return fmt.Errorf("%w: no placed range holds chunk %d of xorb %s", errKnowledgeCorrupt, pos, xorb)
+	}
+	end := min(rng.ChunkEnd, r.term.Term.End)
+	off := rng.FileOffset + k.prefix[pos] - k.prefix[rng.ChunkStart]
+	rc, err := r.open(r.ctx, rng.Blob, off, k.prefix[end]-k.prefix[pos])
+	if err != nil {
+		return err
+	}
+	r.rc, r.segLeft, r.cur = rc, int(end-pos), rng
+	return nil
+}
+
+// chunk yields the next chunk, moving to the next span when this one is done.
+// A chunk of placed plaintext that fails its re-hash, or whose span ends early,
+// sends the read to another range that covers it; only when none is left is
+// the knowledge corrupt. Chunks already yielded were each verified.
+func (r *rebuildReader) chunk() ([]byte, error) {
+	for {
+		if r.rc == nil || r.segLeft == 0 {
+			if err := r.advance(); err != nil {
+				return nil, err
+			}
 		}
-		rc, err := r.open(r.ctx, blob, t.Offset, t.Length)
-		if err != nil {
+		cr := r.term.At(r.i)
+		if _, known := r.xorbs.known[cr.Xorb]; !known {
+			data, err := xet.DecodeChunkAt(r.rc, cr)
+			r.i++
+			r.segLeft--
+			if err != nil {
+				// Nothing reads on after a failure, so the term's reader goes now.
+				_ = r.closeTerm()
+			}
+			return data, err
+		}
+		data, err := readKnownChunk(r.rc, cr)
+		if err == nil {
+			r.i++
+			r.segLeft--
+			return data, nil
+		}
+		if !errors.Is(err, errKnowledgeCorrupt) {
+			_ = r.closeTerm()
 			return nil, err
 		}
-		r.term, r.i, r.rc = t, 0, rc
+		r.abandon(cr, err)
 	}
-	cr := r.term.At(r.i)
-	r.i++
-	data, err := xet.DecodeChunkAt(r.rc, cr)
+}
+
+// abandon gives up the range the failed chunk was read from for the rest of the
+// request. A range that fails a hash is dropped from the repository's knowledge
+// only if reading the same chunk again gives the same bytes, so a transient
+// read fault cannot delete good knowledge.
+func (r *rebuildReader) abandon(cr xet.ChunkRead, cause error) {
+	bad := r.cur
+	_ = r.closeTerm()
+	r.segLeft = 0
+	r.xorbs.bad[bad] = true
+	if r.drop != nil && errors.Is(cause, errChunkMismatch) && r.stillMismatches(cr, bad) {
+		r.drop(r.ctx, cr.Xorb, bad)
+	}
+}
+
+// stillMismatches re-reads the failed chunk from its range and reports whether
+// it fails the hash again. A read that fails is not a mismatch.
+func (r *rebuildReader) stillMismatches(cr xet.ChunkRead, rng registry.HFPlacedRange) bool {
+	k := r.xorbs.known[cr.Xorb]
+	pos := r.term.Term.Start + uint32(r.i) //nolint:gosec // G115: i is below the term's chunk count
+	off := rng.FileOffset + k.prefix[pos] - k.prefix[rng.ChunkStart]
+	rc, err := r.open(r.ctx, rng.Blob, off, int64(cr.UncompressedSize))
 	if err != nil {
-		// Nothing reads on after a failure, so the term's reader goes now.
-		_ = r.closeTerm()
+		return false
 	}
-	return data, err
+	defer func() { _ = rc.Close() }()
+	data := make([]byte, cr.UncompressedSize)
+	if _, err := io.ReadFull(rc, data); err != nil {
+		return false
+	}
+	return xet.ChunkHash(data) != cr.Hash
+}
+
+// readKnownChunk reads one chunk of placed plaintext and checks it against the
+// hash the plan holds. Placed bytes that do not hash are Sindri's own data
+// gone wrong, errKnowledgeCorrupt, not a bad request.
+func readKnownChunk(rc io.Reader, cr xet.ChunkRead) ([]byte, error) {
+	data := make([]byte, cr.UncompressedSize)
+	if _, err := io.ReadFull(rc, data); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("%w: placed bytes of xorb %s end early: %w", errKnowledgeCorrupt, cr.Xorb, err)
+		}
+		return nil, fmt.Errorf("reading placed bytes of xorb %s: %w", cr.Xorb, err)
+	}
+	if xet.ChunkHash(data) != cr.Hash {
+		return nil, fmt.Errorf("%w: a chunk of xorb %s does not hash to its kept entry: %w", errKnowledgeCorrupt, cr.Xorb, errChunkMismatch)
+	}
+	return data, nil
 }
 
 // shardAnswer maps what a shard's verification and rebuild refuse to the answer
@@ -631,7 +1001,7 @@ func (h *handler) shardAnswer(r *http.Request, err error) (hubError, bool) {
 		// rebuild, the lease timeout) is Sindri's fault and falls through to a
 		// logged, retryable 500.
 		return hubError{http.StatusServiceUnavailable, "", "the request ended"}, false
-	case errors.Is(err, registry.ErrStagingStorage), errors.Is(err, cas.ErrSizeMismatch):
+	case errors.Is(err, registry.ErrStagingStorage), errors.Is(err, cas.ErrSizeMismatch), errors.Is(err, errKnowledgeCorrupt):
 		// The store failed, or the staged bytes disagree with the plan that
 		// checked them: Sindri's fault whatever the client sent.
 		e = hubError{http.StatusInternalServerError, "", "internal error"}

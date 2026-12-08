@@ -496,9 +496,10 @@ that variable. Nothing in v1.10.0 depends on Xet.
        rule as an LFS file (decision 9).
    - **Open risk.** `hf_xet` keeps local state and may name a xorb it uploaded earlier. Because
      staging is scoped to (repository, actor) and kept until expiry or until a commit consumes
-     it, an earlier upload by the same actor to the same repository still resolves until then,
-     and one from another actor, repository, after expiry or after the consuming commit is
-     refused. The Xet PR must test a second upload of the same bytes from
+     it, an earlier upload by the same actor to the same repository still resolves until then.
+     *Amended 2026-12-07 (third amendment): a consumed xorb is no longer gone. The repository
+     keeps what it held and rebuilds from the placed file, for any actor.* One from another
+     repository, or one that expired without a commit, is refused. The Xet PR must test a second upload of the same bytes from
      the same machine with the real client, and after the expiry, and if it fails say what to
      set.
    - **Dependencies.** BLAKE3 keyed hashing and an LZ4 frame reader are new modules (for
@@ -1100,7 +1101,8 @@ shard routes are served.
   blobs link that no other staged blob of the scope still links and no shard still leases. The
   link rows root nothing; the xorb rows and staged blob rows do, and dropping a staged blob,
   consumed or expired, drops its links. A xorb the shard names that no file reads has no link and
-  waits for its expiry.
+  waits for its expiry. *The consumed xorb's bytes go, its contents do not: see the third
+  amendment of 2026-12-07.*
   - *Lock, then check.* The consume first locks the candidate xorb rows, in hash order, and
     then deletes the unleased ones in a second statement. That statement's snapshot is taken
     after the locks are held, so it sees every lease committed before them, and a lease taken
@@ -1137,3 +1139,129 @@ shard routes are served.
 - **Decision 4, now live, and the docs wait.** Xet upload is on. `docs/clients/huggingface.md`
   and the UI hint still tell users of `huggingface_hub` 2.x to set `HF_HUB_DISABLE_XET=1`; both
   change in PR 4, after the real-client proof, not before it.
+
+Amended 2026-12-07, after PR 3 shipped and before the real-client proof (SIN-136, PR 3b of the Xet
+work). Consume at commit, as decided above, breaks a client that trusts its own cache.
+
+- **Decision 4, the evidence.** `hf_xet` keeps the shards it uploaded in a local cache for three
+  weeks (`MDB_SHARD_LOCAL_CACHE_EXPIRATION`, xet-core `constants.rs:19`). The cache is keyed by
+  the endpoint, so each Sindri repository has its own, and the client trusts it without asking
+  the server (`native.rs:173-233,325-335`). A later upload that partly overlaps an earlier one
+  therefore names xorbs it does not send. With consume at commit, those xorbs are gone; with the
+  24-hour expiry they are gone too. The client gets a 400, and a 400 is fatal to it. Its retry
+  wrapper never retries a 4xx (`retry_wrapper.rs:586`), and it ignores `Retry-After`. The only
+  fix on the user's side is deleting `HF_XET_CACHE`.
+- **Decision 4, the user's decision (2026-12-07): keep what a consumed xorb held, and rebuild
+  from the placed file.** The bytes of a consumed xorb are still deleted at commit. The commit
+  keeps its **chunk list** and **where each of its chunk ranges landed** in the placed file, and
+  a later shard that names the xorb is rebuilt from that file's plaintext. Migration 00027 adds
+  three tables, all additive, so a binary from before it never reads them:
+  - `hf_xorb_chunks`: the staged row's `chunk_index` as it was, per (repository, xorb hash).
+  - `hf_staged_blob_ranges`: written by `StageHFRebuilt` when a rebuild places each term (xorb,
+    chunk range, file offset), keyed to the staged blob and dropped with it by cascade.
+  - `hf_xorb_ranges`: where `ConsumeHFStaged` promotes those ranges, in its transaction, for the
+    blobs the commit placed. The promotion skips nothing a placed range already covers: xet-core
+    fragments a new xorb into many short terms, and an older file can be deleted later, so the
+    newer file's range is what keeps that knowledge. Identical (xorb, chunks, blob, offset) rows
+    are one, by the primary key. A hostile writer could still grow one xorb's rows without
+    bound, so the promotion adds nothing to a xorb that already has
+    `maxPromotedRangesPerXorb` (4096) ranges in the repository. `CopyHFStagedXorbChunks` copies
+    the chunk lists in the same transaction, before the xorb rows are deleted, and on a list
+    that is already kept it refreshes `created_at` (see the purge below).
+  - The consume runs **detached** from the request (`context.WithoutCancel`, 30 s timeout),
+    because it now carries knowledge: a client that disconnects after the commit must not lose
+    it. A failure is still only logged, and the rows expire.
+- **Decision 4, repository scope, not actor scope.** Knowledge is keyed by repository. A xorb
+  hash is content, and the file it went into is now repository content, readable by anyone who
+  may read the repository (`auth.Authorize` has already run). The same hash in another
+  repository is another row: it is never consulted. This is the reason the actor scope of staged
+  xorbs does not carry over, and it gives a second actor holding the same cache the same result.
+- **Decision 4, placement is checked on every read (I2).** The `hf_placed_blobs` view lists the
+  blobs placed in each repository: a `repository_blobs` row, or a `files` row not gone upstream.
+  It mirrors those two branches of `ListPlacingRepositories` (the predicate behind
+  `CheckPlacement`); the other branches place manifests, which a range never names. A hosted
+  Hugging Face commit places through `files`, so `repository_blobs` alone would miss every
+  committed file. `ListHFXorbPlacedRanges` and `ListHFXorbKnowledgeCounts` join the view in the
+  same statement that reads the ranges, so a range whose file was removed is never returned and
+  nothing caches the answer.
+- **Decision 4, every chunk is re-hashed.** The rebuild reads the placed file by a bounded range
+  read per term and hashes each chunk with `ChunkHash` against the kept chunk list before its
+  bytes reach `cas`. The kept list is not trusted for the shard either: `PlanFile` recomputes
+  term sizes, verification hashes and the file hash from it exactly as it does for a staged
+  index, and the file's sha256 is computed by Sindri. The staged layout of a known xorb is
+  synthetic (every chunk stored), only so the plan and `CheckLayout` accept it; reads go to the
+  ranges, never to those offsets.
+- **Decision 4, bounds.** `HFXorbKnowledge` reads **per term**, not per xorb. The handler passes
+  the (xorb, chunk start, chunk end) of every term that names a known xorb, and for each the
+  query returns the placed ranges that intersect it, at most `end - start` of them (a minimum
+  cover never needs more), the widest overlap first and then the newest, through `unnest` over
+  arrays and a `LATERAL` subquery. A first design capped a xorb at its 16 widest ranges; sparse
+  edits give one xorb hundreds of short ranges, and the cap dropped the ones a later term
+  needed. The rows returned are bounded by the chunks the terms span, and `checkShardWork`
+  refuses (413) a shard whose distinct known terms span more than `maxShardIndexChunks`, so the
+  read is bounded by the same cap. The adapter merges the ranges of all terms of a xorb into
+  one set that `cover` and the reader use. After the lists are fetched, `addKnown` re-sums the
+  chunks of every staged and known xorb against the cap and refuses with 413 if they exceed it,
+  which closes the race between counting and fetching. The terms are validated
+  before the query: a term over a xorb with no kept list, or with `start >= end` or
+  `end > chunk_count`, is refused with the 400 cache hint, and the query itself joins
+  `hf_xorb_chunks` and limits each term to `least(end, chunk_count) - least(start, chunk_count)`,
+  so a client-claimed width never sets the row limit. A shard with more than
+  `maxShardKnownTerms` (65536) distinct known terms is refused with 413. `checkShardWork` counts a known xorb's chunks (`HFXorbKnowledgeCounts`, no index read) toward
+  `MaxShardChunks` like a staged one, so reusing a cache costs what uploading it would. A xorb
+  that is staged by this actor wins over the kept knowledge: one source per xorb.
+- **Decision 4, defence against poisoned knowledge.**
+  - *A retry-skip records no ranges.* When a shard is retried and its file is already staged
+    with the same size, `LinkHFBlobXorbs` runs. It **takes no ranges parameter**, so the
+    defence lives in the API and not in a caller passing `nil`. That path rests on a sha256
+    claim and never read the terms against the bytes. A range is repository knowledge once the
+    file is placed, so only a rebuild Sindri itself produced from the terms may say where they
+    landed; otherwise a client could stage a file, claim the terms in a shard, and teach the
+    repository ranges that point at the wrong bytes.
+  - *A mismatch falls back, and deletes only when confirmed.* When a chunk read does not hash,
+    the reader gives up that range for the rest of the request and tries another range that
+    covers the chunk. It deletes the range (`DeleteHFXorbRange`, this repository's row only, no
+    bytes) only if the failed chunk read **again** from the same range fails the hash again, and
+    only for a mismatch, not for a read that failed or ended early. The comparison is against
+    a chunk list Sindri copied from a staged xorb whose chunks it had hashed itself, so the
+    list is trusted and the file is the suspect. A transient read fault cannot delete good
+    knowledge. A chunk no range can supply makes the shard fail as Sindri's fault: a logged
+    `500` (`errKnowledgeCorrupt`), which the v2 stream reports with `retryable: true`.
+- **Decision 4, the garbage collector.** Ranges hold a foreign key to `blobs`, which is what
+  makes the collector's order matter: `internal/gc` deletes a collected blob's ranges (the
+  `xorb ranges` step) before the blob row, in the same transaction that deletes its other
+  rows. A blob the collector takes is unplaced, so its ranges were already dead. Ranges root
+  nothing: no GC mark query reads them, so knowledge never keeps a blob alive. `DeleteExpiredHFStaging` also
+  drops ranges whose blob is no longer placed and then chunk lists with no placed range, so
+  the tables do not outgrow the files. A chunk list goes only when it is also **more than an
+  hour old**. A consume promotes ranges and keeps the list in one transaction, but the
+  purge's statements share one snapshot that can predate that commit and see a list with no
+  range yet. The copy refreshes `created_at` on conflict, so a list a consume just used is
+  never old enough for an older snapshot to take.
+- **Decision 4, rollback.** A binary from before migration 00027 does not read the new tables
+  but also does not know to delete ranges before a blob. Its collector fails the foreign key on
+  a blob that has ranges and skips it, so such blobs **leak until the next upgrade**, with no
+  data loss and nothing served wrongly. The migration is backward compatible for one version as
+  the working agreement requires.
+- **Decision 4, rejected: a TTL of 22 days or more.** Keeping every xorb for as long as the
+  client's cache outlasts (three weeks) is a second copy of every Xet upload for that long. The
+  bytes are already in the placed file, so the registry's operator would pay double storage for
+  nothing the client can use. *This is also why consume at commit stays.*
+- **Decision 4, rejected: ask the client to re-upload.** There is no client path for it. A 400
+  from the shard route is fatal in `hf_xet`, a 5xx is retried but with the same cached terms,
+  and `Retry-After` is ignored. An answer that says "send the xorb again" has no way to reach
+  the part of the client that could.
+- **Decision 4, rejected: plain consume at commit, as shipped in PR 3.** It is correct for one
+  upload and wrong for the next one whose files overlap the first in even a single xorb.
+- **Decision 4, what still fails.** Each of these is a `400` that says to clear `HF_XET_CACHE` and
+  upload again:
+  - an upload whose shard was never committed and whose xorbs have expired (24 hours, plus a
+    lease), since nothing was placed to rebuild from;
+  - a term naming a xorb whose placed file was later deleted (or marked gone upstream), since
+    the view no longer lists it;
+  - a term whose chunks are not covered by the placed ranges that intersect it (a partial
+    overlap that none of the earlier files holds). Chunks held by ranges of two different files
+    are covered.
+  The 400 is decided at the edge, before any rebuild, from the staged and kept knowledge
+  together (`knownXorb.covers`). A placed file that turns out to disagree with its kept list
+  during the rebuild is different: it is Sindri's fault, and a `500`.

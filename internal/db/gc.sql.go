@@ -217,6 +217,17 @@ func (q *Queries) GCDeleteExpiredStagedXorbs(ctx context.Context, blobDigest str
 	return err
 }
 
+const gCDeleteHFXorbRangesOfBlob = `-- name: GCDeleteHFXorbRangesOfBlob :exec
+DELETE FROM hf_xorb_ranges WHERE blob_digest = $1
+`
+
+// A blob being collected is unplaced, so the knowledge of where xorb chunks sit
+// inside it is dead. The rows reference the blob, so they go before it.
+func (q *Queries) GCDeleteHFXorbRangesOfBlob(ctx context.Context, blobDigest string) error {
+	_, err := q.db.Exec(ctx, gCDeleteHFXorbRangesOfBlob, blobDigest)
+	return err
+}
+
 const gCDeleteManifestEdges = `-- name: GCDeleteManifestEdges :exec
 DELETE FROM manifest_children WHERE parent_digest = $1
 `

@@ -61,6 +61,7 @@ type Options struct {
 	actorWait      time.Duration
 	maxXorbs       int
 	maxIndexChunks int64
+	maxKnownTerms  int
 }
 
 // Handler returns the /huggingface handler. Mount it with
@@ -98,6 +99,7 @@ func Handler(opts Options) http.Handler {
 	h.actorWait = cmp.Or(opts.actorWait, actorSlotWait)
 	h.maxXorbs = cmp.Or(opts.maxXorbs, maxShardXorbs)
 	h.maxIndexChunks = cmp.Or(opts.maxIndexChunks, int64(maxShardIndexChunks))
+	h.maxKnownTerms = cmp.Or(opts.maxKnownTerms, maxShardKnownTerms)
 	h.authenticate = auth.Middleware(opts.Auth, denyUnauthenticated)
 	return http.HandlerFunc(h.serve)
 }
@@ -126,6 +128,7 @@ type handler struct {
 	actorWait      time.Duration
 	maxXorbs       int
 	maxIndexChunks int64
+	maxKnownTerms  int
 	// noDeadline logs once that read deadlines are unsupported.
 	noDeadline sync.Once
 	requestID  func(context.Context) string

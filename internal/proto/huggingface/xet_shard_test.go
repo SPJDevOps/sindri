@@ -62,7 +62,7 @@ func TestShardWriter_RoundTripsThroughParseShard(t *testing.T) {
 // stagedFor is what the registry would give back for xorbs: the plan's view,
 // with each xorb's blob named by its own hash.
 func stagedFor(xs ...testXorb) shardXorbs {
-	out := shardXorbs{staged: map[xet.Hash]xet.StagedXorb{}, blobs: map[xet.Hash]model.Digest{}}
+	out := newShardXorbs(0)
 	for _, x := range xs {
 		out.staged[x.hash()] = xet.StagedXorb{Hash: x.hash(), Size: x.parsed.Size, Chunks: x.parsed.Chunks}
 	}
@@ -182,7 +182,7 @@ func TestRebuildReader_YieldsTheFileWithOneBoundedRangePerTerm(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := &openerFor{blobs: map[model.Digest][]byte{digest: a.raw}}
-	rd := newRebuildReader(t.Context(), plan, xs.blobs, o.openRange)
+	rd := newRebuildReader(t.Context(), plan, xs, o.openRange)
 	defer rd.stop()
 	// Small reads force the reader to hold a chunk across calls.
 	var got bytes.Buffer
@@ -218,7 +218,7 @@ func TestRebuildReader_RefusesChunkBytesThatAreNotTheIndexed(t *testing.T) {
 	corrupt := bytes.Clone(a.raw)
 	corrupt[20] ^= 1
 	o := &openerFor{blobs: map[model.Digest][]byte{digest: corrupt}}
-	rd := newRebuildReader(t.Context(), plan, xs.blobs, o.openRange)
+	rd := newRebuildReader(t.Context(), plan, xs, o.openRange)
 	defer rd.stop()
 	if _, err := io.ReadAll(rd); !errors.Is(err, xet.ErrBadReconstruction) {
 		t.Fatalf("err = %v, want ErrBadReconstruction", err)
@@ -512,5 +512,278 @@ func TestShardAnswer_OnlyTheClientsOwnEndedRequestIsAQuiet503(t *testing.T) {
 				t.Errorf("logged = %v, want %v: %q", logged, tc.wantLogged, logs.String())
 			}
 		})
+	}
+}
+
+// knownFor makes the shard xorbs of consumed xorbs the repository still knows:
+// the kept chunk list, and the placed ranges given for each.
+func knownFor(t *testing.T, ranges map[testXorbKey][]registry.HFPlacedRange, xs ...testXorb) shardXorbs {
+	t.Helper()
+	out := newShardXorbs(0)
+	known := map[string]registry.HFKnownXorb{}
+	for _, x := range xs {
+		known[x.hash().String()] = registry.HFKnownXorb{
+			ChunkIndex: xet.EncodeIndex(x.parsed.Chunks), ChunkCount: len(x.parsed.Chunks), Ranges: ranges[testXorbKey(x.hash())],
+		}
+	}
+	if err := out.addKnown(known, 1<<20); err != nil {
+		t.Fatalf("addKnown: %v", err)
+	}
+	return out
+}
+
+type testXorbKey xet.Hash
+
+func plain(x testXorb, start, end int) []byte {
+	var b []byte
+	for _, c := range x.data[start:end] {
+		b = append(b, c...)
+	}
+	return b
+}
+
+func TestAddKnown_BuildsAStoredLayoutThatPassesCheckLayout(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2), chunkOf(300, 3))
+	d := model.NewDigest(model.AlgorithmSHA256, make([]byte, 32))
+	xs := knownFor(t, map[testXorbKey][]registry.HFPlacedRange{
+		testXorbKey(a.hash()): {{ChunkStart: 0, ChunkEnd: 3, Blob: d, FileOffset: 0}},
+	}, a)
+	sx, ok := xs.staged[a.hash()]
+	if !ok {
+		t.Fatal("known xorb not added")
+	}
+	if err := sx.CheckLayout(); err != nil {
+		t.Fatalf("CheckLayout: %v", err)
+	}
+	if sx.Size != 108+208+308 || sx.Chunks[2].Offset != 108+208 || sx.Chunks[1].CompressedSize != 200 || sx.Chunks[1].Scheme != 0 {
+		t.Errorf("layout = size %d, chunks %+v", sx.Size, sx.Chunks)
+	}
+	if _, ok := xs.blobs[a.hash()]; ok {
+		t.Error("a known xorb must have no staged blob")
+	}
+}
+
+func TestAddKnown_TheStagedCopyWinsOverKnowledge(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1))
+	xs := stagedFor(a)
+	d := model.NewDigest(model.AlgorithmSHA256, make([]byte, 32))
+	err := xs.addKnown(map[string]registry.HFKnownXorb{a.hash().String(): {
+		ChunkIndex: xet.EncodeIndex(a.parsed.Chunks), Ranges: []registry.HFPlacedRange{{ChunkStart: 0, ChunkEnd: 1, Blob: d}},
+	}}, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := xs.known[a.hash()]; ok {
+		t.Error("a staged xorb was also made known")
+	}
+}
+
+func TestAddKnown_RefusesMoreChunksThanTheCapOnceTheListsAreFetched(t *testing.T) {
+	a := newTestXorb(t, chunkOf(10, 1), chunkOf(10, 2), chunkOf(10, 3))
+	b := newTestXorb(t, chunkOf(10, 4), chunkOf(10, 5))
+	d := model.NewDigest(model.AlgorithmSHA256, make([]byte, 32))
+	tests := []struct {
+		name    string
+		max     int64
+		wantErr bool
+	}{
+		{"AtTheCapIsAllowed", 5, false},
+		{"OneOverTheCapIsRefused", 4, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			xs := stagedFor(a)
+			err := xs.addKnown(map[string]registry.HFKnownXorb{b.hash().String(): {
+				ChunkIndex: xet.EncodeIndex(b.parsed.Chunks), Ranges: []registry.HFPlacedRange{{ChunkStart: 0, ChunkEnd: 2, Blob: d}},
+			}}, tc.max)
+			if got := errors.Is(err, xet.ErrLimit); got != tc.wantErr {
+				t.Fatalf("addKnown error = %v, want ErrLimit %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestKnownXorb_CoversOnlyWhatPlacedRangesHold(t *testing.T) {
+	a := newTestXorb(t, chunkOf(10, 1), chunkOf(10, 2), chunkOf(10, 3), chunkOf(10, 4))
+	d := model.NewDigest(model.AlgorithmSHA256, make([]byte, 32))
+	xs := knownFor(t, map[testXorbKey][]registry.HFPlacedRange{testXorbKey(a.hash()): {
+		{ChunkStart: 0, ChunkEnd: 2, Blob: d}, {ChunkStart: 2, ChunkEnd: 3, Blob: d, FileOffset: 20},
+		{ChunkStart: 3, ChunkEnd: 3, Blob: d}, // empty: dropped
+		{ChunkStart: 3, ChunkEnd: 9, Blob: d}, // past the chunk list: dropped
+	}}, a)
+	k := xs.known[a.hash()]
+	tests := []struct {
+		name       string
+		start, end uint32
+		want       bool
+	}{
+		{"InsideOneRange", 0, 2, true},
+		{"AcrossTwoRanges", 1, 3, true},
+		{"IntoAChunkNoRangeHolds", 2, 4, false},
+		{"AChunkNoRangeHolds", 3, 4, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := k.covers(tc.start, tc.end); got != tc.want {
+				t.Errorf("covers(%d,%d) = %v, want %v", tc.start, tc.end, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRebuildReader_RebuildsKnownTermsFromPlacedPlaintext(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2), chunkOf(300, 3))
+	b := newTestXorb(t, chunkOf(50, 4), chunkOf(60, 5))
+	d1 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{1}, 32))
+	d2 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{2}, 32))
+	// d1 holds a's chunks 0-2 after 7 bytes of something else; d2 holds a's
+	// chunk 2 at its start and b's chunks 0-2 after it.
+	blob1 := append(bytes.Repeat([]byte{9}, 7), plain(a, 0, 2)...)
+	blob2 := append(plain(a, 2, 3), plain(b, 0, 2)...)
+	xs := knownFor(t, map[testXorbKey][]registry.HFPlacedRange{
+		testXorbKey(a.hash()): {{ChunkStart: 0, ChunkEnd: 2, Blob: d1, FileOffset: 7}, {ChunkStart: 2, ChunkEnd: 3, Blob: d2, FileOffset: 0}},
+		testXorbKey(b.hash()): {{ChunkStart: 0, ChunkEnd: 2, Blob: d2, FileOffset: 300}},
+	}, a, b)
+	// Term 1 spans two of a's ranges; term 2 is inside one; term 3 is b.
+	f, content := newTestFile(span{a, 0, 3}, span{a, 1, 2}, span{b, 1, 2}, span{b, 0, 2})
+	plan, err := xet.PlanFile(f, xs.staged, maxObjectBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &openerFor{blobs: map[model.Digest][]byte{d1: blob1, d2: blob2}}
+	rd := newRebuildReader(t.Context(), plan, xs, o.openRange)
+	defer rd.stop()
+	var got bytes.Buffer
+	if _, err := io.CopyBuffer(&got, struct{ io.Reader }{rd}, make([]byte, 37)); err != nil {
+		t.Fatalf("reading: %v", err)
+	}
+	if !bytes.Equal(got.Bytes(), content) {
+		t.Errorf("rebuilt %d bytes, want %d, and they differ", got.Len(), len(content))
+	}
+	if o.maxOpen != 1 || o.open != 0 {
+		t.Errorf("max open %d, left open %d, want 1 and 0", o.maxOpen, o.open)
+	}
+	want := [][2]int64{{7, 300}, {0, 300}, {107, 200}, {350, 60}, {300, 110}}
+	if fmt.Sprint(o.ranges) != fmt.Sprint(want) {
+		t.Errorf("ranges = %v, want %v", o.ranges, want)
+	}
+}
+
+func TestRebuildReader_PlacedBytesThatDoNotHashAreKnowledgeCorruptNotABadRequest(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2))
+	d := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{1}, 32))
+	tests := []struct {
+		name string
+		blob []byte
+	}{
+		{"AFlippedByte", func() []byte { b := plain(a, 0, 2); b[150] ^= 1; return b }()},
+		{"AShiftedOffset", append([]byte{0}, plain(a, 0, 2)...)},
+		{"ABlobThatEndsEarly", plain(a, 0, 2)[:250]},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			xs := knownFor(t, map[testXorbKey][]registry.HFPlacedRange{
+				testXorbKey(a.hash()): {{ChunkStart: 0, ChunkEnd: 2, Blob: d}},
+			}, a)
+			f, _ := newTestFile(span{a, 0, 2})
+			plan, err := xet.PlanFile(f, xs.staged, maxObjectBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			blob := tc.blob
+			o := &openerFor{blobs: map[model.Digest][]byte{d: append(blob, make([]byte, 400)...)}}
+			if tc.name == "ABlobThatEndsEarly" {
+				o.blobs[d] = blob
+			}
+			rd := newRebuildReader(t.Context(), plan, xs, func(ctx context.Context, dg model.Digest, off, n int64) (io.ReadCloser, error) {
+				// A short blob serves what it has, as a store answering a range past the end does not.
+				raw := o.blobs[dg]
+				return o.openRange(ctx, dg, off, min(n, int64(len(raw))-off))
+			})
+			defer rd.stop()
+			_, err = io.ReadAll(rd)
+			if !errors.Is(err, errKnowledgeCorrupt) || errors.Is(err, xet.ErrBadReconstruction) {
+				t.Fatalf("err = %v, want errKnowledgeCorrupt only", err)
+			}
+			if o.open != 0 {
+				t.Errorf("%d ranges left open after a failure", o.open)
+			}
+		})
+	}
+}
+
+func TestPlanFileRanges_AreTheRunningSumOfTermSizesForStagedAndKnownXorbs(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2), chunkOf(300, 3))
+	b := newTestXorb(t, chunkOf(50, 4), chunkOf(60, 5))
+	d := model.NewDigest(model.AlgorithmSHA256, make([]byte, 32))
+	xs := knownFor(t, map[testXorbKey][]registry.HFPlacedRange{
+		testXorbKey(b.hash()): {{ChunkStart: 0, ChunkEnd: 2, Blob: d}},
+	}, b)
+	xs.staged[a.hash()] = stagedFor(a).staged[a.hash()]
+	f, _ := newTestFile(span{a, 1, 3}, span{b, 0, 1}, span{a, 0, 1}, span{b, 1, 2})
+	plan, err := xet.PlanFile(f, xs.staged, maxObjectBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := planFileRanges(plan, xs)
+	want := []registry.HFFileRange{
+		{XorbHash: a.hash().String(), ChunkStart: 1, ChunkEnd: 3, FileOffset: 0},
+		{XorbHash: b.hash().String(), ChunkStart: 0, ChunkEnd: 1, FileOffset: 500},
+		{XorbHash: a.hash().String(), ChunkStart: 0, ChunkEnd: 1, FileOffset: 550},
+		{XorbHash: b.hash().String(), ChunkStart: 1, ChunkEnd: 2, FileOffset: 650},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("ranges = %+v\nwant     %+v", got, want)
+	}
+}
+
+func TestRebuildReader_FallsBackToAnotherCoveringRangeAndDropsOnlyAConfirmedBadOne(t *testing.T) {
+	a := newTestXorb(t, chunkOf(100, 1), chunkOf(200, 2))
+	d1 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{1}, 32))
+	d2 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{2}, 32))
+	d3 := model.NewDigest(model.AlgorithmSHA256, bytes.Repeat([]byte{3}, 32))
+	tampered := plain(a, 0, 2)
+	tampered[10] ^= 1
+	xs := knownFor(t, map[testXorbKey][]registry.HFPlacedRange{
+		testXorbKey(a.hash()): {
+			{ChunkStart: 0, ChunkEnd: 2, Blob: d1}, // tampered, listed first
+			{ChunkStart: 0, ChunkEnd: 2, Blob: d3}, // too short to read: not a hash mismatch
+			{ChunkStart: 0, ChunkEnd: 2, Blob: d2},
+		},
+	}, a)
+	f, content := newTestFile(span{a, 0, 2})
+	plan, err := xet.PlanFile(f, xs.staged, maxObjectBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &openerFor{blobs: map[model.Digest][]byte{d1: tampered, d2: plain(a, 0, 2), d3: plain(a, 0, 2)[:50]}}
+	read := func() ([]registry.HFPlacedRange, [][2]int64) {
+		var dropped []registry.HFPlacedRange
+		o.ranges = nil
+		rd := newRebuildReader(t.Context(), plan, xs, func(ctx context.Context, d model.Digest, off, n int64) (io.ReadCloser, error) {
+			return o.openRange(ctx, d, off, min(n, int64(len(o.blobs[d]))-off))
+		})
+		rd.drop = func(_ context.Context, _ xet.Hash, r registry.HFPlacedRange) { dropped = append(dropped, r) }
+		defer rd.stop()
+		got, err := io.ReadAll(rd)
+		if err != nil {
+			t.Fatalf("reading: %v", err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Fatal("rebuilt bytes differ")
+		}
+		return dropped, o.ranges
+	}
+	dropped, _ := read()
+	if len(dropped) != 1 || dropped[0].Blob != d1 {
+		t.Errorf("dropped %+v, want only the tampered range", dropped)
+	}
+	if o.open != 0 {
+		t.Errorf("%d ranges left open", o.open)
+	}
+	// The bad ranges are not tried again for the rest of the request.
+	dropped, _ = read()
+	if len(dropped) != 0 {
+		t.Errorf("a second read dropped %+v", dropped)
 	}
 }

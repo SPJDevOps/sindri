@@ -1404,3 +1404,34 @@ func TestGC_FlaggedProxyFileKeepsItsBytesUntilRetentionRemovesTheRow(t *testing.
 	f.collect()
 	f.assertCollected("blob of a file retention removed", blob.Digest)
 }
+
+func TestGC_CollectingAnUnplacedBlobDeletesItsXorbRangesFirst(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	if _, err := f.reg.CreateRepository(ctx, registry.CreateRepositoryParams{
+		Name: "hf", Type: model.RepoTypeHosted, Protocol: model.ProtocolHuggingFace,
+	}); err != nil {
+		t.Fatalf("CreateRepository: %v", err)
+	}
+	file := "a rebuilt file nobody placed"
+	fd, err := f.reg.StageHFRebuilt(ctx, registry.StageHFRebuiltParams{
+		Repo: "hf", Actor: "a", Size: int64(len(file)), Want: sha256Of([]byte(file)), Body: strings.NewReader(file),
+		Expires: time.Now().Add(time.Hour),
+		Ranges:  []registry.HFFileRange{{XorbHash: "x", ChunkStart: 0, ChunkEnd: 1, FileOffset: 0}},
+	})
+	if err != nil {
+		t.Fatalf("StageHFRebuilt: %v", err)
+	}
+	if err := f.reg.ConsumeHFStaged(ctx, "hf", "a", []model.Digest{fd}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges WHERE blob_digest = $1`, fd.String()); n != 1 {
+		t.Fatalf("%d promoted ranges, want 1", n)
+	}
+	f.age()
+	f.collect()
+	f.assertCollected("an unplaced blob that has xorb ranges", fd)
+	if n := f.count(`SELECT count(*) FROM hf_xorb_ranges`); n != 0 {
+		t.Errorf("%d ranges of the collected blob remain", n)
+	}
+}

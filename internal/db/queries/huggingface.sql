@@ -225,6 +225,97 @@ INSERT INTO hf_staged_blob_xorbs (repo_id, actor, blob_digest, xorb_hash)
 SELECT $1, $2, $3, unnest(sqlc.arg('hashes')::text[])
 ON CONFLICT DO NOTHING;
 
+-- name: InsertHFStagedBlobRanges :exec
+-- Records where the terms of a rebuilt staged file landed in it. The staged blob
+-- row must exist: the foreign key says so. A retry repeats rows harmlessly.
+INSERT INTO hf_staged_blob_ranges (repo_id, actor, blob_digest, xorb_hash, chunk_start, chunk_end, file_offset)
+SELECT $1, $2, $3, unnest(sqlc.arg('xorb_hashes')::text[]), unnest(sqlc.arg('chunk_starts')::int[]),
+       unnest(sqlc.arg('chunk_ends')::int[]), unnest(sqlc.arg('file_offsets')::bigint[])
+ON CONFLICT DO NOTHING;
+
+-- name: PromoteHFStagedBlobRanges :exec
+-- Promotes the ranges of the staged blobs a commit placed to the repository's
+-- knowledge. Run in the consuming transaction, before the staged rows go. It
+-- skips nothing a placed range already covers: an older file may be deleted
+-- later, and the newer file's range is then what keeps the knowledge. Identical
+-- rows are one, by the primary key (xorb, chunks, blob, offset). The cap bounds
+-- what a hostile writer can make one xorb of one repository grow to; a promote
+-- counts the rows before its own insert, so one batch overshoots by at most the
+-- ranges of the consumed blobs.
+INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_digest, file_offset)
+SELECT g.repo_id, g.xorb_hash, g.chunk_start, g.chunk_end, g.blob_digest, g.file_offset
+FROM hf_staged_blob_ranges g
+WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests')::text[])
+  AND (SELECT count(*) FROM hf_xorb_ranges e WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash)
+      < sqlc.arg('max_per_xorb')::bigint
+ON CONFLICT DO NOTHING;
+
+-- name: CopyHFStagedXorbChunks :exec
+-- Keeps the chunk list of every staged xorb of this scope that the named blobs'
+-- ranges refer to, wherever its staged row still exists. A list that is already
+-- kept has its created_at refreshed: the purge removes a list only when it is
+-- old, so a list a consume just used cannot be purged by a sweep that took its
+-- snapshot before the consume committed.
+INSERT INTO hf_xorb_chunks (repo_id, xorb_hash, chunk_count, chunk_index)
+SELECT x.repo_id, x.xorb_hash, x.chunk_count, x.chunk_index
+FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND x.xorb_hash IN (
+      SELECT g.xorb_hash FROM hf_staged_blob_ranges g
+      WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY(sqlc.arg('digests')::text[]))
+ON CONFLICT (repo_id, xorb_hash) DO UPDATE SET created_at = now();
+
+-- name: ListHFXorbPlacedRanges :many
+-- For each term (xorb, chunk_start, chunk_end), the ranges of this repository
+-- that intersect it and whose blob is still placed in it. Placement is checked
+-- here, in the one statement, every time (I2). A term never needs more ranges
+-- than it has chunks, so each is limited to that many: the widest overlap
+-- first, then the newest. The rows are bounded by the chunks the terms span. A
+-- range two terms share comes back once per term; the caller merges.
+SELECT t.xorb_hash::text AS xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset
+FROM (
+    SELECT h.xorb_hash, s.chunk_start, e.chunk_end
+    FROM unnest(sqlc.arg('xorb_hashes')::text[]) WITH ORDINALITY AS h(xorb_hash, n)
+    JOIN unnest(sqlc.arg('starts')::int[]) WITH ORDINALITY AS s(chunk_start, n) ON s.n = h.n
+    JOIN unnest(sqlc.arg('ends')::int[]) WITH ORDINALITY AS e(chunk_end, n) ON e.n = h.n
+) t
+-- The kept chunk list bounds each term, whatever the caller sent: a xorb with
+-- no list yields no rows, and a term is limited to the chunks it spans inside
+-- the list, not to the width the client claimed.
+JOIN hf_xorb_chunks c ON c.repo_id = $1 AND c.xorb_hash = t.xorb_hash
+CROSS JOIN LATERAL (
+    SELECT x.chunk_start, x.chunk_end, x.blob_digest, x.file_offset
+    FROM hf_xorb_ranges x
+    WHERE x.repo_id = $1 AND x.xorb_hash = t.xorb_hash
+      AND x.chunk_start < t.chunk_end AND x.chunk_end > t.chunk_start
+      AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = x.repo_id AND pb.digest = x.blob_digest)
+    ORDER BY (least(x.chunk_end, t.chunk_end) - greatest(x.chunk_start, t.chunk_start)) DESC,
+             x.created_at DESC, x.chunk_start, x.file_offset
+    LIMIT (least(t.chunk_end, c.chunk_count) - least(t.chunk_start, c.chunk_count))
+) r;
+
+-- name: DeleteHFXorbRange :exec
+-- Drops one range the adapter found, twice, to disagree with the bytes it names.
+-- Scoped to the repository; the purge removes a chunk list left with no range.
+DELETE FROM hf_xorb_ranges
+WHERE repo_id = $1 AND xorb_hash = $2 AND chunk_start = $3 AND chunk_end = $4
+  AND blob_digest = $5 AND file_offset = $6;
+
+-- name: ListHFXorbChunkLists :many
+-- The kept chunk lists of these xorbs in this repository, with the index.
+SELECT xorb_hash, chunk_count, chunk_index FROM hf_xorb_chunks
+WHERE repo_id = $1 AND xorb_hash = ANY(sqlc.arg('hashes')::text[]);
+
+-- name: ListHFXorbKnowledgeCounts :many
+-- The chunk count of each xorb that has at least one placed range, without the
+-- index, so a shard's work can be capped before any index is read.
+SELECT c.xorb_hash, c.chunk_count FROM hf_xorb_chunks c
+WHERE c.repo_id = $1 AND c.xorb_hash = ANY(sqlc.arg('hashes')::text[])
+  AND EXISTS (
+      SELECT 1 FROM hf_xorb_ranges r
+      WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
+        AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest));
+
 -- name: LockConsumedHFStagedXorbs :many
 -- Step one of consuming xorbs, in the transaction that deletes the consumed
 -- staged blobs and before it, so the links are still there. Locks, in hash
@@ -274,8 +365,28 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
 ), leases_gone AS (
     DELETE FROM hf_staged_xorb_leases WHERE leased_until <= now() RETURNING 1
+), ranges_gone AS (
+    -- Knowledge whose source blob is no longer placed in its repository is dead.
+    DELETE FROM hf_xorb_ranges r
+    WHERE NOT EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest)
+    RETURNING r.repo_id, r.xorb_hash
+), chunks_gone AS (
+    -- Sibling statements share one snapshot and so do not see ranges_gone's
+    -- deletes: a chunk list is dead when no range of it is still placed. It
+    -- must also be an hour old. A consume promotes ranges and keeps the list in
+    -- one transaction, but this sweep's snapshot can predate that commit and
+    -- see a list with no range yet; the copy refreshes created_at, so a list a
+    -- consume just used is never old enough to go.
+    DELETE FROM hf_xorb_chunks c
+    WHERE c.created_at < now() - interval '1 hour'
+      AND NOT EXISTS (
+        SELECT 1 FROM hf_xorb_ranges r
+        WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
+          AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest))
+    RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone))::bigint AS removed;
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone)
+      + (SELECT count(*) FROM ranges_gone) + (SELECT count(*) FROM chunks_gone))::bigint AS removed;
 
 -- name: GetBlobSize :one
 SELECT size FROM blobs WHERE digest = $1;

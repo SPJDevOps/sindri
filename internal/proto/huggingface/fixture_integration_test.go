@@ -139,6 +139,7 @@ type fixtureOptions struct {
 	actorWait      time.Duration
 	maxXorbs       int
 	maxIndexChunks int64
+	maxKnownTerms  int
 	// stallFloor and stallWindow replace a fill's stall rule, so a test can stall
 	// an upstream in a fraction of a second.
 	stallFloor  int64
@@ -257,7 +258,7 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 			Resolver: resolver, Auth: principals, PublicURL: publicURL,
 			Now: clock.Now, ChunkSize: opts.chunkSize,
 			bodyStall: opts.bodyStall, minBodyRate: opts.minBodyRate, chunkBudget: opts.chunkBudget, xorbSlots: opts.xorbSlots, shardSlots: opts.shardSlots,
-			actorWait: opts.actorWait, maxXorbs: opts.maxXorbs, maxIndexChunks: opts.maxIndexChunks, Logger: logger, RequestID: server.RequestIDFromContext,
+			actorWait: opts.actorWait, maxXorbs: opts.maxXorbs, maxIndexChunks: opts.maxIndexChunks, maxKnownTerms: opts.maxKnownTerms, Logger: logger, RequestID: server.RequestIDFromContext,
 		}),
 		OCI: oci.Handler(oci.Options{Resolver: resolver, CAS: store, Auth: principals}),
 		API: api.Handler(api.Options{

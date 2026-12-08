@@ -13,6 +13,33 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const copyHFStagedXorbChunks = `-- name: CopyHFStagedXorbChunks :exec
+INSERT INTO hf_xorb_chunks (repo_id, xorb_hash, chunk_count, chunk_index)
+SELECT x.repo_id, x.xorb_hash, x.chunk_count, x.chunk_index
+FROM hf_staged_xorbs x
+WHERE x.repo_id = $1 AND x.actor = $2
+  AND x.xorb_hash IN (
+      SELECT g.xorb_hash FROM hf_staged_blob_ranges g
+      WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY($3::text[]))
+ON CONFLICT (repo_id, xorb_hash) DO UPDATE SET created_at = now()
+`
+
+type CopyHFStagedXorbChunksParams struct {
+	RepoID  uuid.UUID `json:"repo_id"`
+	Actor   string    `json:"actor"`
+	Digests []string  `json:"digests"`
+}
+
+// Keeps the chunk list of every staged xorb of this scope that the named blobs'
+// ranges refer to, wherever its staged row still exists. A list that is already
+// kept has its created_at refreshed: the purge removes a list only when it is
+// old, so a list a consume just used cannot be purged by a sweep that took its
+// snapshot before the consume committed.
+func (q *Queries) CopyHFStagedXorbChunks(ctx context.Context, arg CopyHFStagedXorbChunksParams) error {
+	_, err := q.db.Exec(ctx, copyHFStagedXorbChunks, arg.RepoID, arg.Actor, arg.Digests)
+	return err
+}
+
 const deleteExpiredHFStaging = `-- name: DeleteExpiredHFStaging :one
 WITH blobs_gone AS (
     DELETE FROM hf_staged_blobs WHERE expires_at <= now() RETURNING 1
@@ -22,8 +49,28 @@ WITH blobs_gone AS (
     DELETE FROM hf_staged_xorbs WHERE expires_at <= now() RETURNING 1
 ), leases_gone AS (
     DELETE FROM hf_staged_xorb_leases WHERE leased_until <= now() RETURNING 1
+), ranges_gone AS (
+    -- Knowledge whose source blob is no longer placed in its repository is dead.
+    DELETE FROM hf_xorb_ranges r
+    WHERE NOT EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest)
+    RETURNING r.repo_id, r.xorb_hash
+), chunks_gone AS (
+    -- Sibling statements share one snapshot and so do not see ranges_gone's
+    -- deletes: a chunk list is dead when no range of it is still placed. It
+    -- must also be an hour old. A consume promotes ranges and keeps the list in
+    -- one transaction, but this sweep's snapshot can predate that commit and
+    -- see a list with no range yet; the copy refreshes created_at, so a list a
+    -- consume just used is never old enough to go.
+    DELETE FROM hf_xorb_chunks c
+    WHERE c.created_at < now() - interval '1 hour'
+      AND NOT EXISTS (
+        SELECT 1 FROM hf_xorb_ranges r
+        WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
+          AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest))
+    RETURNING 1
 )
-SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone))::bigint AS removed
+SELECT ((SELECT count(*) FROM blobs_gone) + (SELECT count(*) FROM parts_gone) + (SELECT count(*) FROM xorbs_gone) + (SELECT count(*) FROM leases_gone)
+      + (SELECT count(*) FROM ranges_gone) + (SELECT count(*) FROM chunks_gone))::bigint AS removed
 `
 
 // Rows only, never bytes: an expired row stops being a root, and the garbage
@@ -84,6 +131,35 @@ type DeleteHFStagedPartsParams struct {
 
 func (q *Queries) DeleteHFStagedParts(ctx context.Context, arg DeleteHFStagedPartsParams) error {
 	_, err := q.db.Exec(ctx, deleteHFStagedParts, arg.RepoID, arg.Actor, arg.Oid)
+	return err
+}
+
+const deleteHFXorbRange = `-- name: DeleteHFXorbRange :exec
+DELETE FROM hf_xorb_ranges
+WHERE repo_id = $1 AND xorb_hash = $2 AND chunk_start = $3 AND chunk_end = $4
+  AND blob_digest = $5 AND file_offset = $6
+`
+
+type DeleteHFXorbRangeParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	XorbHash   string    `json:"xorb_hash"`
+	ChunkStart int32     `json:"chunk_start"`
+	ChunkEnd   int32     `json:"chunk_end"`
+	BlobDigest string    `json:"blob_digest"`
+	FileOffset int64     `json:"file_offset"`
+}
+
+// Drops one range the adapter found, twice, to disagree with the bytes it names.
+// Scoped to the repository; the purge removes a chunk list left with no range.
+func (q *Queries) DeleteHFXorbRange(ctx context.Context, arg DeleteHFXorbRangeParams) error {
+	_, err := q.db.Exec(ctx, deleteHFXorbRange,
+		arg.RepoID,
+		arg.XorbHash,
+		arg.ChunkStart,
+		arg.ChunkEnd,
+		arg.BlobDigest,
+		arg.FileOffset,
+	)
 	return err
 }
 
@@ -456,6 +532,38 @@ type InsertHFSigningKeyParams struct {
 
 func (q *Queries) InsertHFSigningKey(ctx context.Context, arg InsertHFSigningKeyParams) error {
 	_, err := q.db.Exec(ctx, insertHFSigningKey, arg.ID, arg.Secret)
+	return err
+}
+
+const insertHFStagedBlobRanges = `-- name: InsertHFStagedBlobRanges :exec
+INSERT INTO hf_staged_blob_ranges (repo_id, actor, blob_digest, xorb_hash, chunk_start, chunk_end, file_offset)
+SELECT $1, $2, $3, unnest($4::text[]), unnest($5::int[]),
+       unnest($6::int[]), unnest($7::bigint[])
+ON CONFLICT DO NOTHING
+`
+
+type InsertHFStagedBlobRangesParams struct {
+	RepoID      uuid.UUID `json:"repo_id"`
+	Actor       string    `json:"actor"`
+	BlobDigest  string    `json:"blob_digest"`
+	XorbHashes  []string  `json:"xorb_hashes"`
+	ChunkStarts []int32   `json:"chunk_starts"`
+	ChunkEnds   []int32   `json:"chunk_ends"`
+	FileOffsets []int64   `json:"file_offsets"`
+}
+
+// Records where the terms of a rebuilt staged file landed in it. The staged blob
+// row must exist: the foreign key says so. A retry repeats rows harmlessly.
+func (q *Queries) InsertHFStagedBlobRanges(ctx context.Context, arg InsertHFStagedBlobRangesParams) error {
+	_, err := q.db.Exec(ctx, insertHFStagedBlobRanges,
+		arg.RepoID,
+		arg.Actor,
+		arg.BlobDigest,
+		arg.XorbHashes,
+		arg.ChunkStarts,
+		arg.ChunkEnds,
+		arg.FileOffsets,
+	)
 	return err
 }
 
@@ -893,6 +1001,160 @@ func (q *Queries) ListHFStagedXorbs(ctx context.Context, arg ListHFStagedXorbsPa
 	return items, nil
 }
 
+const listHFXorbChunkLists = `-- name: ListHFXorbChunkLists :many
+SELECT xorb_hash, chunk_count, chunk_index FROM hf_xorb_chunks
+WHERE repo_id = $1 AND xorb_hash = ANY($2::text[])
+`
+
+type ListHFXorbChunkListsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Hashes []string  `json:"hashes"`
+}
+
+type ListHFXorbChunkListsRow struct {
+	XorbHash   string `json:"xorb_hash"`
+	ChunkCount int32  `json:"chunk_count"`
+	ChunkIndex []byte `json:"chunk_index"`
+}
+
+// The kept chunk lists of these xorbs in this repository, with the index.
+func (q *Queries) ListHFXorbChunkLists(ctx context.Context, arg ListHFXorbChunkListsParams) ([]ListHFXorbChunkListsRow, error) {
+	rows, err := q.db.Query(ctx, listHFXorbChunkLists, arg.RepoID, arg.Hashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFXorbChunkListsRow{}
+	for rows.Next() {
+		var i ListHFXorbChunkListsRow
+		if err := rows.Scan(&i.XorbHash, &i.ChunkCount, &i.ChunkIndex); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHFXorbKnowledgeCounts = `-- name: ListHFXorbKnowledgeCounts :many
+SELECT c.xorb_hash, c.chunk_count FROM hf_xorb_chunks c
+WHERE c.repo_id = $1 AND c.xorb_hash = ANY($2::text[])
+  AND EXISTS (
+      SELECT 1 FROM hf_xorb_ranges r
+      WHERE r.repo_id = c.repo_id AND r.xorb_hash = c.xorb_hash
+        AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = r.repo_id AND pb.digest = r.blob_digest))
+`
+
+type ListHFXorbKnowledgeCountsParams struct {
+	RepoID uuid.UUID `json:"repo_id"`
+	Hashes []string  `json:"hashes"`
+}
+
+type ListHFXorbKnowledgeCountsRow struct {
+	XorbHash   string `json:"xorb_hash"`
+	ChunkCount int32  `json:"chunk_count"`
+}
+
+// The chunk count of each xorb that has at least one placed range, without the
+// index, so a shard's work can be capped before any index is read.
+func (q *Queries) ListHFXorbKnowledgeCounts(ctx context.Context, arg ListHFXorbKnowledgeCountsParams) ([]ListHFXorbKnowledgeCountsRow, error) {
+	rows, err := q.db.Query(ctx, listHFXorbKnowledgeCounts, arg.RepoID, arg.Hashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFXorbKnowledgeCountsRow{}
+	for rows.Next() {
+		var i ListHFXorbKnowledgeCountsRow
+		if err := rows.Scan(&i.XorbHash, &i.ChunkCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHFXorbPlacedRanges = `-- name: ListHFXorbPlacedRanges :many
+SELECT t.xorb_hash::text AS xorb_hash, r.chunk_start, r.chunk_end, r.blob_digest, r.file_offset
+FROM (
+    SELECT h.xorb_hash, s.chunk_start, e.chunk_end
+    FROM unnest($2::text[]) WITH ORDINALITY AS h(xorb_hash, n)
+    JOIN unnest($3::int[]) WITH ORDINALITY AS s(chunk_start, n) ON s.n = h.n
+    JOIN unnest($4::int[]) WITH ORDINALITY AS e(chunk_end, n) ON e.n = h.n
+) t
+JOIN hf_xorb_chunks c ON c.repo_id = $1 AND c.xorb_hash = t.xorb_hash
+CROSS JOIN LATERAL (
+    SELECT x.chunk_start, x.chunk_end, x.blob_digest, x.file_offset
+    FROM hf_xorb_ranges x
+    WHERE x.repo_id = $1 AND x.xorb_hash = t.xorb_hash
+      AND x.chunk_start < t.chunk_end AND x.chunk_end > t.chunk_start
+      AND EXISTS (SELECT 1 FROM hf_placed_blobs pb WHERE pb.repo_id = x.repo_id AND pb.digest = x.blob_digest)
+    ORDER BY (least(x.chunk_end, t.chunk_end) - greatest(x.chunk_start, t.chunk_start)) DESC,
+             x.created_at DESC, x.chunk_start, x.file_offset
+    LIMIT (least(t.chunk_end, c.chunk_count) - least(t.chunk_start, c.chunk_count))
+) r
+`
+
+type ListHFXorbPlacedRangesParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	XorbHashes []string  `json:"xorb_hashes"`
+	Starts     []int32   `json:"starts"`
+	Ends       []int32   `json:"ends"`
+}
+
+type ListHFXorbPlacedRangesRow struct {
+	XorbHash   string `json:"xorb_hash"`
+	ChunkStart int32  `json:"chunk_start"`
+	ChunkEnd   int32  `json:"chunk_end"`
+	BlobDigest string `json:"blob_digest"`
+	FileOffset int64  `json:"file_offset"`
+}
+
+// For each term (xorb, chunk_start, chunk_end), the ranges of this repository
+// that intersect it and whose blob is still placed in it. Placement is checked
+// here, in the one statement, every time (I2). A term never needs more ranges
+// than it has chunks, so each is limited to that many: the widest overlap
+// first, then the newest. The rows are bounded by the chunks the terms span. A
+// range two terms share comes back once per term; the caller merges.
+// The kept chunk list bounds each term, whatever the caller sent: a xorb with
+// no list yields no rows, and a term is limited to the chunks it spans inside
+// the list, not to the width the client claimed.
+func (q *Queries) ListHFXorbPlacedRanges(ctx context.Context, arg ListHFXorbPlacedRangesParams) ([]ListHFXorbPlacedRangesRow, error) {
+	rows, err := q.db.Query(ctx, listHFXorbPlacedRanges,
+		arg.RepoID,
+		arg.XorbHashes,
+		arg.Starts,
+		arg.Ends,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListHFXorbPlacedRangesRow{}
+	for rows.Next() {
+		var i ListHFXorbPlacedRangesRow
+		if err := rows.Scan(
+			&i.XorbHash,
+			&i.ChunkStart,
+			&i.ChunkEnd,
+			&i.BlobDigest,
+			&i.FileOffset,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockConsumedHFStagedXorbs = `-- name: LockConsumedHFStagedXorbs :many
 SELECT x.xorb_hash FROM hf_staged_xorbs x
 WHERE x.repo_id = $1 AND x.actor = $2
@@ -1018,6 +1280,41 @@ func (q *Queries) LockHFStagedXorb(ctx context.Context, arg LockHFStagedXorbPara
 	var expired bool
 	err := row.Scan(&expired)
 	return expired, err
+}
+
+const promoteHFStagedBlobRanges = `-- name: PromoteHFStagedBlobRanges :exec
+INSERT INTO hf_xorb_ranges (repo_id, xorb_hash, chunk_start, chunk_end, blob_digest, file_offset)
+SELECT g.repo_id, g.xorb_hash, g.chunk_start, g.chunk_end, g.blob_digest, g.file_offset
+FROM hf_staged_blob_ranges g
+WHERE g.repo_id = $1 AND g.actor = $2 AND g.blob_digest = ANY($3::text[])
+  AND (SELECT count(*) FROM hf_xorb_ranges e WHERE e.repo_id = g.repo_id AND e.xorb_hash = g.xorb_hash)
+      < $4::bigint
+ON CONFLICT DO NOTHING
+`
+
+type PromoteHFStagedBlobRangesParams struct {
+	RepoID     uuid.UUID `json:"repo_id"`
+	Actor      string    `json:"actor"`
+	Digests    []string  `json:"digests"`
+	MaxPerXorb int64     `json:"max_per_xorb"`
+}
+
+// Promotes the ranges of the staged blobs a commit placed to the repository's
+// knowledge. Run in the consuming transaction, before the staged rows go. It
+// skips nothing a placed range already covers: an older file may be deleted
+// later, and the newer file's range is then what keeps the knowledge. Identical
+// rows are one, by the primary key (xorb, chunks, blob, offset). The cap bounds
+// what a hostile writer can make one xorb of one repository grow to; a promote
+// counts the rows before its own insert, so one batch overshoots by at most the
+// ranges of the consumed blobs.
+func (q *Queries) PromoteHFStagedBlobRanges(ctx context.Context, arg PromoteHFStagedBlobRangesParams) error {
+	_, err := q.db.Exec(ctx, promoteHFStagedBlobRanges,
+		arg.RepoID,
+		arg.Actor,
+		arg.Digests,
+		arg.MaxPerXorb,
+	)
+	return err
 }
 
 const releaseHFStagedXorbs = `-- name: ReleaseHFStagedXorbs :exec
