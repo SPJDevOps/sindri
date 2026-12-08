@@ -988,8 +988,8 @@ Made for SIN-142 (v1.10.1, 2026-12-06), after the SIN-139 sharded run stalled.
 - A commit repeats the unchanged files' `files` rows. A repository with 100,000 files and many
   commits makes that many rows per commit. The large-files PR measures a snapshot-heavy dataset
   before deciding whether rows must be shared.
-- Older and newer `huggingface_hub` behave differently for resume, Xet and tree use, so the
-  integration test runs 0.36.2, 1.33.0 and the current release (the Xet gate of 2026-12-08), and
+- Older and newer `huggingface_hub` behave differently for resume, Xet and tree use, so
+  `scripts/huggingface-gate.sh` runs 0.36.2, 1.33.0 and the current release (the Xet gate of 2026-12-08), and
   the current release with and without `HF_HUB_DISABLE_XET`.
   The spike's proxy and stubs are the starting point; the coordinator decides where they are kept.
 - Before the Xet work, users of `huggingface_hub` 2.x with `hf_xet` had to set `HF_HUB_DISABLE_XET=1`
@@ -1269,7 +1269,7 @@ work). Consume at commit, as decided above, breaks a client that trusts its own 
   during the rebuild is different: it is Sindri's fault, and a `500`.
 
 Amended 2026-12-08, after the real-client proof (SIN-136, PR 4 of the Xet work). Measured against
-`huggingface_hub` 2.6.0 with `hf_xet` 1.8.0 (the current release; 2.6 requires `hf_xet` 1.8.0 or
+`huggingface_hub` 2.6.0 with `hf_xet` 1.8.0 (the current release at the time, 2026-12-08; 2.6 requires `hf_xet` 1.8.0 or
 later), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0 (the oldest 1.33 allows) and
 `huggingface_hub` 0.36.2 with `hf_xet` 1.1.10, through `scripts/huggingface-gate.sh`.
 
@@ -1284,16 +1284,28 @@ later), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0 (the oldest 1.33 allows) an
 - **Decision 4, what the clients never send.** No client sent `HEAD /v1/xorbs`, so the open
   question of PR 2 is closed: nothing needs it. No stored xorb carries an `XETB` trailer; each
   parses to exactly its end.
-- **Decision 4, LZ4 frames: block-size index at most 5, one frame per chunk.** The clients
-  produce only index 4 (64 KiB) and 5 (256 KiB): xet-core encodes chunks of at most 128 KiB with
-  `lz4_flex::frame::FrameEncoder::new` and its automatic block size. The parser now refuses
-  index 6 and 7 (1 MiB and 4 MiB), any reserved bit, and any chunk whose payload is not exactly
-  one frame. The first rule cuts the transient decode buffer a hostile frame can demand from
-  4 MiB to 256 KiB. The second is needed because `pierrec/lz4` follows a concatenated second
-  frame on its own, so a frame under the cap could carry another that the header check never
-  saw, or trailing bytes. The parser walks the whole payload to enforce it.
-  - *Rejected: leaving the block size to the decompressed-size bound alone.* That bound still
-    holds, but it is checked on output, after the decoder has allocated its buffer.
+- **Decision 4, LZ4 frames: exactly one frame per chunk, any standard block size, decoded block
+  by block into a buffer bounded by the chunk's declared size.** `hf_xet` produces only block-size
+  index 4 (64 KiB) and 5 (256 KiB): xet-core encodes chunks of at most 128 KiB with
+  `lz4_flex::frame::FrameEncoder::new` and its automatic block size. `huggingface.js`
+  (`@huggingface/hub`, `createXorbs.ts` with its vendored `lz4js`) writes index 7 (4 MiB, `bsDefault`)
+  for every chunk, so its frames must be accepted; they are not tested here, only accepted. The
+  parser walks the payload, requires one frame and nothing after it, refuses reserved bits and
+  indexes below 4, and decodes each block itself: `lz4.UncompressBlock` for independent blocks,
+  `lz4.UncompressBlockWithDict` with the previous output (up to 64 KiB) for linked ones, a copy
+  for a stored block, into one buffer of the header's uncompressed size (at most 128 KiB). A block
+  that would pass that size, or a total other than it, is refused. The block-size index then only
+  bounds a block's compressed size in the walk. Memory is the chunk's size plus its payload
+  whatever the index says. Frame, block and content checksums are not checked: each chunk's BLAKE3
+  hash is verified against the xorb afterwards. One frame is still required because
+  `pierrec/lz4`'s stream reader follows a concatenated second frame, and the walk must see the
+  whole payload.
+  - *Rejected: refusing block-size index 6 and 7.* The first version of this PR did, to cut the
+    transient buffer of `pierrec/lz4`'s stream reader (a whole block of the declared size, in two
+    pooled buffers) from 4 MiB. It refused every `huggingface.js` upload with `400`, which is a
+    client Sindri must serve.
+  - *Rejected: leaving the block size to the decompressed-size bound alone, with the stream
+    reader.* That bound holds on output, after the decoder has allocated its block buffer.
 - **Decision 4, bg4 is in use.** Byte grouping (scheme 2) is what the clients choose for float
   weights: 769 of 1025 chunks in one xorb. The parser's bg4 path is therefore exercised by a real
   vector, `hfxet-1.8.0-bg4.xorb` in `internal/proto/huggingface/xet/testdata`, produced by
@@ -1315,10 +1327,11 @@ later), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0 (the oldest 1.33 allows) an
   it with a stale token and an expiry 60 seconds past (`hf_xet.XetSession().new_upload_commit`)
   refreshes before the first CAS call and succeeds. The only way for a client to send an expired
   token is a clock more than the 30-minute token life out, so the docs ask for clocks in sync.
-- **Decision 9, 0.36 uploads over LFS.** `huggingface_hub` 0.36.2 never uses Xet to upload: it
-  negotiates LFS through `info/lfs/objects/batch` (measured with `hf_xet` 1.1.10 installed).
+- **Decision 9, 0.36 uploads over LFS.** `huggingface_hub` 0.36.2 offers `xet` in its LFS batch
+  request, and uploads over LFS because Sindri answers `basic` or `multipart` (measured with
+  `hf_xet` 1.1.10 installed).
 - **Decision 4, docs and UI.** `docs/clients/huggingface.md`, `docs/clients/vllm.md`, the README
   and the UI's upload commands no longer say to set `HF_HUB_DISABLE_XET`. The guide gains a Xet
   section with the `cas/v2/shards` remedy, and `docs/upgrading.md` a section for 1.11.
 - **Not in scope.** `list_repo_commits` asks `GET api/models/<id>/commits/main`, which answers 404.
-  A follow-up ticket tracks it.
+  SIN-143 tracks it.

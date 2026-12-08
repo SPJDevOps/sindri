@@ -1,7 +1,7 @@
 # Using Sindri for Hugging Face models and datasets
 
 <!-- commands checked by: scripts/huggingface-gate.sh -->
-<!-- The gate also runs the two Python scripts below exactly as written (step 15). -->
+<!-- The gate also runs the two Python scripts below exactly as written (step 22; step 16 runs `hf:xet-cache-clear`). -->
 
 Sindri serves the Hugging Face Hub's API at `/huggingface/{repo}/`, so that
 `huggingface_hub`, `transformers` and `datasets` download from it by setting one
@@ -298,17 +298,18 @@ such a repository enters can never pass, and `sindri config check` refuses it; u
 
 ## Xet
 
-`huggingface_hub` 2.x uploads with the Xet transfer protocol whenever `hf_xet` is installed,
-which is its default, and Sindri serves it. Xet is a transfer format only. Sindri verifies
+`huggingface_hub` 1.x and 2.x upload with the Xet transfer protocol whenever `hf_xet` is
+installed (1.33 and 2.6 are proven), which is its default, and Sindri serves it. Xet is a transfer format only. Sindri verifies
 every hash the client sends, and stores each file whole, addressed by its sha256, exactly as
 it stores a file uploaded over LFS. Downloads are plain HTTP either way, and Sindri speaks no
 Xet on download.
 
 `HF_HUB_DISABLE_XET=1` still works and forces LFS, if you want to rule Xet out. Older clients
-negotiate for themselves: `huggingface_hub` 0.36 never uses Xet to upload and goes over LFS.
+negotiate for themselves: `huggingface_hub` 0.36 offers `xet` in its LFS batch request and uploads over LFS, because
+Sindri answers `basic` or `multipart`.
 
 The release gate runs real clients against Sindri: `huggingface_hub` 2.6.0 with `hf_xet`
-1.8.0, `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0, and `huggingface_hub` 0.36.2 over LFS.
+1.8.0 (the current release at the time, 2026-12-08), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0, and `huggingface_hub` 0.36.2 over LFS.
 Uploading 1 GiB over Xet peaks at about 62 MiB of server memory.
 
 **`400 Bad Request` for `.../cas/v2/shards`.** The client reports only
@@ -316,7 +317,8 @@ Uploading 1 GiB over Xet peaks at about 62 MiB of server memory.
 gave. This happens when the client reuses a local cache of an earlier upload that never
 committed, and whose staged bytes on the server have since expired after 24 hours, or whose
 file has been deleted. Remove the cache directories for that server and upload again. The
-cache is `${HF_XET_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/xet}`. Each subdirectory is
+cache is `$HF_XET_CACHE` if set, else `$HF_HOME/xet`, else `$XDG_CACHE_HOME/huggingface/xet`,
+else `~/.cache/huggingface/xet` (the order `hf_xet` uses). Each subdirectory is
 named after the endpoint's first 16 characters, with every character that is not a letter or
 digit replaced by `_`, then a hash, such as `http___localhost-<hash>`. This removes the
 directories of every repository on the same Sindri server, which costs the client only its
@@ -324,8 +326,11 @@ deduplication cache for that server:
 
 <!-- hf:xet-cache-clear -->
 ```bash
-CACHE="${HF_XET_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/xet}"
-PREFIX="$(printf '%s' "$HF_ENDPOINT" | cut -c1-16 | tr -c '[:alnum:]\n' '_')"
+if [ -n "${HF_XET_CACHE-}" ]; then CACHE="$HF_XET_CACHE"
+elif [ -n "${HF_HOME-}" ]; then CACHE="$HF_HOME/xet"
+elif [ -n "${XDG_CACHE_HOME-}" ]; then CACHE="$XDG_CACHE_HOME/huggingface/xet"
+else CACHE="$HOME/.cache/huggingface/xet"; fi
+PREFIX="$(printf '%s' "${HF_ENDPOINT:?set HF_ENDPOINT to the endpoint of the repository}" | cut -c1-16 | tr -c '[:alnum:]\n' '_')"
 find "$CACHE" -mindepth 1 -maxdepth 1 -type d -name "$PREFIX-*" -print -exec rm -rf {} +
 ```
 <!-- /hf:xet-cache-clear -->

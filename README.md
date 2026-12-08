@@ -86,7 +86,7 @@ publishes an npm package.
 ## What you get
 
 - **Protocols:** OCI (Docker images and Helm charts), PyPI, npm, and Hugging Face (models
-  and datasets: download, and upload over LFS; Xet upload follows in 1.11).
+  and datasets: download, and upload over Xet or LFS).
 - **Repositories:** hosted, proxy, and virtual, kept deliberately separate. A proxy can
   never serve a name you publish, which is the defence against dependency confusion.
 - **Lifecycle:** stages and promotion that change an artifact's trust status without

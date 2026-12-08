@@ -284,7 +284,7 @@ func TestPublishCommands_HuggingFaceSetsNoXetVariable(t *testing.T) {
 		t.Fatalf("PublishCommands = %d steps, want the hf command and the Python snippet", len(steps))
 	}
 	for _, s := range steps {
-		if strings.Contains(s.Caption, "XET") || strings.Contains(s.Text, "HF_HUB_DISABLE_XET") {
+		if strings.Contains(strings.ToUpper(s.Caption), "XET") || strings.Contains(strings.ToUpper(s.Text), "HF_HUB_DISABLE_XET") {
 			t.Errorf("step %q carries caption %q: want no Xet variable, Sindri serves Xet upload", s.Text, s.Caption)
 		}
 	}

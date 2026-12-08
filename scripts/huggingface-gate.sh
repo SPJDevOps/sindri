@@ -70,6 +70,7 @@ else
   "${WORK}/venv/bin/pip" install --quiet huggingface_hub transformers datasets
   PY="${WORK}/venv/bin/python"
 fi
+"${PY}" -c 'from importlib.metadata import version; print("  huggingface_hub", version("huggingface_hub"), "hf_xet", version("hf_xet"))' || fail "the python clients lack huggingface_hub or hf_xet"
 "${PY}" -c 'import huggingface_hub, transformers, datasets; print("huggingface_hub", huggingface_hub.__version__, "transformers", transformers.__version__, "datasets", datasets.__version__)'
 
 echo "== serve deploy/compose/sindri.yaml on a fresh database and data directory"
@@ -294,7 +295,11 @@ PY
 echo "== 11. the hf command uploads too, and a proxy or virtual repository refuses an upload"
 mkdir -p "${WORK}/cli"
 printf 'from the cli' > "${WORK}/cli/readme.txt"
+# Over the 10 MiB at which hf_xet and the hub client choose Xet, so the hf command is proven over it.
+"${PY}" -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(12 << 20))' "${WORK}/cli/weights.bin"
+mark
 up "$(dirname "${PY}")/hf" upload "hf-internal-testing/hosted-cli" "${WORK}/cli" --quiet >/dev/null 2>"${WORK}/hf-cli.err" || { cat "${WORK}/hf-cli.err" >&2; fail "hf upload failed"; }
+want_ge "step 11 hf upload xorbs" "$(xorbs)" 1
 for repo in hf models; do
   code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${AUTH[@]}" "${BASE}/huggingface/${repo}/api/repos/create" -d '{"name":"x","organization":"acme"}')"
   [ "${code}" = 405 ] || fail "POST api/repos/create on ${repo} = ${code}, want 405"
@@ -385,14 +390,18 @@ import sys
 from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 path, parent = sys.argv[1], sys.argv[2]
-try:
-    HfApi().upload_file(path_or_fileobj=path, path_in_repo="retry.bin", repo_id=sys.argv[3], parent_commit=parent or None)
-except HfHubHTTPError as e:
-    assert e.response.status_code == 412, e
-    print("  refused:", e.response.status_code)
-else:
-    if parent:
+repo = sys.argv[3]
+if parent:
+    try:
+        HfApi().upload_file(path_or_fileobj=path, path_in_repo="retry.bin", repo_id=repo, parent_commit=parent)
+    except HfHubHTTPError as e:
+        assert e.response.status_code == 412, e
+        print("  refused:", e.response.status_code)
+    else:
         raise SystemExit("FAIL: a stale parent_commit was accepted")
+else:
+    HfApi().upload_file(path_or_fileobj=path, path_in_repo="retry.bin", repo_id=repo)
+    assert "retry.bin" in HfApi().list_repo_files(repo), "retry.bin is not in the tree"
     print("  committed")
 PY
 mark
@@ -471,7 +480,8 @@ print("  result:", h.result())
 PY
 cat "${WORK}/refresh.out"
 [ "$(calls GET /xet-write-token/)" -ge 1 ] || fail "the stale token was never refreshed"
-first="$(logged | grep -m1 -n '/xet-write-token/\|/cas/')"
+logged > "${WORK}/refresh.log"
+first="$(grep -m1 -n '/xet-write-token/\|/cas/' "${WORK}/refresh.log" || true)"
 case "${first}" in *xet-write-token*) ;; *) fail "a CAS call came before the token refresh: ${first}" ;; esac
 want_ge "step 17 shards after a refresh" "$(shards)" 1
 echo "  token route called first, then the shard went through"
@@ -591,8 +601,8 @@ echo "  the id was deleted, the claim released, and the proxy's model is served 
 
 echo "== 22. the Python scripts on docs/clients/huggingface.md run as written"
 # Taken from the page between its markers and run unchanged, in an environment
-# without the gate's HF_ variables, so each script must set its own endpoint,
-# token and Xet switch. It runs after step 21 because the download script reads
+# without the gate's HF_ variables, so each script must set its own endpoint
+# and token (Xet needs no switch). It runs after step 21 because the download script reads
 # hf-internal-testing/tiny-random-bert through the proxy. The scripts get an
 # unreachable HTTPS proxy, so one that forgot its endpoint cannot quietly reach
 # huggingface.co instead: only Sindri, on localhost, is exempt.
