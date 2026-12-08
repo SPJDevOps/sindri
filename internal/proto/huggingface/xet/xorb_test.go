@@ -2,6 +2,7 @@ package xet
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -29,6 +30,9 @@ func lz4FrameOf(t testing.TB, data []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	w := lz4.NewWriter(&buf)
+	if err := w.Apply(lz4.BlockSizeOption(lz4.Block64Kb)); err != nil {
+		t.Fatalf("lz4 block size: %v", err)
+	}
 	if _, err := w.Write(data); err != nil {
 		t.Fatalf("lz4 write: %v", err)
 	}
@@ -378,3 +382,113 @@ func TestParseXorb_CommittedReferencePrefixMatchesReferenceHashes(t *testing.T) 
 		t.Errorf("xorb hash = %s, want XorbHash of the three chunks %s", got, wantHash)
 	}
 }
+
+// lz4FrameWithBlockSize encodes data as an LZ4 frame with the given block
+// maximum size.
+func lz4FrameWithBlockSize(t testing.TB, data []byte, size lz4.BlockSize) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := lz4.NewWriter(&buf)
+	if err := w.Apply(lz4.BlockSizeOption(size)); err != nil {
+		t.Fatalf("lz4 block size: %v", err)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatalf("lz4 write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("lz4 close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestDecodeChunk_RefusesAnLZ4BlockSizeAbove256KiB(t *testing.T) {
+	data := sampleData(1000, 9)
+	withBD := func(bd byte) []byte {
+		f := bytes.Clone(lz4FrameWithBlockSize(t, data, lz4.Block64Kb))
+		f[5] = bd // the header checksum is not reached: the check is first
+		return f
+	}
+	cases := []struct {
+		name    string
+		payload []byte
+		wantErr bool
+	}{
+		{"BlockSize64KiBIsAccepted", lz4FrameWithBlockSize(t, data, lz4.Block64Kb), false},
+		{"BlockSize256KiBIsAccepted", lz4FrameWithBlockSize(t, data, lz4.Block256Kb), false},
+		{"BlockSize1MiBIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block1Mb), true},
+		{"BlockSize4MiBIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block4Mb), true},
+		{"BlockSizeIndex6IsRefused", withBD(6 << 4), true},
+		{"BlockSizeIndex7IsRefused", withBD(7 << 4), true},
+		{"BlockSizeIndex0to3IsRefused", withBD(3 << 4), true},
+		{"ReservedBit7IsRefused", withBD(0x80 | 4<<4), true},
+		{"ReservedLowBitsAreRefused", withBD(4<<4 | 1), true},
+		{"PayloadEndingAfterFLGIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block64Kb)[:5], true},
+		{"PayloadEndingAfterMagicIsRefused", lz4FrameWithBlockSize(t, data, lz4.Block64Kb)[:4], true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := lz4Frame(c.payload, len(data))
+			if !c.wantErr {
+				if err != nil {
+					t.Fatalf("lz4Frame error = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrMalformedXorb) {
+				t.Fatalf("lz4Frame error = %v, want ErrMalformedXorb", err)
+			}
+		})
+	}
+}
+
+func TestParseXorb_RealHFXetBG4Vector(t *testing.T) {
+	raw := readShardFile(t, "hfxet-1.8.0-bg4.xorb")
+	input := readShardFile(t, "hfxet-1.8.0-bg4.input")
+	x, err := ParseXorb(bytes.NewReader(raw), DefaultLimits())
+	if err != nil {
+		t.Fatalf("ParseXorb: %v", err)
+	}
+	if x.Size != int64(len(raw)) || x.UncompressedSize != int64(len(input)) {
+		t.Fatalf("sizes = %d/%d, want %d/%d", x.Size, x.UncompressedSize, len(raw), len(input))
+	}
+	refs := make([]ChunkRef, len(x.Chunks))
+	for i, c := range x.Chunks {
+		if c.Scheme != SchemeByteGroup4LZ4 {
+			t.Errorf("chunk %d scheme = %d, want bg4", i, c.Scheme)
+		}
+		refs[i] = ChunkRef{Hash: c.Hash, Size: uint64(c.UncompressedSize)}
+	}
+	if got := x.Hash.String(); got != hfxetBG4XorbHash {
+		t.Errorf("xorb hash = %s, want %s", got, hfxetBG4XorbHash)
+	}
+	if got := FileHash(refs).String(); got != hfxetBG4FileHash {
+		t.Errorf("file hash = %s, want %s", got, hfxetBG4FileHash)
+	}
+	// Decode every chunk again and compare the concatenation with the input.
+	var joined []byte
+	off := 0
+	for i, c := range x.Chunks {
+		h, err := ParseChunkHeader([ChunkHeaderSize]byte(raw[off : off+ChunkHeaderSize]))
+		if err != nil {
+			t.Fatalf("chunk %d header: %v", i, err)
+		}
+		end := off + ChunkHeaderSize + int(h.CompressedSize)
+		data, err := DecodeChunk(h, raw[off+ChunkHeaderSize:end])
+		if err != nil {
+			t.Fatalf("chunk %d decode: %v", i, err)
+		}
+		if ChunkHash(data) != c.Hash {
+			t.Errorf("chunk %d hash differs after decoding", i)
+		}
+		joined = append(joined, data...)
+		off = end
+	}
+	if sha256.Sum256(joined) != sha256.Sum256(input) {
+		t.Errorf("decoded chunks do not concatenate to the input")
+	}
+}
+
+const (
+	hfxetBG4XorbHash = "8ef32a6e6b824e9e67ec1952ebd63d9e09e84c93b5fb21e4002c42f300464b7f"
+	hfxetBG4FileHash = "c0e7af0b07bdcdd010194f81c7562e3316a03746a1aa3d215bc48aa1e506bcef"
+)

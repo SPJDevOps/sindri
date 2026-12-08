@@ -118,15 +118,33 @@ func DecodeChunk(header ChunkHeader, payload []byte) ([]byte, error) {
 // 0x184D2204. Legacy frames and leading skippable frames are refused.
 var lz4Magic = [4]byte{0x04, 0x22, 0x4D, 0x18}
 
+// lz4BDOffset is the offset of the block descriptor byte: magic, then FLG, then BD.
+const lz4BDOffset = 5
+
 // lz4Frame decodes an LZ4 frame that must hold exactly want bytes. The
 // returned output is capped at want bytes: reading stops at want+1 and any
 // excess is an error. pierrec/lz4 decodes a whole block into a pooled internal
-// buffer (at most 4 MiB) before handing bytes out, so a bomb chunk can touch
-// that much transient memory before the parse aborts, but never more, and the
-// caller keeps nothing from a failed decode.
+// buffer of one block before handing bytes out. The frame's block maximum size
+// is checked first and must be 64 KiB or 256 KiB, the only sizes hf_xet's
+// lz4_flex encoder writes for chunks of at most 128 KiB, so a bomb chunk can
+// touch 256 KiB of transient memory before the parse aborts, but never more,
+// and the caller keeps nothing from a failed decode.
 func lz4Frame(payload []byte, want int) ([]byte, error) {
 	if len(payload) < len(lz4Magic) || [4]byte(payload[:4]) != lz4Magic {
 		return nil, fmt.Errorf("%w: lz4 payload does not start with the standard frame magic", ErrMalformedXorb)
+	}
+	if len(payload) < lz4BDOffset+1 {
+		return nil, fmt.Errorf("%w: lz4 frame header is truncated", ErrMalformedXorb)
+	}
+	// The BD byte: bit 7 and bits 0-3 are reserved and must be zero; bits 4-6
+	// are the block maximum size index, of which only 4 (64 KiB) and 5
+	// (256 KiB) are accepted.
+	bd := payload[lz4BDOffset]
+	if bd&0x8F != 0 {
+		return nil, fmt.Errorf("%w: lz4 frame sets reserved bits in its block descriptor", ErrMalformedXorb)
+	}
+	if idx := bd >> 4; idx < 4 || idx > 5 {
+		return nil, fmt.Errorf("%w: lz4 block maximum size index %d, want 4 or 5 (64 or 256 KiB)", ErrMalformedXorb, idx)
 	}
 	r := lz4.NewReader(bytes.NewReader(payload))
 	if err := r.Apply(lz4.ConcurrencyOption(1)); err != nil {
