@@ -1,23 +1,28 @@
 #!/usr/bin/env bash
 # M15 gate: huggingface_hub, transformers and datasets against a virtual Hugging
 # Face repository that proxies huggingface.co, upload into a hosted repository
-# over LFS, and a hosted organisation that shadows the proxy.
+# over Xet (and over LFS for clients that do not speak Xet), and a hosted
+# organisation that shadows the proxy.
 #
 #   make up && make build && ./scripts/huggingface-gate.sh
 #
-# HF_GATE_LARGE_GIB=3 adds a step that uploads and downloads a file of that many
-# gibibytes through the real binary, and reports the server's peak resident set.
+# HF_GATE_LARGE_GIB=3 adds a step that uploads (over Xet) and downloads a file of
+# that many gibibytes through the real binary, and reports the server's peak
+# resident set.
 # It needs that much disk three times over and is off by default.
 #
 # Serves deploy/compose/sindri.yaml, the file `make run` serves, on a fresh
 # database and data directory on :8080. Needs network access to huggingface.co:
 # the proxy steps really go there. The clients come from a Python venv holding
 # huggingface_hub, transformers and datasets: set HF_VENV to one, or this script
-# makes one in a temp directory, which takes a while.
+# makes one in a temp directory, which takes a while. The older-client step
+# uses HF_VENV_133 (huggingface_hub 1.33.0, hf_xet 1.6.0) and HF_VENV_036
+# (huggingface_hub 0.36.2, hf_xet 1.1.10) when set, else makes them.
 #
-# Downloads run without HF_HUB_DISABLE_XET: Sindri speaks no Xet, and the clients
-# must download without it (ADR 37 decision 4). Uploads set it, as the docs say:
-# Xet upload is served from v1.11.0 (SIN-136).
+# Downloads never use Xet: Sindri serves downloads through its own read routes
+# (ADR 37 decision 4). Uploads run with Xet on, the clients' default, from
+# v1.11.0 (SIN-136); the server log proves which path each step took, and one
+# step sets HF_HUB_DISABLE_XET=1 to keep the LFS path proven.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -65,6 +70,7 @@ else
   "${WORK}/venv/bin/pip" install --quiet huggingface_hub transformers datasets
   PY="${WORK}/venv/bin/python"
 fi
+"${PY}" -c 'from importlib.metadata import version; print("  huggingface_hub", version("huggingface_hub"), "hf_xet", version("hf_xet"))' || fail "the python clients lack huggingface_hub or hf_xet"
 "${PY}" -c 'import huggingface_hub, transformers, datasets; print("huggingface_hub", huggingface_hub.__version__, "transformers", transformers.__version__, "datasets", datasets.__version__)'
 
 echo "== serve deploy/compose/sindri.yaml on a fresh database and data directory"
@@ -159,15 +165,32 @@ echo "  ok"
 
 # ---- upload ----
 #
-# Uploads go to the hosted repository itself, never to the virtual one, and turn
-# Xet off. Downloads keep using the virtual repository.
+# Uploads go to the hosted repository itself, never to the virtual one, and use
+# Xet, the clients' default. upl() is the LFS path. Downloads keep using the
+# virtual repository.
 HOSTED="${BASE}/huggingface/internal-models"
 VIRTUAL="${BASE}/huggingface/models"
-up() { env HF_ENDPOINT="${HOSTED}" HF_HUB_DISABLE_XET=1 "$@"; }
+up() { env HF_ENDPOINT="${HOSTED}" "$@"; }
+upl() { env HF_ENDPOINT="${HOSTED}" HF_HUB_DISABLE_XET=1 "$@"; }
+# The server logs one JSON line per request. mark() notes where the log ends;
+# the counters below read what a step added after it.
+LOG="${WORK}/sindri.log"
+LOGMARK=0
+mark() { LOGMARK="$(wc -l < "${LOG}" | tr -d ' ')"; }
+logged() { tail -n +"$((LOGMARK + 1))" "${LOG}"; }
+# calls METHOD PATH-FRAGMENT [STATUS]: requests since mark() with that method, a path
+# containing the fragment, and (default 200) that status.
+calls() { logged | grep -c "\"method\":\"$1\",\"path\":\"[^\"]*$2[^\"]*\",\"status\":${3:-200}" || true; }
+xorbs() { calls POST /cas/v1/xorbs/default/; }
+shards() { calls POST /cas/v2/shards; }
+cas_lines() { logged | grep -c '"path":"[^"]*/cas/' || true; }
+lfs_lines() { logged | grep -c '"path":"[^"]*/lfs/\|"path":"[^"]*/info/lfs/' || true; }
+want() { [ "$2" = "$3" ] || fail "$1: got $2, want $3"; }
+want_ge() { [ "$2" -ge "$3" ] || fail "$1: got $2, want at least $3"; }
 count() { docker exec "${PG_CONTAINER}" psql -tA -U sindri -d "${DBNAME}" -c "$1"; }
 UPID="hf-internal-testing/hosted-only"
 
-echo "== 6. create_repo and upload_folder into the hosted repository (a small model and a file on the LFS path)"
+echo "== 6. create_repo and upload_folder into the hosted repository over Xet (a small model and a file past the inline limit)"
 SRC="${WORK}/src"
 mkdir -p "${SRC}/onnx"
 printf '{"hosted": true}' > "${SRC}/config.json"
@@ -176,10 +199,11 @@ printf 'tokens\n' > "${SRC}/vocab.txt"
 printf -- '---\nlicense: apache-2.0\ntags: [gate]\n---\n# widget\n' > "${SRC}/README.md"
 "${PY}" - <<PY
 import os
-# 12 MiB, past the 10 MiB threshold, so preupload answers lfs; random, so it is not a single repeated block.
+# 12 MiB, past the 10 MiB threshold, so preupload answers lfs and the client uploads it over Xet; random, so it is not a single repeated block.
 open("${SRC}/model.bin", "wb").write(os.urandom(12 << 20))
 open("${SRC}/onnx/model.onnx", "wb").write(os.urandom(2 << 20))
 PY
+mark
 up "${PY}" - <<PY
 import json
 from huggingface_hub import HfApi
@@ -195,6 +219,11 @@ assert set(tree) == {"config.json", "vocab.txt", "README.md", "model.bin", "onnx
 assert tree["model.bin"].lfs is not None and tree["config.json"].lfs is None, tree
 print("  create_repo twice, upload_folder:", info.oid[:12], "model.bin is LFS, config.json is not")
 PY
+want_ge "step 6 Xet token requests" "$(calls GET /xet-write-token/)" 1
+want_ge "step 6 xorb uploads" "$(xorbs)" 1
+want_ge "step 6 shard uploads" "$(shards)" 1
+want "step 6 LFS requests (Xet is on)" "$(lfs_lines)" 0
+echo "  over Xet: $(xorbs) xorb POST(s), $(shards) shard POST(s), no LFS request"
 C1="$(cat "${WORK}/c1.txt")"
 [ "${#C1}" -eq 40 ] || fail "upload_folder returned ${C1}"
 [ "$(count "SELECT count(*) FROM hf_staged_blobs")" = 0 ] || fail "staged blobs remain after the commit"
@@ -237,6 +266,7 @@ PY
 
 echo "== 9. the same bytes again are the same commit, and nothing is stored twice"
 BLOBS="$(count "SELECT count(*) FROM blobs")"
+mark
 up "${PY}" - <<PY
 from huggingface_hub import HfApi
 api = HfApi()
@@ -250,6 +280,9 @@ AFTER="$(count "SELECT count(*) FROM blobs")"
 # Only the manifest of the copy's own commit can be new; it is the same manifest, so none is.
 [ "${AFTER}" = "${BLOBS}" ] || fail "a second upload of identical bytes stored ${BLOBS} -> ${AFTER} blobs"
 echo "  blobs: ${BLOBS} before, ${AFTER} after"
+# The cache from step 6 knows every xorb: the copy sends its shard and no xorb.
+want "step 9 xorb uploads of the copy" "$(xorbs)" 0
+want_ge "step 9 shard uploads of the copy" "$(shards)" 1
 
 echo "== 10. a rotation of the signing key does not stop the next upload"
 "${BIN}" huggingface rotate-signing-key --server "${BASE}" | grep -q "signing key .* is current; 2 keys verify" || fail "rotate-signing-key did not report two keys"
@@ -262,15 +295,24 @@ PY
 echo "== 11. the hf command uploads too, and a proxy or virtual repository refuses an upload"
 mkdir -p "${WORK}/cli"
 printf 'from the cli' > "${WORK}/cli/readme.txt"
+# Over the 10 MiB at which hf_xet and the hub client choose Xet, so the hf command is proven over it.
+"${PY}" -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(12 << 20))' "${WORK}/cli/weights.bin"
+mark
 up "$(dirname "${PY}")/hf" upload "hf-internal-testing/hosted-cli" "${WORK}/cli" --quiet >/dev/null 2>"${WORK}/hf-cli.err" || { cat "${WORK}/hf-cli.err" >&2; fail "hf upload failed"; }
+want_ge "step 11 hf upload xorbs" "$(xorbs)" 1
 for repo in hf models; do
   code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${AUTH[@]}" "${BASE}/huggingface/${repo}/api/repos/create" -d '{"name":"x","organization":"acme"}')"
   [ "${code}" = 405 ] || fail "POST api/repos/create on ${repo} = ${code}, want 405"
 done
-# Without HF_HUB_DISABLE_XET a client with hf_xet is told what to set.
-code="$(curl -s -o "${WORK}/xet.txt" -w '%{http_code}' "${AUTH[@]}" "${HOSTED}/api/models/${UPID}/xet-write-token/main")"
-[ "${code}" = 405 ] && grep -q "HF_HUB_DISABLE_XET=1" "${WORK}/xet.txt" || fail "xet-write-token = ${code}: $(cat "${WORK}/xet.txt")"
-echo "  hf upload ok; proxy and virtual answer 405; the Xet token names HF_HUB_DISABLE_XET=1"
+# The write token carries what hf_xet needs; the read token is never served.
+code="$(curl -s -D "${WORK}/xet-h.txt" -o "${WORK}/xet.txt" -w '%{http_code}' "${AUTH[@]}" "${HOSTED}/api/models/${UPID}/xet-write-token/main")"
+[ "${code}" = 200 ] || fail "xet-write-token = ${code}: $(cat "${WORK}/xet.txt")"
+for h in x-xet-access-token x-xet-cas-url x-xet-token-expiration; do
+  grep -qi "^${h}:" "${WORK}/xet-h.txt" || fail "xet-write-token carries no ${h}"
+done
+code="$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "${HOSTED}/api/models/${UPID}/xet-read-token/main")"
+[ "${code}" = 405 ] || fail "xet-read-token = ${code}, want 405"
+echo "  hf upload ok; proxy and virtual answer 405; xet-write-token answers 200 with its three headers; xet-read-token answers 405"
 
 echo "== 12. a hosted organisation shadows the proxy through the virtual repository"
 [ "$(status "${VIRTUAL}/api/models/${UPID}/revision/main")" = 200 ] || fail "the hosted model is not served"
@@ -291,18 +333,220 @@ else:
     raise SystemExit("FAIL: a proxied model of a hosted organisation was served")
 PY
 
+# Random bytes in a file: gate_file PATH MIB.
+gate_file() { "${PY}" -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(int(sys.argv[2]) << 20))' "$1" "$2"; }
+
+echo "== 13. Xet dedup: the same bytes at a new path send no xorb, a changed first mebibyte sends one"
+gate_file "${WORK}/base.bin" 12
+"${PY}" -c '
+import os, sys
+data = open(sys.argv[1], "rb").read()
+open(sys.argv[2], "wb").write(os.urandom(1 << 20) + data[1 << 20:])' "${WORK}/base.bin" "${WORK}/changed.bin"
+mark
+up "${PY}" -c '
+import sys
+from huggingface_hub import HfApi
+HfApi().upload_file(path_or_fileobj=sys.argv[1], path_in_repo=sys.argv[2], repo_id=sys.argv[3])' "${WORK}/base.bin" base.bin "${UPID}"
+want_ge "step 13 first upload xorbs" "$(xorbs)" 1
+mark
+up "${PY}" -c '
+import sys
+from huggingface_hub import HfApi
+HfApi().upload_file(path_or_fileobj=sys.argv[1], path_in_repo=sys.argv[2], repo_id=sys.argv[3])' "${WORK}/base.bin" same-bytes.bin "${UPID}"
+want "step 13 xorbs for the same bytes at a new path" "$(xorbs)" 0
+want_ge "step 13 shards for the same bytes at a new path" "$(shards)" 1
+mark
+up "${PY}" -c '
+import sys
+from huggingface_hub import HfApi
+HfApi().upload_file(path_or_fileobj=sys.argv[1], path_in_repo=sys.argv[2], repo_id=sys.argv[3])' "${WORK}/changed.bin" changed.bin "${UPID}"
+want "step 13 xorbs for a file with one changed mebibyte" "$(xorbs)" 1
+echo "  same bytes at a new path: shard only; first mebibyte changed: exactly one new xorb"
+
+echo "== 14. another actor with a machine token and the same cache sends no xorb"
+ACTOR_TOKEN="$(curl -fsS -X POST "${AUTH[@]}" -H 'Content-Type: application/json' "${BASE}/api/v1/tokens" \
+  -d '{"name":"hf-gate-actor","role":"write","repository":"internal-models"}' | "${PY}" -c 'import json, sys; print(json.load(sys.stdin)["token"])')" ||
+  fail "minting the machine token failed"
+[ -n "${ACTOR_TOKEN}" ] || fail "no machine token was minted"
+mark
+up env HF_TOKEN="${ACTOR_TOKEN}" "${PY}" -c '
+import sys
+from huggingface_hub import HfApi
+HfApi().upload_file(path_or_fileobj=sys.argv[1], path_in_repo=sys.argv[2], repo_id=sys.argv[3])' "${WORK}/base.bin" actor.bin "${UPID}"
+want "step 14 xorbs of the second actor" "$(xorbs)" 0
+want_ge "step 14 shards of the second actor" "$(shards)" 1
+"${PY}" -c '
+import sys
+from huggingface_hub import HfApi
+names = {e.path for e in HfApi().list_repo_tree(sys.argv[1], recursive=True) if hasattr(e, "size")}
+assert "actor.bin" in names, names' "${UPID}" || fail "the second actor's commit did not place actor.bin"
+echo "  machine token upload: shard only, and the commit placed actor.bin"
+
+echo "== 15. a commit refused by a stale parent leaves xorbs staged; a retry with a fresh cache sends the xorb again and succeeds"
+gate_file "${WORK}/retry.bin" 12
+C_OLD="$(cat "${WORK}/c1.txt")"
+cat > "${WORK}/stale.py" <<'PY'
+import sys
+from huggingface_hub import HfApi
+from huggingface_hub.errors import HfHubHTTPError
+path, parent = sys.argv[1], sys.argv[2]
+repo = sys.argv[3]
+if parent:
+    try:
+        HfApi().upload_file(path_or_fileobj=path, path_in_repo="retry.bin", repo_id=repo, parent_commit=parent)
+    except HfHubHTTPError as e:
+        assert e.response.status_code == 412, e
+        print("  refused:", e.response.status_code)
+    else:
+        raise SystemExit("FAIL: a stale parent_commit was accepted")
+else:
+    HfApi().upload_file(path_or_fileobj=path, path_in_repo="retry.bin", repo_id=repo)
+    assert "retry.bin" in HfApi().list_repo_files(repo), "retry.bin is not in the tree"
+    print("  committed")
+PY
+mark
+up env HF_HOME="${WORK}/hf-home-retry" "${PY}" "${WORK}/stale.py" "${WORK}/retry.bin" "${C_OLD}" "${UPID}"
+want "step 15 xorbs of the refused attempt" "$(xorbs)" 1
+want_ge "step 15 shards of the refused attempt" "$(shards)" 1
+mark
+up env HF_HOME="${WORK}/hf-home-retry2" "${PY}" "${WORK}/stale.py" "${WORK}/retry.bin" "" "${UPID}"
+want "step 15 xorbs of the retry with a fresh cache" "$(xorbs)" 1
+want_ge "step 15 shards of the retry" "$(shards)" 1
+echo "  the staged xorb was posted again (200) and the retry committed"
+
+DOC="${ROOT}/docs/clients/huggingface.md"
+doc_block() {
+  awk -v begin="<!-- hf:$1 -->" -v end="<!-- /hf:$1 -->" \
+    '$0==begin{f=1;next}$0==end{f=0}f' "${DOC}" | sed '1d;$d'
+}
+echo "== 16. expired staging: the client fails naming cas/v2/shards, and clearing its Xet cache is the remedy"
+gate_file "${WORK}/expire.bin" 12
+cat > "${WORK}/expire.py" <<'PY'
+import sys
+from huggingface_hub import HfApi
+from huggingface_hub.errors import HfHubHTTPError
+path, parent, mode = sys.argv[1], sys.argv[2], sys.argv[4]
+try:
+    HfApi().upload_file(path_or_fileobj=path, path_in_repo="expire.bin", repo_id=sys.argv[3], parent_commit=parent or None)
+except Exception as e:
+    msg = str(e)
+    if mode == "stale":
+        assert isinstance(e, HfHubHTTPError) and e.response.status_code == 412, repr(e)
+        print("  staged, then refused:", e.response.status_code)
+    else:
+        assert "400" in msg and "cas/v2/shards" in msg, msg
+        print("  failed as documented:", msg.splitlines()[0][:160])
+else:
+    if mode != "ok":
+        raise SystemExit("FAIL: the upload succeeded in mode " + mode)
+    print("  committed")
+PY
+EXP_HOME="${WORK}/hf-home-expire"
+up env HF_HOME="${EXP_HOME}" "${PY}" "${WORK}/expire.py" "${WORK}/expire.bin" "${C_OLD}" "${UPID}" stale
+[ "$(count "SELECT count(*) FROM hf_staged_xorbs")" -ge 1 ] || fail "no xorb was staged"
+count "UPDATE hf_staged_xorbs SET expires_at = now() - interval '1 minute'" >/dev/null
+mark
+up env HF_HOME="${EXP_HOME}" "${PY}" "${WORK}/expire.py" "${WORK}/expire.bin" "" "${UPID}" fail
+want "step 16 xorbs while the cache believes they are staged" "$(xorbs)" 0
+want "step 16 successful shards" "$(shards)" 0
+ls -d "${EXP_HOME}"/xet/http___localhost-* >/dev/null 2>&1 || fail "the client has no Xet cache directory for this endpoint"
+doc_block xet-cache-clear > "${WORK}/xet-cache-clear.sh"
+[ -s "${WORK}/xet-cache-clear.sh" ] || fail "docs/clients/huggingface.md has no xet-cache-clear block"
+env -u HF_XET_CACHE HF_ENDPOINT="${HOSTED}" HF_HOME="${EXP_HOME}" bash "${WORK}/xet-cache-clear.sh"
+if ls -d "${EXP_HOME}"/xet/http___localhost-* >/dev/null 2>&1; then fail "the documented command left the endpoint's Xet cache directory"; fi
+mark
+up env HF_HOME="${EXP_HOME}" "${PY}" "${WORK}/expire.py" "${WORK}/expire.bin" "" "${UPID}" ok
+want "step 16 xorbs after clearing the cache" "$(xorbs)" 1
+want_ge "step 16 shards after clearing the cache" "$(shards)" 1
+echo "  400 on cas/v2/shards with the cache kept; the same upload succeeds once the endpoint's cache directory is removed"
+
+echo "== 17. an expired write token is refreshed through the token route before any CAS call"
+gate_file "${WORK}/refresh.bin" 12
+mark
+"${PY}" - "${HOSTED}" "${WORK}/refresh.bin" "${UPID}" > "${WORK}/refresh.out" <<'PY'
+import sys, time
+import hf_xet
+hosted, path, repo = sys.argv[1:4]
+if not hasattr(hf_xet, "XetSession"):
+    from importlib.metadata import version
+    raise SystemExit("FAIL: hf_xet " + version("hf_xet") + " has no XetSession; step 17 needs hf_xet 1.8 or newer")
+import os
+s = hf_xet.XetSession()
+with s.new_upload_commit(endpoint=f"{hosted}/cas", token="stale", token_expiry_unix_secs=int(time.time()) - 60,
+        token_refresh_url=f"{hosted}/api/models/{repo}/xet-write-token/main",
+        token_refresh_headers={"Authorization": "Bearer " + os.environ["HF_TOKEN"]}) as c:
+    h = c.start_upload_file(path, sha256=hf_xet.COMPUTE_SHA256)
+print("  result:", h.result())
+PY
+cat "${WORK}/refresh.out"
+[ "$(calls GET /xet-write-token/)" -ge 1 ] || fail "the stale token was never refreshed"
+logged > "${WORK}/refresh.log"
+first="$(grep -m1 -n '/xet-write-token/\|/cas/' "${WORK}/refresh.log" || true)"
+case "${first}" in *xet-write-token*) ;; *) fail "a CAS call came before the token refresh: ${first}" ;; esac
+want_ge "step 17 shards after a refresh" "$(shards)" 1
+echo "  token route called first, then the shard went through"
+echo "== 18. with HF_HUB_DISABLE_XET=1 the same upload goes over LFS and never touches /cas/"
+gate_file "${WORK}/lfs.bin" 12
+mark
+upl env HF_HOME="${WORK}/hf-home-lfs" "${PY}" -c '
+import sys
+from huggingface_hub import HfApi
+info = HfApi().upload_file(path_or_fileobj=sys.argv[1], path_in_repo="lfs.bin", repo_id=sys.argv[2])
+assert any(e.path == "lfs.bin" and e.lfs is not None for e in HfApi().list_repo_tree(sys.argv[2])), "lfs.bin is not LFS"' "${WORK}/lfs.bin" "${UPID}"
+want "step 18 CAS requests with Xet off" "$(cas_lines)" 0
+want_ge "step 18 LFS requests" "$(lfs_lines)" 1
+want_ge "step 18 LFS batch requests" "$(calls POST /info/lfs/objects/batch)" 1
+echo "  LFS batch used, no /cas/ request"
+
+echo "== 19. older clients: 1.33.0 with hf_xet 1.6.0 uploads over Xet, 0.36.2 with hf_xet 1.1.10 over LFS"
+old_venv() { # old_venv ENVVAR DIR PIP-SPECS...
+  local have="${!1:-}" dir="$2"; shift 2
+  if [ -n "${have}" ]; then echo "${have}"; return; fi
+  python3 -m venv "${WORK}/${dir}" >&2 || return 1
+  "${WORK}/${dir}/bin/pip" install --quiet "$@" >&2 || return 1
+  echo "${WORK}/${dir}"
+}
+V133="$(old_venv HF_VENV_133 venv133 huggingface_hub==1.33.0 hf_xet==1.6.0)" || fail "could not make the 1.33.0 venv"
+V036="$(old_venv HF_VENV_036 venv036 huggingface_hub==0.36.2 hf_xet==1.1.10)" || fail "could not make the 0.36.2 venv"
+cat > "${WORK}/old.py" <<'PY'
+import hashlib, sys
+import huggingface_hub
+from importlib.metadata import version
+from huggingface_hub import HfApi, hf_hub_download
+path, name, repo, virtual = sys.argv[1:5]
+want_hub, want_xet = sys.argv[6:8]
+assert (version("huggingface_hub"), version("hf_xet")) == (want_hub, want_xet), (version("huggingface_hub"), version("hf_xet"), "want", want_hub, want_xet)
+HfApi().upload_file(path_or_fileobj=path, path_in_repo=name, repo_id=repo)
+p = hf_hub_download(repo, name, endpoint=virtual, cache_dir=sys.argv[5])
+def sha(f):
+    return hashlib.sha256(open(f, "rb").read()).hexdigest()
+assert sha(p) == sha(path), "downloaded bytes differ"
+print("  huggingface_hub", huggingface_hub.__version__, "uploaded and downloaded", name)
+PY
+gate_file "${WORK}/old133.bin" 12
+mark
+up env HF_HOME="${WORK}/hf-home-133" "${V133}/bin/python" "${WORK}/old.py" "${WORK}/old133.bin" old133.bin "${UPID}" "${VIRTUAL}" "${WORK}/hf-cache-133" 1.33.0 1.6.0
+want_ge "step 19 1.33.0 xorbs" "$(xorbs)" 1
+want_ge "step 19 1.33.0 shards" "$(shards)" 1
+want "step 19 1.33.0 LFS requests" "$(lfs_lines)" 0
+gate_file "${WORK}/old036.bin" 12
+mark
+up env HF_HOME="${WORK}/hf-home-036" "${V036}/bin/python" "${WORK}/old.py" "${WORK}/old036.bin" old036.bin "${UPID}" "${VIRTUAL}" "${WORK}/hf-cache-036" 0.36.2 1.1.10
+want "step 19 0.36.2 CAS requests" "$(cas_lines)" 0
+want_ge "step 19 0.36.2 LFS requests" "$(lfs_lines)" 1
+want_ge "step 19 0.36.2 LFS batch requests" "$(calls POST /info/lfs/objects/batch)" 1
+echo "  1.33.0 over Xet (shards and xorbs), 0.36.2 over LFS (batch, no /cas/)"
+
 if [ -n "${HF_GATE_LARGE_GIB:-}" ]; then
-  echo "== 13. a ${HF_GATE_LARGE_GIB} GiB file through the real binary"
+  echo "== 20. a ${HF_GATE_LARGE_GIB} GiB file through the real binary, uploaded over Xet"
   BIGSRC="${WORK}/big"
   mkdir -p "${BIGSRC}"
   "${PY}" - <<PY
 import os
-# A random mebibyte with a counter over its start, so no two blocks are equal and the file is quick to make.
-block = bytearray(os.urandom(1 << 20))
+# Fresh random bytes throughout: Xet deduplicates chunks, so a repeated block would upload as one xorb.
 with open("${BIGSRC}/big.bin", "wb") as f:
     for i in range(${HF_GATE_LARGE_GIB} * 1024):
-        block[:8] = i.to_bytes(8, "big")
-        f.write(block)
+        f.write(os.urandom(1 << 20))
 PY
   SERVER_PID="${PIDS[0]}"
   : > "${WORK}/rss.txt"
@@ -310,6 +554,7 @@ PY
   SAMPLER=$!
   PIDS+=("${SAMPLER}")
   start="$(date +%s)"
+  mark
   up "${PY}" - <<PY
 from huggingface_hub import HfApi
 api = HfApi()
@@ -318,8 +563,10 @@ info = api.upload_folder(folder_path="${BIGSRC}", repo_id="hf-internal-testing/h
 print("  uploaded", info.oid[:12])
 PY
   echo "  upload took $(( $(date +%s) - start )) s"
-  grep "hugging face upload completed" "${WORK}/sindri.log" | tail -1 | sed 's/^/  server log: /'
-  grep -q "hugging face upload completed" "${WORK}/sindri.log" || fail "the server logged no completion of the multipart upload"
+  want_ge "large upload xorbs" "$(xorbs)" 1
+  want_ge "large upload shards" "$(shards)" 1
+  want "large upload LFS requests" "$(lfs_lines)" 0
+  echo "  over Xet: $(xorbs) xorb POST(s), $(shards) shard POST(s)"
   start="$(date +%s)"
   HF_HOME="${WORK}/hf-home-big" HF_ENDPOINT="${VIRTUAL}" "${PY}" - <<PY
 import hashlib
@@ -340,7 +587,7 @@ PY
   rm -rf "${BIGSRC}" "${WORK}/hf-home-big"
 fi
 
-echo "== 14. an administrator removes a repository id and releases the organisation's claim"
+echo "== 21. an administrator removes a repository id and releases the organisation's claim"
 curl -fsS -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/huggingface/models%2Fhf-internal-testing%2Fhosted-copy" | grep -q '"commits_removed":1' || fail "deleting hosted-copy"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/claims/hf-internal-testing")" = 409 ] ||
   fail "released an organisation that still holds commits"
@@ -352,18 +599,13 @@ curl -fsS -X DELETE "${AUTH[@]}" "${BASE}/api/v1/repositories/internal-models/cl
   fail "${MODEL} is not served through the virtual repository after the claim was released"
 echo "  the id was deleted, the claim released, and the proxy's model is served again"
 
-echo "== 15. the Python scripts on docs/clients/huggingface.md run as written"
+echo "== 22. the Python scripts on docs/clients/huggingface.md run as written"
 # Taken from the page between its markers and run unchanged, in an environment
-# without the gate's HF_ variables, so each script must set its own endpoint,
-# token and Xet switch. It runs after step 14 because the download script reads
+# without the gate's HF_ variables, so each script must set its own endpoint
+# and token (Xet needs no switch). It runs after step 21 because the download script reads
 # hf-internal-testing/tiny-random-bert through the proxy. The scripts get an
 # unreachable HTTPS proxy, so one that forgot its endpoint cannot quietly reach
 # huggingface.co instead: only Sindri, on localhost, is exempt.
-DOC="${ROOT}/docs/clients/huggingface.md"
-doc_block() {
-  awk -v begin="<!-- hf:$1 -->" -v end="<!-- /hf:$1 -->" \
-    '$0==begin{f=1;next}$0==end{f=0}f' "${DOC}" | sed '1d;$d'
-}
 DOCRUN="${WORK}/docrun"
 mkdir -p "${DOCRUN}/model-dir"
 for name in python-download python-upload; do

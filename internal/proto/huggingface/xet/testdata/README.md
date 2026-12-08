@@ -24,3 +24,10 @@ https://data.wa.gov/Transportation/Electric-Vehicle-Population-Data/f6w7-q2d2/ab
   (`lz4_flex`) wrote them. Always-on tests decode it, so CI exercises real client output
   without `SINDRI_XET_REFERENCE_DIR`. `reference-xorb-prefix-3.chunks` lists their hashes and
   sizes, the first three lines of `*.csv.chunks`.
+- `hfxet-1.8.0-bg4.xorb`, `hfxet-1.8.0-bg4.input`: a real xorb written by `hf_xet` 1.8.0
+  (huggingface_hub's Xet client) uploading `hfxet-1.8.0-bg4.input` (196,608 bytes), captured
+  from an upload to a Sindri server in a client spike. Every chunk uses the byte-grouping-4
+  LZ4 scheme, and every LZ4 frame has block maximum size 64 KiB or 256 KiB. A test parses it
+  with the default limits and checks the xorb hash, the file hash `c0e7af0b...`, and that
+  the decoded chunks concatenate to the input. Unlike the reference files above, this vector
+  is Sindri's own capture, not part of `xet-spec-reference-files`.

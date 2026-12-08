@@ -988,13 +988,15 @@ Made for SIN-142 (v1.10.1, 2026-12-06), after the SIN-139 sharded run stalled.
 - A commit repeats the unchanged files' `files` rows. A repository with 100,000 files and many
   commits makes that many rows per commit. The large-files PR measures a snapshot-heavy dataset
   before deciding whether rows must be shared.
-- Older and newer `huggingface_hub` behave differently for resume, Xet and tree use, so the
-  integration test runs 0.36.0 and the current release, with and without `HF_HUB_DISABLE_XET`.
+- Older and newer `huggingface_hub` behave differently for resume, Xet and tree use, so
+  `scripts/huggingface-gate.sh` runs 0.36.2, 1.33.0 and the current release (the Xet gate of 2026-12-08), and
+  the current release with and without `HF_HUB_DISABLE_XET`.
   The spike's proxy and stubs are the starting point; the coordinator decides where they are kept.
 - Before the Xet work, users of `huggingface_hub` 2.x with `hf_xet` had to set `HF_HUB_DISABLE_XET=1`
   to upload; downloads need nothing. Xet upload is now on, so no variable is needed, and LFS
   upload remains for older clients and for `HF_HUB_DISABLE_XET`. The client-facing docs and the
-  UI hint still say to set the variable until the real-client proof (amendment 2 of 2026-12-07).
+  UI hint no longer say to set the variable: they changed with the real-client proof (amendment of
+  2026-12-08).
 - The Xet PR adds a parser surface for hostile binary input (xorbs, shards, LZ4) behind a signed
   token. It is bounded in size, chunk count and decompressed output, fuzzed, and writes only to
   staging.
@@ -1265,3 +1267,71 @@ work). Consume at commit, as decided above, breaks a client that trusts its own 
   The 400 is decided at the edge, before any rebuild, from the staged and kept knowledge
   together (`knownXorb.covers`). A placed file that turns out to disagree with its kept list
   during the rebuild is different: it is Sindri's fault, and a `500`.
+
+Amended 2026-12-08, after the real-client proof (SIN-136, PR 4 of the Xet work). Measured against
+`huggingface_hub` 2.6.0 with `hf_xet` 1.8.0 (the current release at the time, 2026-12-08; 2.6 requires `hf_xet` 1.8.0 or
+later), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0 (the oldest 1.33 allows) and
+`huggingface_hub` 0.36.2 with `hf_xet` 1.1.10, through `scripts/huggingface-gate.sh`.
+
+- **Decision 4, proven.** `upload_folder`, `upload_file` and `hf upload` work over Xet with no
+  `HF_HUB_DISABLE_XET`, and the downloads are byte-equal. A 120 MiB file of mixed content
+  uploads as two xorbs. The call order is `xet-write-token`, `GET cas/v1/chunks/default/<hash>`
+  (answered 404, the global dedup query), `POST cas/v1/xorb-grants/...` (404, `hf_xet` 1.8 only),
+  `POST cas/v1/xorbs/default/<hash>`, `POST cas/v2/shards`, then the commit. The gate also runs
+  dedup (same bytes at a new path, a changed first MiB, a second Hub id in the same Sindri
+  repository, another actor with the same cache), 1 GiB over Xet at a peak server RSS of about
+  62 MiB, and the LFS leg with `HF_HUB_DISABLE_XET=1`.
+- **Decision 4, what the clients never send.** No client sent `HEAD /v1/xorbs`, so the open
+  question of PR 2 is closed: nothing needs it. No stored xorb carries an `XETB` trailer; each
+  parses to exactly its end.
+- **Decision 4, LZ4 frames: exactly one frame per chunk, any standard block size, decoded block
+  by block into a buffer bounded by the chunk's declared size.** `hf_xet` produces only block-size
+  index 4 (64 KiB) and 5 (256 KiB): xet-core encodes chunks of at most 128 KiB with
+  `lz4_flex::frame::FrameEncoder::new` and its automatic block size. `huggingface.js`
+  (`@huggingface/hub`, `createXorbs.ts` with its vendored `lz4js`) writes index 7 (4 MiB, `bsDefault`)
+  for every chunk, so its frames must be accepted; they are not tested here, only accepted. The
+  parser walks the payload, requires one frame and nothing after it, refuses reserved bits and
+  indexes below 4, and decodes each block itself: `lz4.UncompressBlock` for independent blocks,
+  `lz4.UncompressBlockWithDict` with the previous output (up to 64 KiB) for linked ones, a copy
+  for a stored block, into one buffer of the header's uncompressed size (at most 128 KiB). A block
+  that would pass that size, or a total other than it, is refused. The block-size index then only
+  bounds a block's compressed size in the walk. Memory is the chunk's size plus its payload
+  whatever the index says. Frame, block and content checksums are not checked: each chunk's BLAKE3
+  hash is verified against the xorb afterwards. One frame is still required because
+  `pierrec/lz4`'s stream reader follows a concatenated second frame, and the walk must see the
+  whole payload.
+  - *Rejected: refusing block-size index 6 and 7.* The first version of this PR did, to cut the
+    transient buffer of `pierrec/lz4`'s stream reader (a whole block of the declared size, in two
+    pooled buffers) from 4 MiB. It refused every `huggingface.js` upload with `400`, which is a
+    client Sindri must serve.
+  - *Rejected: leaving the block size to the decompressed-size bound alone, with the stream
+    reader.* That bound holds on output, after the decoder has allocated its block buffer.
+- **Decision 4, bg4 is in use.** Byte grouping (scheme 2) is what the clients choose for float
+  weights: 769 of 1025 chunks in one xorb. The parser's bg4 path is therefore exercised by a real
+  vector, `hfxet-1.8.0-bg4.xorb` in `internal/proto/huggingface/xet/testdata`, produced by
+  `hf_xet` 1.8.0 (4 chunks, all scheme 2, LZ4 index 4 three times and 5 once) with its input
+  alongside.
+- **Decision 4, a repeated xorb is answered without draining.** A commit refused with 412 after
+  staging, retried with a fresh client cache, sends the xorb again. Sindri answers 200 without
+  reading a 40 MiB body, and the client commits. There is no connection reset on loopback.
+- **Decision 4, the hint never reaches the user.** After staging expires, a client that reuses
+  its cache gets `400` from `POST cas/v2/shards`, and shows only
+  `HTTP status client error (400 Bad Request)` with that URL. The hint in the response body is in
+  neither the exception nor the client's log under `$HF_HOME/xet/logs`. Removing the endpoint's
+  directory under `HF_XET_CACHE` (default `$HF_HOME/xet`) and retrying works. So the remedy is in
+  `docs/clients/huggingface.md`, as a command, rather than relying on the response text. The
+  hint stays: other clients may show it.
+- **Decision 4, token refresh.** `huggingface_hub` 1.33 and 2.6 pass no initial token. `hf_xet`
+  fetches every token through `token_refresh_url` (`xet-write-token`) and refreshes 30 seconds
+  before `exp` (`REFRESH_BUFFER_SEC` in xet_client `auth.rs`), never in answer to a 401. Forcing
+  it with a stale token and an expiry 60 seconds past (`hf_xet.XetSession().new_upload_commit`)
+  refreshes before the first CAS call and succeeds. The only way for a client to send an expired
+  token is a clock more than the 30-minute token life out, so the docs ask for clocks in sync.
+- **Decision 9, 0.36 uploads over LFS.** `huggingface_hub` 0.36.2 offers `xet` in its LFS batch
+  request, and uploads over LFS because Sindri answers `basic` or `multipart` (measured with
+  `hf_xet` 1.1.10 installed).
+- **Decision 4, docs and UI.** `docs/clients/huggingface.md`, `docs/clients/vllm.md`, the README
+  and the UI's upload commands no longer say to set `HF_HUB_DISABLE_XET`. The guide gains a Xet
+  section with the `cas/v2/shards` remedy, and `docs/upgrading.md` a section for 1.11.
+- **Not in scope.** `list_repo_commits` asks `GET api/models/<id>/commits/main`, which answers 404.
+  SIN-143 tracks it.

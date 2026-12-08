@@ -1,20 +1,13 @@
 # Using Sindri for Hugging Face models and datasets
 
 <!-- commands checked by: scripts/huggingface-gate.sh -->
-<!-- The gate also runs the two Python scripts below exactly as written (step 15). -->
+<!-- The gate also runs the two Python scripts below exactly as written (step 22; step 16 runs `hf:xet-cache-clear`). -->
 
 Sindri serves the Hugging Face Hub's API at `/huggingface/{repo}/`, so that
 `huggingface_hub`, `transformers` and `datasets` download from it by setting one
 environment variable. It serves **downloads** from hosted, proxy and virtual repositories,
-and **uploads** to hosted ones over LFS. To serve models to vLLM with no internet access, see
+and **uploads** to hosted ones, over LFS or Xet. To serve models to vLLM with no internet access, see
 [Serving models to vLLM from Sindri (air-gapped)](vllm.md).
-
-> **Upload with `HF_HUB_DISABLE_XET=1`.** `huggingface_hub` 2.x uses the Xet transfer
-> protocol for upload whenever `hf_xet` is installed, which is its default, and asks the
-> server for a Xet write token first. Sindri serves Xet upload from v1.11.0 and not
-> before, so until then a client without this variable fails with the server's message
-> naming it. Set it for every upload. It changes nothing for downloads, and Sindri
-> speaks no Xet on download.
 
 Hub paths carry a repository id with a slash in it, so each Sindri repository is one
 path segment, and the client is pointed at that segment. Declare the repositories in the
@@ -88,18 +81,17 @@ ordinary HTTP on its own. Range requests are served, so an interrupted download 
 
 Upload goes to a **hosted** repository. A proxy and a virtual repository refuse it with
 `405`. Point the client at the hosted repository itself, not at a virtual one that has it as
-a member, and turn Xet off:
+a member. No client setting is needed:
 
 ```bash
 export HF_ENDPOINT=http://localhost:8080/huggingface/internal-models
 export HF_TOKEN="$SINDRI_TOKEN"        # a token with write access to that repository
-export HF_HUB_DISABLE_XET=1            # required until Xet upload arrives in v1.11.0
 
 hf upload acme/widget ./model-dir
 ```
 
-From Python, as a script that runs on its own. `HF_HUB_DISABLE_XET` is read at import time
-like `HF_ENDPOINT`, so all three go before the import:
+From Python, as a script that runs on its own. `HF_ENDPOINT` and `HF_TOKEN` are read at
+import time, so they go before the import:
 
 <!-- hf:python-upload -->
 ```python
@@ -108,7 +100,6 @@ import os
 # Before importing huggingface_hub: these are read once, at import time.
 os.environ["HF_ENDPOINT"] = "http://localhost:8080/huggingface/internal-models"
 os.environ["HF_TOKEN"] = os.environ["SINDRI_TOKEN"]  # a token with write access
-os.environ["HF_HUB_DISABLE_XET"] = "1"  # required until Xet upload arrives in v1.11.0
 
 from huggingface_hub import HfApi
 
@@ -305,8 +296,49 @@ not scanned in this release, so a `scan` gate or a verifying `signature` gate on
 such a repository enters can never pass, and `sindri config check` refuses it; use
 `approval`, evidence attached by other means, or the bare `signature` gate.
 
+## Xet
+
+`huggingface_hub` 1.x and 2.x upload with the Xet transfer protocol whenever `hf_xet` is
+installed (1.33 and 2.6 are proven), which is its default, and Sindri serves it. Xet is a transfer format only. Sindri verifies
+every hash the client sends, and stores each file whole, addressed by its sha256, exactly as
+it stores a file uploaded over LFS. Downloads are plain HTTP either way, and Sindri speaks no
+Xet on download.
+
+`HF_HUB_DISABLE_XET=1` still works and forces LFS, if you want to rule Xet out. Older clients
+negotiate for themselves: `huggingface_hub` 0.36 offers `xet` in its LFS batch request and uploads over LFS, because
+Sindri answers `basic` or `multipart`.
+
+The release gate runs real clients against Sindri: `huggingface_hub` 2.6.0 with `hf_xet`
+1.8.0 (the current release at the time, 2026-12-08), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0, and `huggingface_hub` 0.36.2 over LFS.
+Uploading 1 GiB over Xet peaks at about 62 MiB of server memory.
+
+**`400 Bad Request` for `.../cas/v2/shards`.** The client reports only
+`HTTP status client error (400 Bad Request)` for that URL, and not the reason the server
+gave. This happens when the client reuses a local cache of an earlier upload that never
+committed, and whose staged bytes on the server have since expired after 24 hours, or whose
+file has been deleted. Remove the cache directories for that server and upload again. The
+cache is `$HF_XET_CACHE` if set, else `$HF_HOME/xet`, else `$XDG_CACHE_HOME/huggingface/xet`,
+else `~/.cache/huggingface/xet` (the order `hf_xet` uses). Each subdirectory is
+named after the endpoint's first 16 characters, with every character that is not a letter or
+digit replaced by `_`, then a hash, such as `http___localhost-<hash>`. This removes the
+directories of every repository on the same Sindri server, which costs the client only its
+deduplication cache for that server:
+
+<!-- hf:xet-cache-clear -->
+```bash
+if [ -n "${HF_XET_CACHE-}" ]; then CACHE="$HF_XET_CACHE"
+elif [ -n "${HF_HOME-}" ]; then CACHE="$HF_HOME/xet"
+elif [ -n "${XDG_CACHE_HOME-}" ]; then CACHE="$XDG_CACHE_HOME/huggingface/xet"
+else CACHE="$HOME/.cache/huggingface/xet"; fi
+PREFIX="$(printf '%s' "${HF_ENDPOINT:?set HF_ENDPOINT to the endpoint of the repository}" | cut -c1-16 | tr -c '[:alnum:]\n' '_')"
+find "$CACHE" -mindepth 1 -maxdepth 1 -type d -name "$PREFIX-*" -print -exec rm -rf {} +
+```
+<!-- /hf:xet-cache-clear -->
+
+Keep the client's clock in sync with the server: Xet write tokens live for 30 minutes, and a
+client whose clock is further out than that sends a token the server has already expired.
+
 ## What is not served yet
 
-The Xet transfer protocol (v1.11.0), spaces, and pull-request refs (`create_pr`). They
-answer `405`, `400` or `404` in the Hub's error shape. Until Xet upload follows,
-`huggingface_hub` 2.x with `hf_xet` needs `HF_HUB_DISABLE_XET=1` to upload.
+Spaces, and pull-request refs (`create_pr`). They answer `405`, `400` or `404` in the Hub's
+error shape.

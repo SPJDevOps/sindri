@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 // referencePrefix returns the first 64 KiB of the reference xorb, or nil when
@@ -28,6 +30,17 @@ func FuzzDecodeChunk(f *testing.F) {
 	for _, s := range []Scheme{SchemeNone, SchemeLZ4, SchemeByteGroup4LZ4} {
 		enc := encodeChunk(f, sampleData(500, 3), s)
 		f.Add(enc[:8], enc[8:])
+	}
+	{
+		// Two frames: a valid 64 KiB one followed by one with 4 MiB blocks.
+		data := sampleData(500, 3)
+		two := append(lz4FrameOf(f, data[:250]), lz4FrameWithBlockSize(f, data[250:], lz4.Block4Mb)...)
+		f.Add(header(0, uint32(len(two)), SchemeLZ4, 500), two)
+		// One frame with 4 MiB blocks (index 7), as huggingface.js writes.
+		big := lz4FrameWithBlockSize(f, data, lz4.Block4Mb)
+		f.Add(header(0, uint32(len(big)), SchemeLZ4, 500), big)
+		linked, _ := lz4LinkedFrame(false)
+		f.Add(header(0, uint32(len(linked)), SchemeLZ4, 30), linked)
 	}
 	if p := referencePrefix(); len(p) > 8 {
 		h, err := ParseChunkHeader([8]byte(p[:8]))

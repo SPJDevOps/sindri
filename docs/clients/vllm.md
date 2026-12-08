@@ -133,9 +133,9 @@ hf download "$MODEL" --local-dir ./model-dir \
 <!-- /vllm:download -->
 
 On the disconnected side, upload it. Upload goes to the hosted repository itself, not the
-virtual one, and needs `HF_HUB_DISABLE_XET=1` until Xet upload is served in v1.11.0. It
-goes through the address in Sindri's `publicUrl`, such as your Ingress host, because
-Sindri's answers carry URLs built from it. Downloads have no such rule, so vLLM in a
+virtual one. It goes
+through the address in Sindri's `publicUrl`, such as your Ingress host, because Sindri's
+answers carry URLs built from it. Downloads have no such rule, so vLLM in a
 cluster can read through the Service address:
 
 <!-- vllm:upload -->
@@ -145,7 +145,6 @@ NAME="${NAME:-acme/smollm2}"   # the name vLLM will ask for
 
 export HF_ENDPOINT=http://localhost:8080/huggingface/internal-models
 export HF_TOKEN="$SINDRI_TOKEN"
-export HF_HUB_DISABLE_XET=1
 
 hf upload "$NAME" ./model-dir --quiet
 ```

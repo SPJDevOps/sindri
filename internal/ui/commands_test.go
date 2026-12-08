@@ -259,8 +259,8 @@ func TestPublishCommands_ShowTheFirstPublishOfAHostedRepositoryOnly(t *testing.T
 		{"NPM", in(model.ProtocolNPM, model.RepoTypeHosted),
 			[]string{"npm publish --registry https://sindri.example.com/npm/team/app/"}},
 		{"HuggingFace", in(model.ProtocolHuggingFace, model.RepoTypeHosted), []string{
-			"HF_HUB_DISABLE_XET=1 HF_ENDPOINT=https://sindri.example.com/huggingface/team/app hf upload ORG/NAME ./dir",
-			"import os\nos.environ[\"HF_HUB_DISABLE_XET\"] = \"1\"\nos.environ[\"HF_ENDPOINT\"] = \"https://sindri.example.com/huggingface/team/app\"\n" +
+			"HF_ENDPOINT=https://sindri.example.com/huggingface/team/app hf upload ORG/NAME ./dir",
+			"import os\nos.environ[\"HF_ENDPOINT\"] = \"https://sindri.example.com/huggingface/team/app\"\n" +
 				"from huggingface_hub import HfApi\n\napi = HfApi()\napi.create_repo(\"ORG/NAME\", exist_ok=True)\n" +
 				"api.upload_folder(folder_path=\"./dir\", repo_id=\"ORG/NAME\")",
 		}},
@@ -277,15 +277,15 @@ func TestPublishCommands_ShowTheFirstPublishOfAHostedRepositoryOnly(t *testing.T
 	}
 }
 
-func TestPublishCommands_HuggingFaceNamesTheXetVariableAndWhenItGoes(t *testing.T) {
+func TestPublishCommands_HuggingFaceSetsNoXetVariable(t *testing.T) {
 	in := cmdInput{Base: "https://sindri.example.com", Repo: "team/app", Protocol: model.ProtocolHuggingFace, Kind: model.RepoTypeHosted}
 	steps := PublishCommands(in)
 	if len(steps) != 2 {
 		t.Fatalf("PublishCommands = %d steps, want the hf command and the Python snippet", len(steps))
 	}
 	for _, s := range steps {
-		if !strings.Contains(s.Caption, "v1.11.0") || !strings.Contains(s.Caption, "HF_HUB_DISABLE_XET=1") || !strings.Contains(s.Text, "HF_HUB_DISABLE_XET") {
-			t.Errorf("step %q carries caption %q: want the variable in the text and the release in the caption", s.Text, s.Caption)
+		if strings.Contains(strings.ToUpper(s.Caption), "XET") || strings.Contains(strings.ToUpper(s.Text), "HF_HUB_DISABLE_XET") {
+			t.Errorf("step %q carries caption %q: want no Xet variable, Sindri serves Xet upload", s.Text, s.Caption)
 		}
 	}
 	if !strings.Contains(steps[1].Text, "upload_folder") {

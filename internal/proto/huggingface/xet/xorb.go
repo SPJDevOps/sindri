@@ -1,7 +1,7 @@
 package xet
 
 import (
-	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -118,36 +118,115 @@ func DecodeChunk(header ChunkHeader, payload []byte) ([]byte, error) {
 // 0x184D2204. Legacy frames and leading skippable frames are refused.
 var lz4Magic = [4]byte{0x04, 0x22, 0x4D, 0x18}
 
+// lz4BDOffset is the offset of the block descriptor byte: magic, then FLG, then BD.
+const lz4BDOffset = 5
+
 // lz4Frame decodes an LZ4 frame that must hold exactly want bytes. The
-// returned output is capped at want bytes: reading stops at want+1 and any
-// excess is an error. pierrec/lz4 decodes a whole block into a pooled internal
-// buffer (at most 4 MiB) before handing bytes out, so a bomb chunk can touch
-// that much transient memory before the parse aborts, but never more, and the
-// caller keeps nothing from a failed decode.
+// payload must be exactly one standard frame: pierrec/lz4's stream reader
+// follows concatenated frames and buffers a whole block of the frame's declared
+// maximum size, so it is not used. The frame is walked and each block decoded
+// here, with lz4.UncompressBlock (independent blocks) or
+// lz4.UncompressBlockWithDict, the preceding output of up to 64 KiB being the
+// dictionary (linked blocks), into one buffer of want bytes. Memory is
+// therefore bounded by want plus the payload whatever block maximum size the
+// frame declares: hf_xet (lz4_flex) writes 64 KiB or 256 KiB, huggingface.js
+// (lz4js) writes 4 MiB. A block that would decompress past want, or a total
+// other than want, is ErrMalformedXorb.
+//
+// Frame, block and content checksums are not verified: every chunk's BLAKE3
+// hash is checked against the xorb's declared hashes afterwards, which covers
+// the decoded bytes.
 func lz4Frame(payload []byte, want int) ([]byte, error) {
 	if len(payload) < len(lz4Magic) || [4]byte(payload[:4]) != lz4Magic {
 		return nil, fmt.Errorf("%w: lz4 payload does not start with the standard frame magic", ErrMalformedXorb)
 	}
-	r := lz4.NewReader(bytes.NewReader(payload))
-	if err := r.Apply(lz4.ConcurrencyOption(1)); err != nil {
-		return nil, fmt.Errorf("configuring lz4 reader: %w", err)
+	bad := func(format string, args ...any) ([]byte, error) {
+		return nil, fmt.Errorf("%w: lz4 frame: "+format, append([]any{ErrMalformedXorb}, args...)...)
 	}
-	buf := bytes.NewBuffer(make([]byte, 0, want+1))
-	if _, err := io.Copy(buf, io.LimitReader(r, int64(want)+1)); err != nil {
-		return nil, fmt.Errorf("%w: lz4 frame: %v", ErrMalformedXorb, err) //nolint:errorlint // the lz4 error is detail, not a sentinel
+	if len(payload) < lz4BDOffset+1 {
+		return bad("header is truncated")
 	}
-	if buf.Len() != want {
-		return nil, fmt.Errorf("%w: lz4 frame decodes to %s bytes, header says %d",
-			ErrMalformedXorb, atLeast(buf.Len(), want), want)
+	flg, bd := payload[4], payload[lz4BDOffset]
+	// FLG: bits 6-7 version (01), 5 block independence, 4 block checksum,
+	// 3 content size, 2 content checksum, 1 reserved, 0 dictionary id.
+	if flg>>6 != 1 || flg&0x02 != 0 {
+		return bad("unsupported FLG byte %#04x", flg)
 	}
-	return buf.Bytes(), nil
-}
-
-func atLeast(n, want int) string {
-	if n > want {
-		return fmt.Sprintf("more than %d", want)
+	// BD: bit 7 and bits 0-3 are reserved; bits 4-6 are the block maximum
+	// size index, 4 to 7 meaning 64 KiB, 256 KiB, 1 MiB and 4 MiB.
+	if bd&0x8F != 0 {
+		return bad("reserved bits set in the block descriptor")
 	}
-	return fmt.Sprintf("%d", n)
+	idx := int(bd >> 4)
+	if idx < 4 {
+		return bad("block maximum size index %d, want 4 to 7 (64 KiB to 4 MiB)", idx)
+	}
+	maxBlock := 64 << 10 << (2 * (idx - 4))
+	independent := flg&0x20 != 0
+	off := lz4BDOffset + 1
+	if flg&0x08 != 0 {
+		off += 8
+	}
+	if flg&0x01 != 0 {
+		off += 4
+	}
+	off++ // header checksum
+	out := make([]byte, 0, want)
+	for {
+		if off+4 > len(payload) {
+			return bad("truncated before the end mark")
+		}
+		word := binary.LittleEndian.Uint32(payload[off:])
+		off += 4
+		if word == 0 {
+			break
+		}
+		size := int(word & 0x7FFFFFFF)
+		if size > maxBlock {
+			return bad("block of %d bytes exceeds the %d byte block maximum", size, maxBlock)
+		}
+		if size > len(payload)-off {
+			return bad("truncated block")
+		}
+		block := payload[off : off+size]
+		off += size
+		if flg&0x10 != 0 {
+			off += 4
+		}
+		if off > len(payload) {
+			return bad("truncated block")
+		}
+		room := out[len(out):want]
+		if word&0x80000000 != 0 {
+			if size > len(room) {
+				return bad("decodes to more than %d bytes, header says %d", want, want)
+			}
+			out = append(out, block...)
+			continue
+		}
+		var dict []byte
+		if !independent {
+			dict = out[max(0, len(out)-64<<10):]
+		}
+		n, err := lz4.UncompressBlockWithDict(block, room, dict)
+		if err != nil {
+			return bad("block does not decode within %d bytes: %v", want, err)
+		}
+		out = out[:len(out)+n]
+	}
+	if flg&0x04 != 0 {
+		off += 4
+	}
+	if off > len(payload) {
+		return bad("truncated content checksum")
+	}
+	if off != len(payload) {
+		return bad("%d bytes after the end of the frame", len(payload)-off)
+	}
+	if len(out) != want {
+		return bad("decodes to %d bytes, header says %d", len(out), want)
+	}
+	return out, nil
 }
 
 // bg4Regroup inverts byte-grouping 4 (bg4_regroup in bg4.rs). Group g holds

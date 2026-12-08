@@ -58,19 +58,17 @@
   
   <div class="rows"><div class="row empty">Nothing published here yet.</div></div>
   
-  <p class="hint step">Upload a directory as a model; HF_HUB_DISABLE_XET=1 is needed until Xet upload arrives in v1.11.0</p>
-  <div class="cmd"><pre><code>HF_HUB_DISABLE_XET=1 HF_ENDPOINT=https://sindri.example.com/huggingface/internal-models hf upload ORG/NAME ./dir</code></pre><button class="copy" type="button" data-copy="HF_HUB_DISABLE_XET=1 HF_ENDPOINT=https://sindri.example.com/huggingface/internal-models hf upload ORG/NAME ./dir" aria-label="Copy command">Copy</button></div>
+  <p class="hint step">Upload a directory as a model</p>
+  <div class="cmd"><pre><code>HF_ENDPOINT=https://sindri.example.com/huggingface/internal-models hf upload ORG/NAME ./dir</code></pre><button class="copy" type="button" data-copy="HF_ENDPOINT=https://sindri.example.com/huggingface/internal-models hf upload ORG/NAME ./dir" aria-label="Copy command">Copy</button></div>
 
-  <p class="hint step">The same from Python; HF_HUB_DISABLE_XET=1 is needed until Xet upload arrives in v1.11.0</p>
+  <p class="hint step">The same from Python</p>
   <div class="cmd"><pre><code>import os
-os.environ[&#34;HF_HUB_DISABLE_XET&#34;] = &#34;1&#34;
 os.environ[&#34;HF_ENDPOINT&#34;] = &#34;https://sindri.example.com/huggingface/internal-models&#34;
 from huggingface_hub import HfApi
 
 api = HfApi()
 api.create_repo(&#34;ORG/NAME&#34;, exist_ok=True)
 api.upload_folder(folder_path=&#34;./dir&#34;, repo_id=&#34;ORG/NAME&#34;)</code></pre><button class="copy" type="button" data-copy="import os
-os.environ[&#34;HF_HUB_DISABLE_XET&#34;] = &#34;1&#34;
 os.environ[&#34;HF_ENDPOINT&#34;] = &#34;https://sindri.example.com/huggingface/internal-models&#34;
 from huggingface_hub import HfApi
 

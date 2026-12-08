@@ -303,7 +303,7 @@ differently:
   uses it. Migrations 00023 and 00024 are additive: the protocol list, the refs and staging
   tables, the signing keys. See [Hugging Face](clients/huggingface.md).
 - **Upload works over LFS, and needs `HF_HUB_DISABLE_XET=1`** for `huggingface_hub` 2.x with
-  `hf_xet`, until Xet upload arrives in 1.11. Without it the client fails with a message
+  `hf_xet`, until Xet upload arrives in 1.11 (see below). Without it the client fails with a message
   that names the variable. Downloads need no client setting.
 - **Three routes answer without a bearer token**: the single PUT, a part PUT and the
   completion of an LFS upload, under `/huggingface/<repo>/lfs/`. The Hugging Face client sends
@@ -325,6 +325,29 @@ differently:
   first: 1.9 does not know the protocol. The staging and key tables stay, unused, and their
   rows are never read by 1.9. Its garbage collector logs a foreign-key error for each staged
   part and blob it would collect until you upgrade again, and loses nothing.
+
+## Behaviour changes in 1.11
+
+- **Xet upload is served**, so `huggingface_hub` 2.x with `hf_xet` uploads to a hosted
+  Hugging Face repository with no client setting, and `HF_HUB_DISABLE_XET=1` is no longer
+  needed. It still forces LFS. Migrations 00025, 00026 and 00027 are additive: staged xorbs
+  and their leases, the ranges of a rebuilt file, and the chunk lists and ranges that let a
+  later upload skip bytes the repository already holds, and the `hf_placed_blobs` view of the
+  blobs placed in each repository. See
+  [Xet](clients/huggingface.md#xet), which also says what to do about a
+  `400 Bad Request` for `cas/v2/shards`.
+- **The routes under `/huggingface/<repo>/cas/` answer without the bearer verifier.** The
+  Xet client sends the write token it fetched from Sindri, not an identity token. Each
+  request carries a Sindri-signed token bound to the repository, the caller and an expiry,
+  minted only after the caller was authorized to write. The routes stage hash-checked
+  bytes and place nothing: only the authorized commit places. If a proxy in front of Sindri
+  logs headers, keep `Authorization` out of its logs. If your ingress lists Sindri's paths
+  (the Helm chart does), `/huggingface` already covers them.
+- **Rolling back to 1.10** needs no configuration change. The new tables stay, unused. The
+  1.10 garbage collector logs a foreign-key error for each blob still held by an
+  `hf_staged_xorbs` or `hf_xorb_ranges` row, because it does not know those tables. That is
+  noisy and safe: it deletes nothing it should keep. Those blobs are not reclaimed until you
+  upgrade again.
 
 ## Rolling back
 
@@ -355,6 +378,10 @@ Rolling back from 1.6 to 1.5.1 needs the configuration file changed first. The 1
 binary does not know `notifications:`, so it refuses to start on a file that has it.
 Remove the section before starting it. Deliveries still queued are left in the queue table
 under a job kind 1.5.1 does not run, and are sent if you upgrade again.
+
+Rolling back from 1.11 to 1.10 needs no configuration change. Xet upload stops, and a
+client with `hf_xet` fails until it sets `HF_HUB_DISABLE_XET=1`. See
+[Behaviour changes in 1.11](#behaviour-changes-in-111) for the garbage-collection errors.
 
 Rolling back further than one release is not supported without restoring the
 backup taken before the upgrade.
