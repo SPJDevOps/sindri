@@ -213,7 +213,7 @@ func (r *Registry) AbortBlobUpload(ctx context.Context, repoName, actor string, 
 	if err != nil {
 		return err
 	}
-	return r.abortSession(ctx, row, tok)
+	return r.abortSession(ctx, row, tok, false)
 }
 
 // ExpireUploadSessions aborts the sessions idle since before idleBefore and
@@ -234,9 +234,10 @@ func (r *Registry) ExpireUploadSessions(ctx context.Context, idleBefore time.Tim
 		if err != nil {
 			return n, fmt.Errorf("claiming an idle upload session: %w", err)
 		}
-		if err := r.abortSession(ctx, row, tok); err != nil {
-			// The lease is left to run out, which keeps this pass from claiming
-			// the same session again; the next pass retries it.
+		if err := r.abortSession(ctx, row, tok, true); err != nil {
+			// The lease is kept and left to run out, so that this pass does not
+			// claim the same broken session again and stall on it; a later pass
+			// retries it once the lease has expired.
 			if first == nil {
 				first = fmt.Errorf("expiring upload session %s: %w", row.ID, err)
 			}
@@ -390,18 +391,22 @@ func (r *Registry) endSession(ctx context.Context, id storage.UploadID, tok pgty
 }
 
 // abortSession discards the staged bytes of a claimed session and its row.
-func (r *Registry) abortSession(ctx context.Context, row db.UploadSession, tok pgtype.UUID) error {
+func (r *Registry) abortSession(ctx context.Context, row db.UploadSession, tok pgtype.UUID, keepLeaseOnFailure bool) error {
 	id := storage.UploadID(row.ID)
 	up, err := r.cas.Resume(ctx, id, sessionState(row))
 	switch {
 	case errors.Is(err, storage.ErrUploadNotFound):
 		// Nothing is staged any more; only the row is left.
 	case err != nil:
-		r.releaseUpload(ctx, id, tok)
+		if !keepLeaseOnFailure {
+			r.releaseUpload(ctx, id, tok)
+		}
 		return err
 	default:
 		if err := up.Abort(ctx); err != nil {
-			r.releaseUpload(ctx, id, tok)
+			if !keepLeaseOnFailure {
+				r.releaseUpload(ctx, id, tok)
+			}
 			return fmt.Errorf("aborting upload %s: %w", id, err)
 		}
 	}

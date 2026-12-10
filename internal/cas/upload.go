@@ -117,7 +117,9 @@ func (u *Upload) Append(ctx context.Context, r io.Reader) (int64, error) {
 
 	// Hash what the store accepted, not what the caller offered: the tee only
 	// sees bytes that made it into r's read, and Append reports what landed.
-	digested := u.digester.Tee(r)
+	// The reader also fails once ctx is done: a request that lost its lease must
+	// stop staging bytes at once, not when the copy happens to finish.
+	digested := u.digester.Tee(ctxReader{ctx: ctx, r: r})
 
 	staged, err := u.store.blobs.Append(ctx, u.id, digested)
 	if err != nil {
@@ -145,6 +147,23 @@ func (u *Upload) Commit(ctx context.Context, expected model.Digest, size int64) 
 
 	actual := u.digester.Digest()
 	actualSize := u.digester.Size()
+
+	// The digest covers what this upload hashed. If the store holds a different
+	// length, something else wrote to the staged bytes after they were hashed,
+	// such as a request that lost its lease and kept going, and those bytes were
+	// never verified: fail closed (security rule 2).
+	if sizer, ok := u.store.blobs.(storage.UploadSizer); ok {
+		staged, err := sizer.StagedSize(ctx, u.id)
+		if err != nil {
+			u.abortQuietly(ctx)
+			return storage.BlobInfo{}, fmt.Errorf("committing upload %s: %w", u.id, err)
+		}
+		if staged != actualSize {
+			u.abortQuietly(ctx)
+			return storage.BlobInfo{}, fmt.Errorf("committing upload %s: %w: %d bytes staged but %d hashed",
+				u.id, ErrStagedBytesChanged, staged, actualSize)
+		}
+	}
 
 	if size >= 0 && actualSize != size {
 		u.abortQuietly(ctx)
@@ -190,4 +209,17 @@ func (u *Upload) Abort(ctx context.Context) error {
 func (u *Upload) abortQuietly(ctx context.Context) {
 	u.done.Store(true)
 	_ = u.store.blobs.AbortUpload(context.WithoutCancel(ctx), u.id)
+}
+
+// ctxReader fails reads once ctx is done.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, fmt.Errorf("reading upload body: %w", context.Cause(c.ctx))
+	}
+	return c.r.Read(p)
 }

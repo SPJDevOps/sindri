@@ -32,6 +32,10 @@ var (
 	// ErrSizeMismatch means the bytes received are not the length the caller
 	// claimed, which is usually a truncated upload.
 	ErrSizeMismatch = errors.New("size mismatch")
+
+	// ErrStagedBytesChanged means the staged bytes are not the length that was
+	// hashed: another writer touched the upload. The upload is discarded.
+	ErrStagedBytesChanged = errors.New("staged bytes changed since they were hashed")
 )
 
 // Reserver records the write intent for a blob before its bytes are written

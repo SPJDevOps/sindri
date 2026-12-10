@@ -101,6 +101,15 @@ type BlobStore interface {
 	PurgeUploads(ctx context.Context, olderThan time.Time, live func(UploadID) bool) (int, error)
 }
 
+// UploadSizer is implemented by stores that can report how many bytes an open
+// upload holds. cas checks it at commit against the length it hashed, so that
+// bytes a stale writer added after another request resumed the upload are
+// never promoted under a digest that did not cover them. Every shipped backend
+// implements it.
+type UploadSizer interface {
+	StagedSize(ctx context.Context, id UploadID) (int64, error)
+}
+
 // UploadState is what a store needs to resume a suspended upload. It is opaque
 // above storage: only the store that produced it reads it, and each backend
 // carries its own version field "v" inside, so that a state saved by an older

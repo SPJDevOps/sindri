@@ -362,6 +362,19 @@ func (s *Store) AbortUpload(ctx context.Context, id storage.UploadID) error {
 	return nil
 }
 
+// StagedSize is the length of the upload this process has open. S3 parts are
+// named by the ETags in the saved state, so bytes a stale writer uploads under
+// a listed part number make the completion fail instead of joining the blob.
+func (s *Store) StagedSize(_ context.Context, id storage.UploadID) (int64, error) {
+	u, err := s.lookup(id)
+	if err != nil {
+		return 0, fmt.Errorf("sizing upload %s: %w", id, err)
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.size, nil
+}
+
 // tailKey is the object holding generation gen of an upload's tail.
 func (s *Store) tailKey(id storage.UploadID, gen string) string {
 	return s.stagingKey(id) + tailInfix + gen

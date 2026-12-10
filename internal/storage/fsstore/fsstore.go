@@ -41,8 +41,9 @@ type Store struct {
 }
 
 var (
-	_ storage.BlobStore = (*Store)(nil)
-	_ storage.Prober    = (*Store)(nil)
+	_ storage.BlobStore   = (*Store)(nil)
+	_ storage.Prober      = (*Store)(nil)
+	_ storage.UploadSizer = (*Store)(nil)
 )
 
 // New prepares root and returns a Store rooted there. The directory is created
@@ -277,6 +278,22 @@ func (s *Store) AbortUpload(_ context.Context, id storage.UploadID) error {
 		return fmt.Errorf("aborting upload %s: %w", id, err)
 	}
 	return nil
+}
+
+// StagedSize reports the length of the staging file.
+func (s *Store) StagedSize(_ context.Context, id storage.UploadID) (int64, error) {
+	path, err := s.uploadPath(id)
+	if err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, fmt.Errorf("sizing upload %s: %w", id, storage.ErrUploadNotFound)
+		}
+		return 0, fmt.Errorf("stating upload %s: %w", id, err)
+	}
+	return info.Size(), nil
 }
 
 // uploadState is the filesystem's UploadState: the length the upload had.

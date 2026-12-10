@@ -2,6 +2,7 @@ package cas_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/spj/sindri/internal/cas"
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/storage"
+	"github.com/spj/sindri/internal/storage/fsstore"
 	"github.com/spj/sindri/internal/storage/memstore"
 )
 
@@ -426,3 +428,86 @@ func digestOf(payload []byte) model.Digest {
 	_, _ = d.Write(payload)
 	return d.Digest()
 }
+
+// A request that lost its lease can still be mid-write when another replica
+// resumes the upload. Whatever it staged was never hashed, so the commit that
+// follows must fail rather than promote it under a digest that did not cover it.
+func TestCommit_BytesStagedByAStaleWriterAreNeverPromoted(t *testing.T) {
+	tests := []struct {
+		name string
+		open func(t *testing.T) storage.BlobStore
+	}{
+		{"Memory", func(*testing.T) storage.BlobStore { return memstore.New() }},
+		{"Filesystem", func(t *testing.T) storage.BlobStore {
+			s, err := fsstore.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			blobs := tc.open(t)
+			store := cas.New(blobs)
+			ctx := t.Context()
+			verified := []byte("verified bytes")
+
+			first, err := store.NewUpload(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := first.Append(ctx, bytes.NewReader(verified)); err != nil {
+				t.Fatal(err)
+			}
+			state, err := first.Suspend(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Another replica resumes; then the stale holder's late write lands.
+			resumed, err := store.Resume(ctx, first.ID(), state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := blobs.Append(ctx, first.ID(), bytes.NewReader([]byte(" and unverified"))); err != nil {
+				t.Fatalf("simulating the late write: %v", err)
+			}
+
+			_, err = resumed.Commit(ctx, digestOf(verified), -1)
+			if !errors.Is(err, cas.ErrStagedBytesChanged) {
+				t.Fatalf("Commit = %v, want ErrStagedBytesChanged", err)
+			}
+			if _, err := blobs.Stat(ctx, digestOf(verified)); !errors.Is(err, storage.ErrNotFound) {
+				t.Fatalf("a blob was committed under the digest of the verified bytes: %v", err)
+			}
+		})
+	}
+}
+
+func TestAppend_StopsReadingOnceTheContextIsCancelled(t *testing.T) {
+	store := cas.New(memstore.New())
+	ctx, cancel := context.WithCancelCause(t.Context())
+	upload, err := store.NewUpload(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := errors.New("lease lost")
+	reads := 0
+	body := readerFunc(func(p []byte) (int, error) {
+		reads++
+		if reads > 1 {
+			t.Error("the body was read again after the context was cancelled")
+			return 0, io.EOF
+		}
+		cancel(lost)
+		return copy(p, "last bytes before the cancel"), nil
+	})
+	if _, err := upload.Append(ctx, body); !errors.Is(err, lost) {
+		t.Fatalf("Append = %v, want it to fail with the cancel cause", err)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

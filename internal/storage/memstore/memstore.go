@@ -31,8 +31,9 @@ type Store struct {
 }
 
 var (
-	_ storage.BlobStore = (*Store)(nil)
-	_ storage.Prober    = (*Store)(nil)
+	_ storage.BlobStore   = (*Store)(nil)
+	_ storage.Prober      = (*Store)(nil)
+	_ storage.UploadSizer = (*Store)(nil)
 )
 
 // New returns an empty Store.
@@ -198,6 +199,17 @@ func (s *Store) AbortUpload(_ context.Context, id storage.UploadID) error {
 	delete(s.uploads, id)
 	delete(s.active, id)
 	return nil
+}
+
+// StagedSize reports how many bytes the upload holds.
+func (s *Store) StagedSize(_ context.Context, id storage.UploadID) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	staged, ok := s.uploads[id]
+	if !ok {
+		return 0, fmt.Errorf("sizing upload %s: %w", id, storage.ErrUploadNotFound)
+	}
+	return int64(len(staged)), nil
 }
 
 // uploadState is the memstore's UploadState: the length the upload had.
