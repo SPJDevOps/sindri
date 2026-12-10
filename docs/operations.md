@@ -229,6 +229,47 @@ groups:
 ```
 <!-- /ops:alerts -->
 
+## Serve modes
+
+By default one `sindri serve` process serves HTTP and runs the background worker. To scale
+them apart, for example API replicas behind a Service plus a separate worker Deployment,
+choose a mode per process with a flag. The mode is a flag and not a configuration key,
+because the configuration file is shared by every replica while the mode belongs to one
+process.
+
+| Flag | What the process does |
+|---|---|
+| none | Serves HTTP and runs the worker lanes (the default). |
+| `--api-only` | Serves HTTP and runs no worker lanes and no scanner, even when `worker.enabled` is true. |
+| `--worker-only` | Drains the job queue and serves only `/healthz`, `/readyz` and `/metrics`. |
+
+`--api-only` and `--worker-only` exclude each other. `--worker-only` with
+`worker.enabled: false` refuses to start. Every mode applies the embedded migrations on
+startup.
+
+A worker-only process serves no protocol: `/v2`, `/api/v1`, `/pypi`, `/npm`,
+`/huggingface` and the UI answer 404. It does not reconcile the configuration file, at
+start or on SIGHUP; the API replicas do that. On SIGHUP it still reloads credentials and
+notifications. API-only processes still enqueue scan jobs when scanning is enabled.
+
+**At least one worker is required.** Jobs wait in the queue table while no process runs a
+worker. If every process runs `--api-only` and none runs `--worker-only`, then idle upload
+sessions and their staged bytes are never expired (that is the `purge_uploads` job), and
+garbage collection, retention, scans, re-scans and webhook deliveries all wait too.
+Running at least one worker is not optional.
+
+**The `instances` table.** Every process, in every mode, upserts one row every 15 seconds:
+an id (host, process id and a random suffix, which prefixes its `jobs.lease_owner`), host,
+mode, version, `config_hash`, `started_at` and `last_seen_at`. A clean stop sets
+`stopped_at`. `config_hash` is a SHA-256 over the loaded configuration with secrets
+resolved, so replicas that differ, or that have not yet picked up a rotated Secret, show
+different hashes; it is recomputed after a successful SIGHUP reload. The `purge_uploads`
+job deletes rows not seen for 7 days.
+
+```sql
+SELECT id, mode, version, config_hash, last_seen_at, stopped_at FROM instances ORDER BY started_at;
+```
+
 ## Sizing
 
 No load test has been published yet, so these say what grows rather than giving numbers.

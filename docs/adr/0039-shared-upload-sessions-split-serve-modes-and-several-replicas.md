@@ -52,7 +52,12 @@ safe on a cluster.
 - **S3 only is supported for several replicas.** Sessions are in the database on
   every backend, but the filesystem backend shares one mutable file per upload,
   so it is not a multi-replica backend.
-- **Split serve modes are a flag**, not configuration (PR 2 of this milestone).
+- **Split serve modes are a flag**, not configuration: `serve --api-only` and
+  `serve --worker-only` (SIN-133). The mode is per process while the config file is
+  shared by every replica, so a key in the file would be the wrong place for it.
+  Each process records itself in an `instances` table (migration 00029) with a
+  heartbeat, its mode, version, and a fingerprint of its loaded configuration, so
+  drift between replicas is visible. Its id prefixes the job lease owners.
 
 ## Rejected
 
