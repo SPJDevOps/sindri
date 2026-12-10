@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-11
+- **Amended by:** [ADR 39](0039-shared-upload-sessions-split-serve-modes-and-several-replicas.md)
 - **Relates to:** [ADR 8](0008-staged-uploads-belong-to-the-blobstore.md),
   [ADR 19](0019-garbage-collection-roots-write-intent-and-sweep.md),
   ARCHITECTURE.md section 9, roadmap M8a
@@ -53,13 +54,12 @@ server when `worker.enabled` is true (the default), and stops it before the
 database pool closes. A test fails if that order is reversed. With the worker
 off, jobs wait for a worker elsewhere.
 
-**One sanctioned exception: upload sessions in process memory.** An OCI
-chunked upload's session lives in the memory of the process that opened it
-(ADR 8). A job claimed by another process could not reach it, so expiring
-idle sessions runs on a ticker inside each serving process. The durable half,
-staging state in storage, goes through the queue: the `purge_uploads` job calls
-`BlobStore.PurgeUploads`. That method also removes state a crashed process
-left behind, which no session knows about.
+**Upload sessions are rows, so their expiry is a job.** An earlier version of this
+record kept one exception: sessions lived in process memory and expired on a ticker
+in each serving process. ADR 39 moved them into `upload_sessions`. The
+`purge_uploads` job now expires idle sessions, then purges staged state through
+`BlobStore.PurgeUploads`, which also removes what a crashed process left behind.
+There is no work outside the queue.
 
 ## Consequences
 
@@ -78,8 +78,7 @@ left behind, which no session knows about.
 
 ## Rejected
 
-- **A goroutine and a ticker per task.** This is the simplest option, and it
-  is what the upload session exception does. For everything else it would tie
+- **A goroutine and a ticker per task.** This is the simplest option. It would tie
   background work to the serving process, which is the coupling section 9
   exists to prevent.
 - **An external queue (Redis, NATS, SQS).** It would add a second piece of

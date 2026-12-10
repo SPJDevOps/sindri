@@ -401,6 +401,21 @@ one it:
 A push racing the collector either commits its intent first and is seen, or
 blocks on the lock and writes the bytes again afterwards. See ADR 19.
 
+### Upload sessions
+
+```sql
+upload_sessions(id PK, repo_id FK, actor, size,
+                hash_state bytea,           -- running SHA-256 of the staged bytes
+                backend_state bytea,        -- the BlobStore's opaque UploadState
+                lease_token, lease_expires_at,  -- one request at a time
+                created_at, last_active_at)
+```
+
+An OCI chunked upload is a row, not process memory, so any replica can serve any
+request of a push. A request takes the lease, resumes the upload, appends, suspends
+and saves; the save is fenced by the lease token. A session is bound to its
+repository and actor, and `purge_uploads` expires idle ones. See ADR 39.
+
 ### Background work
 
 ```sql
@@ -435,9 +450,15 @@ type BlobStore interface {
 	CommitUpload(ctx context.Context, id UploadID, digest model.Digest) error
 	AbortUpload(ctx context.Context, id UploadID) error
 
+	// End this process's work on an upload and continue it, possibly on another
+	// replica. The state is opaque and versioned. See ADR 39.
+	SuspendUpload(ctx context.Context, id UploadID) (UploadState, error)
+	ResumeUpload(ctx context.Context, id UploadID, state UploadState) error
+
 	// Discards staged uploads idle since before olderThan, including what a
-	// crashed process left behind. See ADR 20.
-	PurgeUploads(ctx context.Context, olderThan time.Time) (int, error)
+	// crashed process left behind, except those live reports as live. See ADR 20
+	// and ADR 39.
+	PurgeUploads(ctx context.Context, olderThan time.Time, live func(UploadID) bool) (int, error)
 }
 ```
 
@@ -458,6 +479,12 @@ match is the blob committed to its final content-addressed key, by rename on a f
 and by server-side copy on S3, so a commit moves no bytes through the process. A mismatch
 discards the staging object. Never write unverified bytes to a content-addressed key, and
 never trust a client-supplied digest.
+
+A staged upload spans requests, and so replicas. `cas` suspends it at the end of
+each request and resumes it at the start of the next, carrying the running hash
+beside the store's state, so the replica that commits never re-hashes. On S3 a
+remainder under the minimum part size lives in a tail object between requests.
+Commit refuses an upload whose staged length differs from the length hashed.
 
 `internal/cas` is the only caller of the staging methods and the only place that decides a
 blob's digest. `Put` stays for payloads that are already in memory and already hashed,
@@ -801,9 +828,13 @@ goes through a queue table from the start.
 **Worker.** `serve` runs a worker unless `worker: false`. It runs garbage
 collection when one is requested, or on `worker.gc.interval` when that is set;
 it is off by default. Every `worker.retention.interval` it evicts stale proxy
-cache entries and purges abandoned uploads. The only background work outside
-the queue is expiring upload sessions held in a process's memory, which no
-other process could reach. See ADR 20.
+cache entries and purges abandoned uploads, expiring idle upload sessions first.
+All background work goes through the queue. See ADR 20.
+
+**Replicas.** Several replicas may serve one database and one S3 bucket with no
+sticky sessions: upload sessions are rows (ADR 39), reconcile takes an advisory
+lock, and every other per-process structure is cache. The filesystem backend
+supports one replica.
 
 **Observability.** Structured logs via `log/slog`, Prometheus metrics, a request id on
 every log line and response.
