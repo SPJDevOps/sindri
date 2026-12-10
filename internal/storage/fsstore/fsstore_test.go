@@ -2,10 +2,13 @@ package fsstore_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/storage"
@@ -146,4 +149,111 @@ func digestOf(payload []byte) model.Digest {
 	d := model.NewDigester(model.AlgorithmSHA256)
 	_, _ = d.Write(payload)
 	return d.Digest()
+}
+
+// holdOpen is an Append body that has delivered some bytes and then waits, so
+// the append is in flight, holding its file, until released.
+type holdOpen struct {
+	started chan struct{}
+	release chan struct{}
+	stage   int
+}
+
+func newHoldOpen() *holdOpen {
+	return &holdOpen{started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (h *holdOpen) Read(p []byte) (int, error) {
+	switch h.stage {
+	case 0:
+		h.stage = 1
+		return copy(p, "late"), nil
+	case 1:
+		h.stage = 2
+		close(h.started)
+		<-h.release
+		return 0, io.EOF
+	}
+	return 0, io.EOF
+}
+
+// A request that lost its lease can still be writing when another resumes the
+// upload. The resume must not truncate under it, and must give up when its own
+// context ends rather than wait for ever.
+func TestFSStore_ResumeWaitsForAnAppendStillWriting(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	id, err := s.CreateUpload(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append(ctx, id, bytes.NewReader([]byte("kept"))); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.SuspendUpload(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stale := newHoldOpen()
+	done := make(chan error, 1)
+	go func() { _, err := s.Append(ctx, id, stale); done <- err }()
+	<-stale.started
+
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := s.ResumeUpload(short, id, state); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ResumeUpload while an append is writing = %v, want it to wait and give up with its context", err)
+	}
+	close(stale.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// Once the append has ended, the resume cuts the file back to the saved length.
+	if err := s.ResumeUpload(ctx, id, state); err != nil {
+		t.Fatalf("ResumeUpload after the append ended: %v", err)
+	}
+	if size, _ := s.StagedSize(ctx, id); size != int64(len("kept")) {
+		t.Fatalf("staged size after the resume = %d, want %d", size, len("kept"))
+	}
+}
+
+// A commit renames the staging file, which keeps its inode: a handle still open
+// on it would go on writing into the committed blob. The commit therefore waits
+// for any append in this process to end, and a late append finds nothing.
+func TestFSStore_CommitNeverRacesAnAppendStillWriting(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	id, err := s.CreateUpload(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append(ctx, id, bytes.NewReader([]byte("verified"))); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := newHoldOpen()
+	done := make(chan error, 1)
+	go func() { _, err := s.Append(ctx, id, stale); done <- err }()
+	<-stale.started
+
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := s.CommitUpload(short, id, digestOf([]byte("verified"))); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CommitUpload while an append is writing = %v, want it to give up with its context", err)
+	}
+	if _, err := s.Stat(ctx, digestOf([]byte("verified"))); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("a blob was committed under an append still writing: %v", err)
+	}
+	close(stale.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.CommitUpload(ctx, id, digestOf([]byte("verifiedlate"))); err != nil {
+		t.Fatalf("CommitUpload after the append ended: %v", err)
+	}
+	if _, err := s.Append(ctx, id, bytes.NewReader([]byte("too late"))); !errors.Is(err, storage.ErrUploadNotFound) {
+		t.Fatalf("Append after the commit = %v, want ErrUploadNotFound", err)
+	}
 }

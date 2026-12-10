@@ -511,3 +511,25 @@ func TestAppend_StopsReadingOnceTheContextIsCancelled(t *testing.T) {
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A suspend saves the upload's state as the truth about its bytes, so a writer
+// that lost its lease and wrote late must make the request that follows fail
+// rather than save a state its hash does not describe.
+func TestSuspend_RefusesWhenAStaleWriterChangedTheStagedBytes(t *testing.T) {
+	blobs := memstore.New()
+	store := cas.New(blobs)
+	ctx := t.Context()
+	first, err := store.NewUpload(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Append(ctx, bytes.NewReader([]byte("hashed"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blobs.Append(ctx, first.ID(), bytes.NewReader([]byte("unhashed"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Suspend(ctx); !errors.Is(err, cas.ErrStagedBytesChanged) {
+		t.Fatalf("Suspend = %v, want ErrStagedBytesChanged", err)
+	}
+}

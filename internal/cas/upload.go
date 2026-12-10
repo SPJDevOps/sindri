@@ -69,6 +69,12 @@ func (u *Upload) Suspend(ctx context.Context) (UploadState, error) {
 	if err != nil {
 		return UploadState{}, fmt.Errorf("suspending upload %s: %w", u.id, err)
 	}
+	// The state is saved as the truth about the bytes, so they must be exactly
+	// the ones hashed. A writer that lost its lease and wrote late makes the
+	// lengths differ, and its request must not save.
+	if err := u.checkStagedLength(ctx, "suspending"); err != nil {
+		return UploadState{}, err
+	}
 	backend, err := u.store.blobs.SuspendUpload(ctx, u.id)
 	if err != nil {
 		return UploadState{}, fmt.Errorf("suspending upload %s: %w", u.id, err)
@@ -87,12 +93,16 @@ func (s *Store) Resume(ctx context.Context, id storage.UploadID, state UploadSta
 	}
 	digester, err := model.RestoreDigester(model.AlgorithmSHA256, state.Hash, state.Size)
 	if err != nil {
-		return nil, fmt.Errorf("resuming upload %s: %w", id, err)
+		return nil, fmt.Errorf("resuming upload %s: %w: %w", id, storage.ErrUploadCorrupt, err)
 	}
 	if err := s.blobs.ResumeUpload(ctx, id, state.Backend); err != nil {
 		return nil, fmt.Errorf("resuming upload %s: %w", id, err)
 	}
-	return &Upload{store: s, id: id, digester: digester}, nil
+	u := &Upload{store: s, id: id, digester: digester}
+	if err := u.checkStagedLength(ctx, "resuming"); err != nil {
+		return nil, err
+	}
+	return u, nil
 }
 
 // ID is the staging identifier, which a protocol adapter hands to a client so
@@ -152,17 +162,9 @@ func (u *Upload) Commit(ctx context.Context, expected model.Digest, size int64) 
 	// length, something else wrote to the staged bytes after they were hashed,
 	// such as a request that lost its lease and kept going, and those bytes were
 	// never verified: fail closed (security rule 2).
-	if sizer, ok := u.store.blobs.(storage.UploadSizer); ok {
-		staged, err := sizer.StagedSize(ctx, u.id)
-		if err != nil {
-			u.abortQuietly(ctx)
-			return storage.BlobInfo{}, fmt.Errorf("committing upload %s: %w", u.id, err)
-		}
-		if staged != actualSize {
-			u.abortQuietly(ctx)
-			return storage.BlobInfo{}, fmt.Errorf("committing upload %s: %w: %d bytes staged but %d hashed",
-				u.id, ErrStagedBytesChanged, staged, actualSize)
-		}
+	if err := u.checkStagedLength(ctx, "committing"); err != nil {
+		u.abortQuietly(ctx)
+		return storage.BlobInfo{}, err
 	}
 
 	if size >= 0 && actualSize != size {
@@ -222,4 +224,22 @@ func (c ctxReader) Read(p []byte) (int, error) {
 		return 0, fmt.Errorf("reading upload body: %w", context.Cause(c.ctx))
 	}
 	return c.r.Read(p)
+}
+
+// checkStagedLength compares the length the store holds with the length this
+// upload hashed, for the stores that can report it.
+func (u *Upload) checkStagedLength(ctx context.Context, doing string) error {
+	sizer, ok := u.store.blobs.(storage.UploadSizer)
+	if !ok {
+		return nil
+	}
+	staged, err := sizer.StagedSize(ctx, u.id)
+	if err != nil {
+		return fmt.Errorf("%s upload %s: %w", doing, u.id, err)
+	}
+	if staged != u.digester.Size() {
+		return fmt.Errorf("%s upload %s: %w: %d bytes staged but %d hashed",
+			doing, u.id, ErrStagedBytesChanged, staged, u.digester.Size())
+	}
+	return nil
 }

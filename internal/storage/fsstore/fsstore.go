@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spj/sindri/internal/model"
@@ -34,6 +35,51 @@ const (
 	stagingDir = "staging"
 	probeName  = ".probe"
 )
+
+// uploadLocks serialises the operations on one staged upload within this
+// process, across every Store over the same root. A resume, commit or abort
+// waits for an Append still writing, so no handle is open on the file when it is
+// truncated or promoted: a rename keeps the inode, and a handle still open on it
+// would go on writing into the committed blob. They are channels, not mutexes,
+// so a waiter can give up when its context ends. Another process over the same
+// directory is not covered; the filesystem backend is for one server.
+var uploadLocks = struct {
+	mu sync.Mutex
+	m  map[string]*uploadLock
+}{m: map[string]*uploadLock{}}
+
+type uploadLock struct {
+	ch   chan struct{}
+	refs int
+}
+
+// lockUpload takes the upload's lock, or fails when ctx ends first.
+func (s *Store) lockUpload(ctx context.Context, id storage.UploadID) (func(), error) {
+	key := filepath.Join(s.root, stagingDir, string(id))
+	uploadLocks.mu.Lock()
+	l, ok := uploadLocks.m[key]
+	if !ok {
+		l = &uploadLock{ch: make(chan struct{}, 1)}
+		uploadLocks.m[key] = l
+	}
+	l.refs++
+	uploadLocks.mu.Unlock()
+
+	release := func() {
+		uploadLocks.mu.Lock()
+		defer uploadLocks.mu.Unlock()
+		if l.refs--; l.refs == 0 {
+			delete(uploadLocks.m, key)
+		}
+	}
+	select {
+	case l.ch <- struct{}{}:
+		return func() { <-l.ch; release() }, nil
+	case <-ctx.Done():
+		release()
+		return nil, fmt.Errorf("waiting for upload %s: %w", id, context.Cause(ctx))
+	}
+}
 
 // Store is a filesystem backed BlobStore.
 type Store struct {
@@ -219,6 +265,11 @@ func (s *Store) Append(ctx context.Context, id storage.UploadID, r io.Reader) (i
 	if err != nil {
 		return 0, err
 	}
+	unlock, err := s.lockUpload(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, filePerm) //nolint:gosec // path is an opaque generated id under the staging root
 	if err != nil {
@@ -250,6 +301,11 @@ func (s *Store) CommitUpload(ctx context.Context, id storage.UploadID, digest mo
 	if err != nil {
 		return err
 	}
+	unlock, err := s.lockUpload(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if _, err := os.Stat(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -260,13 +316,13 @@ func (s *Store) CommitUpload(ctx context.Context, id storage.UploadID, digest mo
 
 	if _, err := os.Stat(final); err == nil {
 		// The blob already exists, so the staged copy is redundant.
-		return s.AbortUpload(ctx, id)
+		return removeStaged(path, id)
 	}
 	return s.promote(path, final, digest)
 }
 
 // AbortUpload discards a staged upload, tolerating one that is already gone.
-func (s *Store) AbortUpload(_ context.Context, id storage.UploadID) error {
+func (s *Store) AbortUpload(ctx context.Context, id storage.UploadID) error {
 	path, err := s.uploadPath(id)
 	if err != nil {
 		if errors.Is(err, storage.ErrUploadNotFound) {
@@ -274,6 +330,15 @@ func (s *Store) AbortUpload(_ context.Context, id storage.UploadID) error {
 		}
 		return err
 	}
+	unlock, err := s.lockUpload(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return removeStaged(path, id)
+}
+
+func removeStaged(path string, id storage.UploadID) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("aborting upload %s: %w", id, err)
 	}
@@ -281,11 +346,16 @@ func (s *Store) AbortUpload(_ context.Context, id storage.UploadID) error {
 }
 
 // StagedSize reports the length of the staging file.
-func (s *Store) StagedSize(_ context.Context, id storage.UploadID) (int64, error) {
+func (s *Store) StagedSize(ctx context.Context, id storage.UploadID) (int64, error) {
 	path, err := s.uploadPath(id)
 	if err != nil {
 		return 0, err
 	}
+	unlock, err := s.lockUpload(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -304,11 +374,16 @@ type uploadState struct {
 
 // SuspendUpload records the length of the staging file. Append syncs it, so
 // the bytes are durable and another store over the same directory can resume.
-func (s *Store) SuspendUpload(_ context.Context, id storage.UploadID) (storage.UploadState, error) {
+func (s *Store) SuspendUpload(ctx context.Context, id storage.UploadID) (storage.UploadState, error) {
 	path, err := s.uploadPath(id)
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := s.lockUpload(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -325,15 +400,21 @@ func (s *Store) SuspendUpload(_ context.Context, id storage.UploadID) (storage.U
 
 // ResumeUpload truncates the staging file to the recorded length, discarding
 // what a request that never saved its state appended after it.
-func (s *Store) ResumeUpload(_ context.Context, id storage.UploadID, state storage.UploadState) error {
+func (s *Store) ResumeUpload(ctx context.Context, id storage.UploadID, state storage.UploadState) error {
 	var st uploadState
 	if err := json.Unmarshal(state, &st); err != nil || st.V != 1 || st.Size < 0 {
-		return fmt.Errorf("resuming upload %s: unreadable state", id)
+		return fmt.Errorf("resuming upload %s: %w: unreadable state", id, storage.ErrUploadCorrupt)
 	}
 	path, err := s.uploadPath(id)
 	if err != nil {
 		return err
 	}
+	// Waits for an Append still writing, so the truncation never lands under it.
+	unlock, err := s.lockUpload(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -342,7 +423,7 @@ func (s *Store) ResumeUpload(_ context.Context, id storage.UploadID, state stora
 		return fmt.Errorf("stating upload %s: %w", id, err)
 	}
 	if info.Size() < st.Size {
-		return fmt.Errorf("resuming upload %s: %d bytes staged, state records %d", id, info.Size(), st.Size)
+		return fmt.Errorf("resuming upload %s: %w: %d bytes staged, state records %d", id, storage.ErrUploadCorrupt, info.Size(), st.Size)
 	}
 	if info.Size() == st.Size {
 		return nil

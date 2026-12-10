@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -264,11 +265,10 @@ func (s *Store) CommitUpload(ctx context.Context, id storage.UploadID, digest mo
 		return fmt.Errorf("committing upload %s as blob %s: %w", id, digest, err)
 	}
 
-	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(u.key),
-	}); err != nil {
-		return fmt.Errorf("removing staged upload %s: %w", id, err)
+	// The blob is promoted: failing the commit over cleanup would report an
+	// error for bytes that are there. The purge finds what is left.
+	if err := s.deleteObject(ctx, u.key); err != nil {
+		slog.WarnContext(ctx, "s3store: leaving a committed upload's staging object for the purge", "upload", string(id), "error", err)
 	}
 
 	return s.finishCommit(ctx, id, u.resumed)
@@ -281,8 +281,9 @@ func (s *Store) finishCommit(ctx context.Context, id storage.UploadID, resumed b
 	if !resumed {
 		return nil
 	}
+	// Best effort, for the reason in CommitUpload.
 	if err := s.deleteTails(ctx, id); err != nil {
-		return fmt.Errorf("removing the tail of committed upload %s: %w", id, err)
+		slog.WarnContext(ctx, "s3store: leaving a committed upload's tail objects for the purge", "upload", string(id), "error", err)
 	}
 	return nil
 }
@@ -448,7 +449,7 @@ func (s *Store) loadTail(ctx context.Context, id storage.UploadID, u *upload) er
 			return fmt.Errorf("reading the tail of upload %s: %w", id, err)
 		}
 		if len(data) != t.n {
-			return fmt.Errorf("reading the tail of upload %s: %d bytes, state records %d", id, len(data), t.n)
+			return fmt.Errorf("reading the tail of upload %s: %w: %d bytes, state records %d", id, storage.ErrUploadCorrupt, len(data), t.n)
 		}
 		u.buf = append(u.buf[:0], data...)
 	}
@@ -538,7 +539,7 @@ func newTailGen() (string, error) {
 func (s *Store) ResumeUpload(ctx context.Context, id storage.UploadID, state storage.UploadState) error {
 	var st uploadStateV1
 	if err := json.Unmarshal(state, &st); err != nil || st.V != 1 || st.Size < 0 || st.PartSize < MinPartSize {
-		return fmt.Errorf("resuming upload %s: unreadable state", id)
+		return fmt.Errorf("resuming upload %s: %w: unreadable state", id, storage.ErrUploadCorrupt)
 	}
 
 	// The backing state must still exist: an aborted, committed or purged upload
@@ -550,7 +551,7 @@ func (s *Store) ResumeUpload(ctx context.Context, id storage.UploadID, state sto
 			return fmt.Errorf("resuming upload %s: %w", id, mapUploadError(err))
 		}
 		if aws.ToInt64(head.ContentLength) != int64(st.TailLen) {
-			return fmt.Errorf("resuming upload %s: tail is %d bytes, state records %d", id, aws.ToInt64(head.ContentLength), st.TailLen)
+			return fmt.Errorf("resuming upload %s: %w: tail is %d bytes, state records %d", id, storage.ErrUploadCorrupt, aws.ToInt64(head.ContentLength), st.TailLen)
 		}
 	case st.Multipart != "":
 		if _, err := s.client.ListParts(ctx, &s3.ListPartsInput{
@@ -560,7 +561,7 @@ func (s *Store) ResumeUpload(ctx context.Context, id storage.UploadID, state sto
 			return fmt.Errorf("resuming upload %s: %w", id, mapUploadError(err))
 		}
 	default:
-		return fmt.Errorf("resuming upload %s: state names neither a part nor a tail", id)
+		return fmt.Errorf("resuming upload %s: %w: state names neither a part nor a tail", id, storage.ErrUploadCorrupt)
 	}
 	if st.PrevTail != "" {
 		// The state being resumed is the committed one, so the tail it replaced is

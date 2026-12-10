@@ -237,7 +237,7 @@ func (s *Store) SuspendUpload(_ context.Context, id storage.UploadID) (storage.U
 func (s *Store) ResumeUpload(_ context.Context, id storage.UploadID, state storage.UploadState) error {
 	var st uploadState
 	if err := json.Unmarshal(state, &st); err != nil || st.V != 1 || st.Size < 0 {
-		return fmt.Errorf("resuming upload %s: unreadable state", id)
+		return fmt.Errorf("resuming upload %s: %w: unreadable state", id, storage.ErrUploadCorrupt)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -246,7 +246,7 @@ func (s *Store) ResumeUpload(_ context.Context, id storage.UploadID, state stora
 		return fmt.Errorf("resuming upload %s: %w", id, storage.ErrUploadNotFound)
 	}
 	if int64(len(staged)) < st.Size {
-		return fmt.Errorf("resuming upload %s: %d bytes staged, state records %d", id, len(staged), st.Size)
+		return fmt.Errorf("resuming upload %s: %w: %d bytes staged, state records %d", id, storage.ErrUploadCorrupt, len(staged), st.Size)
 	}
 	s.uploads[id] = staged[:st.Size:st.Size]
 	return nil
