@@ -175,6 +175,17 @@ type HfXorbRange struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+type Instance struct {
+	ID         string             `json:"id"`
+	Host       string             `json:"host"`
+	Mode       string             `json:"mode"`
+	Version    string             `json:"version"`
+	ConfigHash string             `json:"config_hash"`
+	StartedAt  time.Time          `json:"started_at"`
+	LastSeenAt time.Time          `json:"last_seen_at"`
+	StoppedAt  pgtype.Timestamptz `json:"stopped_at"`
+}
+
 type Job struct {
 	ID             int64              `json:"id"`
 	Kind           string             `json:"kind"`
