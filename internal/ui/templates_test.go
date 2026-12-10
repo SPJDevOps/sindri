@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/evidence"
 	"github.com/spj/sindri/internal/lifecycle"
 	"github.com/spj/sindri/internal/model"
@@ -392,7 +395,11 @@ func TestTemplates_Golden(t *testing.T) {
 		}{base, "7f3c9a2e-4d1b-4c8e-9a55-0b1f6d2e8a34"}},
 		"system": {"system", systemPage{chrome: adminBase, Configured: true, StatusClass: "bad", StatusText: "1 webhook failing",
 			StatusHref: "/ui/system/notifications?state=failed", Examples: examplePayloads,
-			Hooks: []hookRow{{Name: "chat", Events: "finding.new, lifecycle.promoted", Target: "https://hooks.example.com", Failed: 1, LogHref: "/ui/system/notifications?webhook=chat"}}}},
+			Instances: buildInstances(goldenInstances(long, false), goldenJobs(long)),
+			Hooks:     []hookRow{{Name: "chat", Events: "finding.new, lifecycle.promoted", Target: "https://hooks.example.com", Failed: 1, LogHref: "/ui/system/notifications?webhook=chat"}}}},
+		"system-mixed-versions": {"system", systemPage{chrome: adminBase, StatusClass: "none", StatusText: "No webhooks configured",
+			StatusHref: "/ui/system/notifications", Examples: examplePayloads,
+			Instances: buildInstances(goldenInstances(long, true), goldenJobs(long))}},
 		"system-empty": {"system", systemPage{chrome: adminBase, StatusClass: "none", StatusText: "No webhooks configured",
 			StatusHref: "/ui/system/notifications", Examples: examplePayloads}},
 		"deliveries": {"deliveries", deliveriesPage{chrome: adminBase, State: "failed", Limit: 100,
@@ -564,5 +571,29 @@ func TestReference_Golden(t *testing.T) {
 	}
 	if got != string(want) {
 		t.Fatalf("%s differs from the golden file; run with -update if the change is intended\n--- got\n%s", path, got)
+	}
+}
+
+// goldenInstances are fixed instance rows for the System page goldens: two live
+// replicas, a stale one, and a stopped one. With mixed set, the second live
+// replica runs another version and configuration.
+func goldenInstances(at time.Time, mixed bool) []db.ListInstancesRow {
+	second := db.ListInstancesRow{ID: "node-b/1/0badc0de", Host: "node-b", Mode: "both", Version: "1.12.0", ConfigHash: "aaaaaaaaaaaa1111", StartedAt: at, LastSeenAt: at, Live: true}
+	if mixed {
+		second.Version, second.ConfigHash = "1.12.1", "bbbbbbbbbbbb2222"
+	}
+	return []db.ListInstancesRow{
+		{ID: "node-a/1/deadbeef", Host: "node-a", Mode: "both", Version: "1.12.0", ConfigHash: "aaaaaaaaaaaa1111", StartedAt: at, LastSeenAt: at, Live: true},
+		second,
+		{ID: "node-c/1/cafef00d", Host: "node-c", Mode: "worker", Version: "1.12.0", ConfigHash: "aaaaaaaaaaaa1111", StartedAt: at, LastSeenAt: at},
+		{ID: "node-d/1/feedface", Host: "node-d", Mode: "api", Version: "1.11.0", ConfigHash: "cccccccccccc3333", StartedAt: at, LastSeenAt: at,
+			StoppedAt: pgtype.Timestamptz{Time: at, Valid: true}},
+	}
+}
+
+func goldenJobs(at time.Time) []db.ListRunningJobOwnersRow {
+	return []db.ListRunningJobOwnersRow{
+		{ID: 41, Kind: "scan", LeaseOwner: pgtype.Text{String: "node-a/1/deadbeef-scan", Valid: true}, StartedAt: pgtype.Timestamptz{Time: at, Valid: true}},
+		{ID: 42, Kind: "gc", LeaseOwner: pgtype.Text{String: "node-b/1/0badc0de", Valid: true}, StartedAt: pgtype.Timestamptz{Time: at, Valid: true}},
 	}
 }

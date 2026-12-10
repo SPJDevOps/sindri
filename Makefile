@@ -117,6 +117,11 @@ tools:
 	go install github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
 	./scripts/install-docs-tools.sh $(TOOLS_BIN)
 
+## ha-gate: Run the high-availability gate on a kind cluster (needs Docker, kind, kubectl, helm).
+.PHONY: ha-gate
+ha-gate:
+	./scripts/ha-gate.sh
+
 ## reference: Regenerate the server settings tables of docs/configuration.md from internal/config.
 .PHONY: reference
 reference:

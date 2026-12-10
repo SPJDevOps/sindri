@@ -8,7 +8,49 @@ package db
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const countLiveInstances = `-- name: CountLiveInstances :many
+SELECT mode, version, config_hash, count(*)::bigint AS instances
+FROM instances
+WHERE stopped_at IS NULL AND last_seen_at > now() - interval '45 seconds'
+GROUP BY mode, version, config_hash
+`
+
+type CountLiveInstancesRow struct {
+	Mode       string `json:"mode"`
+	Version    string `json:"version"`
+	ConfigHash string `json:"config_hash"`
+	Instances  int64  `json:"instances"`
+}
+
+// Live instances grouped for the sindri_instances gauge and the mismatch check.
+func (q *Queries) CountLiveInstances(ctx context.Context) ([]CountLiveInstancesRow, error) {
+	rows, err := q.db.Query(ctx, countLiveInstances)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountLiveInstancesRow{}
+	for rows.Next() {
+		var i CountLiveInstancesRow
+		if err := rows.Scan(
+			&i.Mode,
+			&i.Version,
+			&i.ConfigHash,
+			&i.Instances,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const deleteInstancesNotSeenSince = `-- name: DeleteInstancesNotSeenSince :execrows
 DELETE FROM instances WHERE last_seen_at < $1
@@ -42,6 +84,100 @@ ON CONFLICT (singleton) DO NOTHING
 func (q *Queries) InsertFingerprintKey(ctx context.Context, key []byte) error {
 	_, err := q.db.Exec(ctx, insertFingerprintKey, key)
 	return err
+}
+
+const listInstances = `-- name: ListInstances :many
+SELECT id, host, mode, version, config_hash, started_at, last_seen_at, stopped_at,
+       (stopped_at IS NULL AND last_seen_at > now() - interval '45 seconds')::boolean AS live
+FROM instances
+WHERE last_seen_at > now() - interval '24 hours'
+ORDER BY live DESC, host, id
+`
+
+type ListInstancesRow struct {
+	ID         string             `json:"id"`
+	Host       string             `json:"host"`
+	Mode       string             `json:"mode"`
+	Version    string             `json:"version"`
+	ConfigHash string             `json:"config_hash"`
+	StartedAt  time.Time          `json:"started_at"`
+	LastSeenAt time.Time          `json:"last_seen_at"`
+	StoppedAt  pgtype.Timestamptz `json:"stopped_at"`
+	Live       bool               `json:"live"`
+}
+
+// Every instance seen in the last 24 hours, live ones first. An instance is
+// live while it has not stopped and its heartbeat is under 45 seconds old: three
+// missed beats at the default 15 s.
+func (q *Queries) ListInstances(ctx context.Context) ([]ListInstancesRow, error) {
+	rows, err := q.db.Query(ctx, listInstances)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListInstancesRow{}
+	for rows.Next() {
+		var i ListInstancesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Host,
+			&i.Mode,
+			&i.Version,
+			&i.ConfigHash,
+			&i.StartedAt,
+			&i.LastSeenAt,
+			&i.StoppedAt,
+			&i.Live,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunningJobOwners = `-- name: ListRunningJobOwners :many
+SELECT id, kind, lease_owner, started_at
+FROM jobs
+WHERE state = 'running' AND lease_owner IS NOT NULL
+ORDER BY started_at, id
+`
+
+type ListRunningJobOwnersRow struct {
+	ID         int64              `json:"id"`
+	Kind       string             `json:"kind"`
+	LeaseOwner pgtype.Text        `json:"lease_owner"`
+	StartedAt  pgtype.Timestamptz `json:"started_at"`
+}
+
+// The running jobs and who holds them. The UI matches lease_owner to an
+// instance id: a worker lane's owner is the instance id plus a lane suffix.
+func (q *Queries) ListRunningJobOwners(ctx context.Context) ([]ListRunningJobOwnersRow, error) {
+	rows, err := q.db.Query(ctx, listRunningJobOwners)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunningJobOwnersRow{}
+	for rows.Next() {
+		var i ListRunningJobOwnersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.LeaseOwner,
+			&i.StartedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const markInstanceStopped = `-- name: MarkInstanceStopped :exec

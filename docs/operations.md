@@ -180,7 +180,14 @@ internet. Sindri's own series:
 | `sindri_webhook_deliveries_total` | Webhook delivery attempts by `result`: `delivered`, `retried` (it will be tried again), or `failed` (no attempts left, or the receiver refused it for good). Always present |
 | `sindri_webhook_delivery_duration_seconds` | Duration of webhook delivery attempts, in seconds |
 | `sindri_approved_findings` | Approved subjects whose newest Sindri scan lists at least one finding of a `severity` (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `UNKNOWN`, all always present). Present only when scanning is enabled |
+| `sindri_instances` | Live serve processes by `mode` (`both`, `api`, `worker`) and `version`, read from the `instances` table. Live means a heartbeat in the last 45 seconds and no clean stop |
+| `sindri_instances_mismatched` | 1 when the live instances disagree on version or configuration hash, else 0. A rollout sets it to 1 until the last old pod is gone |
 | `sindri_build_info` | The running `version` and `commit`, always 1 |
+
+`sindri_queue_jobs`, `sindri_approved_findings`, `sindri_instances` and
+`sindri_instances_mismatched` are read from Postgres at scrape time, so every replica
+reports the same numbers. Across replicas, aggregate them with `max()`, never `sum()`:
+`sum()` would multiply the value by the number of replicas scraped.
 
 A starting set of alerts, assuming the scrape job is named `sindri`. Tune the thresholds to
 your traffic:
@@ -220,6 +227,14 @@ groups:
       - alert: SindriApprovedCriticalFinding
         expr: sindri_approved_findings{severity="CRITICAL"} > 0
         for: 1h
+        labels: {severity: warning}
+      # Live replicas run different versions or configurations. A rolling update
+      # does this for a few minutes; a lasting mismatch is a replica that did not
+      # restart, or a Secret rotated for some pods only. The System page lists
+      # which. max(), because every replica reports the same database-derived value.
+      - alert: SindriInstancesMismatched
+        expr: max(sindri_instances_mismatched) == 1
+        for: 30m
         labels: {severity: warning}
       # A webhook delivery ran out of attempts, so a receiver missed an event.
       # The delivery log shows which one; an administrator can redeliver it.
@@ -291,6 +306,27 @@ hash still follows the declarations, so API and worker replicas stay comparable.
 ```sql
 SELECT id, mode, version, config_hash, last_seen_at, stopped_at FROM instances ORDER BY started_at;
 ```
+
+**The Instances table in the UI.** Administrators see the same rows on the System page
+(`/ui/system`): id, host, mode, version, a short configuration hash (the whole hash is the
+tooltip), start time and last heartbeat. An instance is *live* with a heartbeat in the last
+45 seconds, *stale* after that, and *stopped* after a clean stop; rows older than a day are
+not listed. Each running job sits under the instance that holds it, matched through the
+job's `lease_owner`. The page warns when live instances run mixed versions (expected for
+the minutes of a rolling update) and, separately, when they run different configuration
+hashes ("config drift"). Stale and stopped rows never count towards either warning. The
+same two conditions are the metrics `sindri_instances` and `sindri_instances_mismatched`.
+
+**Assets and pages during a rolling update.** Every UI asset URL carries the build
+version, and a binary caches its own forever. A page rendered by an old replica links
+assets under the old version, and the request may land on a new one. The new replica
+answers with its own copy of the file, marked `Cache-Control: no-store`, instead of a 404,
+so the page keeps its styling and the browser does not pin the wrong bytes under the old
+URL. A file the binary does not have is still a 404. The htmx fragments the UI loads
+("load more" rows and the repository and package filters) are plain server-rendered HTML
+for a `GET` of the page's own URL, swapped into a container the page already has. They
+carry no state and no script, so a fragment from a newer replica can sit in a page from an
+older one; at worst a row looks slightly different until the next load.
 
 ## Sizing
 

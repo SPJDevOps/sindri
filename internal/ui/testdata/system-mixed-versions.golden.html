@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="same-origin">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0,"selfRequestsOnly":true}'>
+<title>t · Sindri</title>
+<link rel="icon" href="/ui/static/VERSION/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/ui/static/VERSION/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="/ui/static/VERSION/sindri.css">
+<script src="/ui/static/VERSION/htmx.min.js" defer></script>
+<script src="/ui/static/VERSION/sindri.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="container">
+    <a class="wordmark" href="/ui/"><img class="mark" src="/ui/static/VERSION/favicon.svg" alt="" width="24" height="24">Sindri</a>
+    <nav class="nav" aria-label="Main">
+      <a href="/ui/">Repositories</a>
+      <a href="/ui/system">System</a>
+      <span class="who" title="Signed in as user:alice">user:alice</span>
+      <button class="signout" type="button" hx-post="/auth/logout" hx-swap="none">Sign out</button></nav>
+    <details class="menu">
+      <summary>Menu</summary>
+      <nav class="menu-panel" aria-label="Menu">
+      <a href="/ui/">Repositories</a>
+      <a href="/ui/system">System</a>
+      <span class="who" title="Signed in as user:alice">user:alice</span>
+      <button class="signout" type="button" hx-post="/auth/logout" hx-swap="none">Sign out</button></nav>
+    </details>
+  </div>
+</header>
+<main id="main">
+  <div class="container">
+    
+    
+<h1 class="page-title">System</h1>
+<p class="lead">What this server sends out. Administrators only.</p>
+
+<p class="status-block"><a class="status-line none" href="/ui/system/notifications"><span class="dot none" aria-hidden="true"></span>No webhooks configured</a></p>
+
+
+<section class="section">
+  <h2 class="section-title">Instances</h2>
+  <p class="status-block"><span class="status-line warn"><span class="dot warn" aria-hidden="true"></span>Mixed versions: 1.12.0, 1.12.1. Expected during a rollout; if it persists, a replica did not restart.</span></p>
+  <p class="status-block"><span class="status-line warn"><span class="dot warn" aria-hidden="true"></span>Config drift: live instances run different configurations.</span></p>
+  
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Server instances">
+  <table><caption class="sr-only">Server instances seen in the last 24 hours</caption>
+    <thead><tr><th scope="col">Instance</th><th scope="col">Host</th><th scope="col">Mode</th><th scope="col">Version</th><th scope="col">Config</th><th scope="col">Started</th><th scope="col">Last heartbeat</th><th scope="col">State</th></tr></thead>
+    <tbody>
+    
+      <tr><th scope="row" class="mono">node-a/1/deadbeef</th><td class="mono">node-a</td><td>both</td><td class="mono">1.12.0</td><td class="mono"><abbr title="aaaaaaaaaaaa1111">aaaaaaaaaaaa</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot ok" aria-hidden="true"></span>live</td></tr>
+      
+      <tr><td colspan="8" class="hint">Running job 41 <span class="mono">scan</span> since <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td></tr>
+      
+    
+      <tr><th scope="row" class="mono">node-b/1/0badc0de</th><td class="mono">node-b</td><td>both</td><td class="mono">1.12.1</td><td class="mono"><abbr title="bbbbbbbbbbbb2222">bbbbbbbbbbbb</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot ok" aria-hidden="true"></span>live</td></tr>
+      
+      <tr><td colspan="8" class="hint">Running job 42 <span class="mono">gc</span> since <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td></tr>
+      
+    
+      <tr><th scope="row" class="mono">node-c/1/cafef00d</th><td class="mono">node-c</td><td>worker</td><td class="mono">1.12.0</td><td class="mono"><abbr title="aaaaaaaaaaaa1111">aaaaaaaaaaaa</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot warn" aria-hidden="true"></span>stale</td></tr>
+      
+    
+      <tr><th scope="row" class="mono">node-d/1/feedface</th><td class="mono">node-d</td><td>api</td><td class="mono">1.11.0</td><td class="mono"><abbr title="cccccccccccc3333">cccccccccccc</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot none" aria-hidden="true"></span>stopped</td></tr>
+      
+    
+    </tbody>
+  </table>
+  </div>
+  
+  <p class="hint">Live means a heartbeat in the last 45 seconds. Config is a keyed hash of the effective configuration, so equal hashes mean equal configuration.</p>
+  
+</section>
+
+
+<section class="section">
+  <h2 class="section-title">Notifications</h2>
+  
+  <p class="hint">No webhooks configured. Add a <code>notifications:</code> section to the server configuration.</p>
+  
+</section>
+
+<section class="section">
+  <h2 class="section-title">Payloads</h2>
+  <p class="hint">One example per event. Every delivery is signed; see the notifications guide.</p>
+  
+  <h3 class="mono">finding.new</h3>
+  <pre class="document">{
+  &#34;id&#34;: &#34;1042&#34;,
+  &#34;event&#34;: &#34;finding.new&#34;,
+  &#34;occurredAt&#34;: &#34;2026-11-16T10:00:00Z&#34;,
+  &#34;sindri&#34;: {&#34;url&#34;: &#34;https://sindri.example&#34;, &#34;version&#34;: &#34;1.6.0&#34;},
+  &#34;subject&#34;: {&#34;digest&#34;: &#34;sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe&#34;, &#34;repository&#34;: &#34;docker&#34;},
+  &#34;data&#34;: {
+    &#34;newVulnerabilities&#34;: [&#34;CVE-2026-0001&#34;],
+    &#34;severityCounts&#34;: {&#34;CRITICAL&#34;: 1, &#34;HIGH&#34;: 0, &#34;MEDIUM&#34;: 2, &#34;LOW&#34;: 0, &#34;UNKNOWN&#34;: 0},
+    &#34;platform&#34;: &#34;linux/amd64&#34;,
+    &#34;approvedStages&#34;: [&#34;prod&#34;],
+    &#34;evidenceId&#34;: &#34;0b8e5f1c-5c1e-4a43-9a43-2a7a8a0f3d11&#34;
+  }
+}</pre>
+  
+  <h3 class="mono">lifecycle.promoted</h3>
+  <pre class="document">{
+  &#34;id&#34;: &#34;1043&#34;,
+  &#34;event&#34;: &#34;lifecycle.promoted&#34;,
+  &#34;occurredAt&#34;: &#34;2026-11-16T10:05:00Z&#34;,
+  &#34;sindri&#34;: {&#34;url&#34;: &#34;https://sindri.example&#34;, &#34;version&#34;: &#34;1.6.0&#34;},
+  &#34;subject&#34;: {&#34;digest&#34;: &#34;sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe&#34;, &#34;repository&#34;: &#34;docker&#34;, &#34;stage&#34;: &#34;prod&#34;},
+  &#34;data&#34;: {
+    &#34;actor&#34;: &#34;user:alice&#34;,
+    &#34;reason&#34;: &#34;release 2.4&#34;,
+    &#34;eventId&#34;: 317,
+    &#34;evidenceIds&#34;: [&#34;0b8e5f1c-5c1e-4a43-9a43-2a7a8a0f3d11&#34;]
+  }
+}</pre>
+  
+</section>
+
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="container">
+    <span>Sindri 0.0.0-test</span>
+    <span>Read-only view. Changes go through configuration and the API, never this page.</span>
+    <a href="https://docs.example.test/sindri/" rel="noreferrer noopener">Docs</a>
+  </div>
+</footer>
+<div class="live" id="live" role="status" aria-live="polite" aria-atomic="true"></div>
+<dialog class="keys" id="keys" aria-labelledby="keys-title">
+  <h2 id="keys-title" class="section-title">Keyboard shortcuts</h2>
+  <dl class="facts">
+    <dt><kbd>g</kbd> then <kbd>r</kbd></dt><dd>Go to repositories</dd>
+    <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Close this list</dd>
+  </dl>
+  <form method="dialog"><button class="close" type="submit">Close</button></form>
+</dialog>
+</body>
+</html>

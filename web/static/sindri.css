@@ -497,6 +497,7 @@ pre.document {
   color: var(--text);
 }
 .status-line:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
+.status-line.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .status-line.bad { border-color: color-mix(in srgb, var(--revoked) 45%, transparent); }
 
 /* Filter bar: links that narrow a list; the current one is a span. */

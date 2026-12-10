@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +22,7 @@ import (
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/spj/sindri/internal/auth/oidctest"
 	"github.com/spj/sindri/internal/storage/s3store"
 	"github.com/spj/sindri/internal/testsupport"
 )
@@ -40,9 +43,30 @@ type haCluster struct {
 
 func startCluster(t *testing.T, n int) *haCluster {
 	t.Helper()
+	return startClusterWith(t, n, nil, "", nil)
+}
+
+// replicaHeader pins a balanced request to one replica, by index, so a test can
+// put each step of a flow on a chosen replica. Without it the balancer rotates.
+const replicaHeader = "X-Test-Replica"
+
+// startClusterWith starts n replicas that share one configuration. The balancer
+// listens before the replicas start, so authLines can name its address (an OIDC
+// redirect URL does). extra is applied to each replica's hooks.
+func startClusterWith(t *testing.T, n int, authLines func(balancerAddr string) string, cfgBody string, extra func(*serveHooks)) *haCluster {
+	t.Helper()
 	minio := testsupport.StartMinIO(t)
 	dbURL := testsupport.DatabaseURL(t)
 	c := &haCluster{t: t}
+
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := ""
+	if authLines != nil {
+		auth = authLines(lis.Addr().String())
+	}
 
 	// Started one after the other: the first migrates the database.
 	for range n {
@@ -50,13 +74,23 @@ func startCluster(t *testing.T, n int) *haCluster {
 		if err != nil {
 			t.Fatalf("s3store.New: %v", err)
 		}
-		c.replicas = append(c.replicas, startServe(t, dbURL, "", func(h *serveHooks) { h.build.Blobs = blobs }))
+		c.replicas = append(c.replicas, startServeOn(t, "127.0.0.1:0", dbURL, auth, cfgBody, func(h *serveHooks) {
+			h.build.Blobs = blobs
+			if extra != nil {
+				extra(h)
+			}
+		}))
 	}
 
 	var next atomic.Uint64
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			i := int(next.Add(1)-1) % len(c.replicas)
+			if pin := pr.In.Header.Get(replicaHeader); pin != "" {
+				if j, err := strconv.Atoi(pin); err == nil && j >= 0 && j < len(c.replicas) {
+					i = j
+				}
+			}
 			c.mu.Lock()
 			c.hits = append(c.hits, i)
 			c.mu.Unlock()
@@ -67,7 +101,10 @@ func startCluster(t *testing.T, n int) *haCluster {
 			pr.SetURL(target)
 		},
 	}
-	balancer := httptest.NewServer(proxy)
+	balancer := httptest.NewUnstartedServer(proxy)
+	_ = balancer.Listener.Close()
+	balancer.Listener = lis
+	balancer.Start()
 	t.Cleanup(balancer.Close)
 	c.lb = &stack{t: t, base: balancer.URL}
 	return c
@@ -287,4 +324,63 @@ func TestHA_FinalChunkInThePUTOnAnotherReplica(t *testing.T) {
 		t.Fatalf("PUT with a final chunk: %d %s", r.status, r.body)
 	}
 	c.replicas[0].mustGetBlob("ha/final", sha(data), data)
+}
+
+// A browser signs in through the balancer: the login starts on one replica, the
+// identity provider's callback lands on another, and a page and an asset come
+// from a third. The login state and the session live in cookies and the ID
+// token, not in a replica, so no replica needs to have seen the others' steps.
+func TestHA_UISignInAndPagesAcrossReplicas(t *testing.T) {
+	idp := oidctest.New(t)
+	idp.SetUser(oidctest.User{Subject: "u-a", Email: "alice@example.com", Groups: []string{"team:a"}})
+	idp.LoginAs("u-a")
+	c := startClusterWith(t, 3, func(addr string) string {
+		return fmt.Sprintf("  oidc:\n    issuer: %s\n    clientId: %s\n    redirectUrl: http://%s/auth/callback\n",
+			idp.Issuer(), oidctest.ClientID, addr)
+	}, uiRepos, func(h *serveHooks) { h.build.OIDCClient = idp.Client() })
+
+	on := func(replica int) func(*http.Request) {
+		return func(r *http.Request) { r.Header.Set(replicaHeader, strconv.Itoa(replica)) }
+	}
+	b := browser(t, false)
+
+	// Replica 0 sends the signed-out browser to sign-in, then starts the login.
+	status, _, hdr := visit(t, b, http.MethodGet, c.lb.base+"/ui/", on(0))
+	if status != http.StatusFound {
+		t.Fatalf("signed-out /ui/ on replica 0: %d", status)
+	}
+	status, _, hdr = visit(t, b, http.MethodGet, c.lb.base+hdr.Get("Location"), on(0))
+	if status != http.StatusFound {
+		t.Fatalf("login start on replica 0: %d", status)
+	}
+	// The identity provider signs her in and sends her back to the callback.
+	status, _, hdr = visit(t, b, http.MethodGet, hdr.Get("Location"), nil)
+	if status != http.StatusFound || !strings.Contains(hdr.Get("Location"), "/auth/callback") {
+		t.Fatalf("identity provider: %d %q, want a redirect to the callback", status, hdr.Get("Location"))
+	}
+	// The callback lands on replica 1.
+	status, body, _ := visit(t, b, http.MethodGet, hdr.Get("Location"), on(1))
+	if status != http.StatusFound {
+		t.Fatalf("callback on replica 1: %d %s", status, body)
+	}
+
+	// A page from replica 2, and the stylesheet it links from replica 1.
+	status, body, _ = visit(t, b, http.MethodGet, c.lb.base+"/ui/", on(2))
+	if status != http.StatusOK || !strings.Contains(body, "user:alice@example.com") || !strings.Contains(body, `href="/ui/r/team-a"`) {
+		t.Fatalf("the home page on replica 2: %d\n%s", status, body)
+	}
+	const marker = `<link rel="stylesheet" href="`
+	start := strings.Index(body, marker)
+	if start < 0 {
+		t.Fatal("the page links no stylesheet")
+	}
+	href := body[start+len(marker):]
+	href = href[:strings.IndexByte(href, '"')]
+	status, css, _ := visit(t, b, http.MethodGet, c.lb.base+href, on(1))
+	if status != http.StatusOK || !strings.Contains(css, "--accent") {
+		t.Fatalf("stylesheet %s on replica 1: %d", href, status)
+	}
+	if got := c.served(); got != 3 {
+		t.Errorf("the flow reached %d replicas, want 3", got)
+	}
 }

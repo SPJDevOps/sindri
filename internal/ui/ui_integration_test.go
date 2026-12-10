@@ -735,8 +735,13 @@ func TestUI_StaticAssetsAreVersionedAndImmutable(t *testing.T) {
 			t.Errorf("%s: no CSP", file)
 		}
 	}
-	if r := e.get("alice", "/ui/static/0000000000/sindri.css"); r.status != http.StatusNotFound {
-		t.Fatalf("an asset under an old version: %d, want 404", r.status)
+	// A page from a replica of another version (a rolling update) is not left
+	// unstyled: the current bytes come back, uncached.
+	if r := e.get("alice", "/ui/static/0000000000/sindri.css"); r.status != http.StatusOK || r.header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("an asset under another version: %d, Cache-Control %q, want 200 and no-store", r.status, r.header.Get("Cache-Control"))
+	}
+	if r := e.get("alice", "/ui/static/0000000000/nope.css"); r.status != http.StatusNotFound {
+		t.Fatalf("an unknown asset under another version: %d, want 404", r.status)
 	}
 	if r := e.get("alice", "/ui/static/"+web.Version+"/../web.go"); r.status == http.StatusOK {
 		t.Fatal("a path outside the static directory was served")

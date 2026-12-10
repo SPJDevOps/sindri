@@ -218,7 +218,11 @@ traffic to.
 
 Each process records itself in the `instances` table with its mode, version and a hash of
 its configuration, so a replica running another version or configuration shows up there.
-See [Serve modes](../operations.md#serve-modes) for the query.
+Administrators see them on the UI's System page, which warns about mixed versions and
+configuration drift, and `sindri_instances_mismatched` on `/metrics` carries the same
+signal for an alert. During a rolling update a page from an old pod still gets its
+stylesheet from a new one. See [Serve modes](../operations.md#serve-modes) for the query,
+the page and the alert.
 
 The first upgrade from a one-replica chart (1.11 or earlier) runs the old and the new
 version side by side for a moment. A chunked push in flight at that moment may need one

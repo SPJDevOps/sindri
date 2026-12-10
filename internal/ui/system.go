@@ -2,8 +2,10 @@ package ui
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +86,113 @@ type systemPage struct {
 	StatusHref  string
 	Hooks       []hookRow
 	Examples    []examplePayload
+
+	// Instances is every serve process seen in the last day; Instances.Shown is
+	// false when the page has no database to read them from.
+	Instances instancesView
+}
+
+// instanceRow is one serve process on the System page.
+type instanceRow struct {
+	ID         string
+	Host       string
+	Mode       string
+	Version    string
+	ConfigHash string // the full keyed hash, for the tooltip
+	ConfigTag  string // its short form
+	StartedAt  time.Time
+	LastSeenAt time.Time
+	// State is live, stale, or stopped; Dot is the status dot for it.
+	State string
+	Dot   string
+	Jobs  []instanceJob
+}
+
+// instanceJob is a running job, shown under the instance that holds it.
+type instanceJob struct {
+	ID    int64
+	Kind  string
+	Since time.Time
+}
+
+// instancesView is the Instances section.
+type instancesView struct {
+	Shown bool
+	Rows  []instanceRow
+	// VersionDrift and ConfigDrift are set when the live instances disagree.
+	VersionDrift bool
+	ConfigDrift  bool
+	Versions     string // the distinct live versions, for the warning text
+	// Orphans counts running jobs whose lease owner matches no listed
+	// instance: a worker from before the instances table, or one not seen for
+	// a day.
+	Orphans int
+}
+
+// shortHash is the first characters of a config hash; the whole value is in the
+// cell's title.
+func shortHash(h string) string {
+	const n = 12
+	if len(h) <= n {
+		return h
+	}
+	return h[:n]
+}
+
+// ownerBelongsTo reports whether a job's lease owner was set by instance id. A
+// worker lane's owner is the instance id plus a lane suffix such as "-scan"
+// (cmd/sindri/background.go). An id ends in random hex, so no other id can be
+// that owner with a suffix appended.
+func ownerBelongsTo(owner, id string) bool {
+	return owner == id || strings.HasPrefix(owner, id+"-")
+}
+
+// buildInstances joins the instance rows to the running jobs and decides the
+// drift warnings, which look at live instances only: a stopped replica from the
+// last rollout is not drift.
+func buildInstances(rows []db.ListInstancesRow, jobs []db.ListRunningJobOwnersRow) instancesView {
+	view := instancesView{Shown: true}
+	versions := map[string]bool{}
+	hashes := map[string]bool{}
+	for _, in := range rows {
+		row := instanceRow{
+			ID: in.ID, Host: in.Host, Mode: in.Mode, Version: in.Version,
+			ConfigHash: in.ConfigHash, ConfigTag: shortHash(in.ConfigHash),
+			StartedAt: in.StartedAt, LastSeenAt: in.LastSeenAt,
+		}
+		switch {
+		case in.StoppedAt.Valid:
+			row.State, row.Dot = "stopped", "none"
+		case in.Live:
+			row.State, row.Dot = "live", "ok"
+			versions[in.Version] = true
+			hashes[in.ConfigHash] = true
+		default:
+			row.State, row.Dot = "stale", "warn"
+		}
+		for _, j := range jobs {
+			if j.LeaseOwner.Valid && ownerBelongsTo(j.LeaseOwner.String, in.ID) {
+				row.Jobs = append(row.Jobs, instanceJob{ID: j.ID, Kind: j.Kind, Since: j.StartedAt.Time})
+			}
+		}
+		view.Rows = append(view.Rows, row)
+	}
+	for _, j := range jobs {
+		held := false
+		for _, in := range rows {
+			if j.LeaseOwner.Valid && ownerBelongsTo(j.LeaseOwner.String, in.ID) {
+				held = true
+				break
+			}
+		}
+		if !held {
+			view.Orphans++
+		}
+	}
+	view.VersionDrift = len(versions) > 1
+	view.ConfigDrift = len(hashes) > 1
+	view.Versions = strings.Join(slices.Sorted(maps.Keys(versions)), ", ")
+	return view
 }
 
 // requireAdmin answers 404 to anyone but an administrator.
@@ -156,6 +265,19 @@ func (h *handler) system(w http.ResponseWriter, r *http.Request) {
 		data.StatusClass = "none"
 		data.StatusText = "No webhooks configured"
 		data.StatusHref = logHref("", "")
+	}
+	if q := h.queries(); q != nil {
+		rows, err := q.ListInstances(r.Context())
+		if err != nil {
+			h.fail(w, r, err)
+			return
+		}
+		jobs, err := q.ListRunningJobOwners(r.Context())
+		if err != nil {
+			h.fail(w, r, err)
+			return
+		}
+		data.Instances = buildInstances(rows, jobs)
 	}
 	h.render(w, r, "system", "", http.StatusOK, data)
 }
