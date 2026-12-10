@@ -116,7 +116,7 @@ func newHandler(opts Options) (*handler, error) {
 	h := &handler{
 		opts:   opts,
 		pages:  pages,
-		static: http.StripPrefix(Prefix+"/static/"+web.Version+"/", http.FileServerFS(web.Static())),
+		static: http.FileServerFS(web.Static()),
 	}
 
 	r := chi.NewRouter()
@@ -184,22 +184,34 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// asset serves an embedded file under the current version. The version in the
-// path is what makes caching it forever safe; an old one is a 404, not stale
-// bytes.
+// asset serves an embedded file. Under the current version it is cached
+// forever, because the version in the path changes whenever a file does.
+//
+// Under any other version it serves the same file from this binary, uncached.
+// During a rolling update a page rendered by a replica of the other version
+// links assets under that replica's version, and the request can land here; a
+// 404 would leave the page unstyled. The bytes may differ from what that
+// version shipped, but an unstyled or slightly restyled page beats no style,
+// and no-store keeps the browser from pinning the wrong bytes under the other
+// version's URL. A file this binary does not have is still a 404.
 func (h *handler) asset(w http.ResponseWriter, r *http.Request) {
-	if chi.URLParam(r, "version") != web.Version {
+	name := chi.URLParam(r, "*")
+	info, err := fs.Stat(web.Static(), name)
+	if err != nil || info.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
-	if _, err := fs.Stat(web.Static(), chi.URLParam(r, "*")); err != nil {
-		http.NotFound(w, r)
-		return
+	if chi.URLParam(r, "version") == web.Version {
+		// private: the assets are public source, but they sit behind sign-in,
+		// and a shared cache has no business holding responses to a credential.
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
 	}
-	// private: the assets are public source, but they sit behind sign-in,
-	// and a shared cache has no business holding responses to a credential.
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	h.static.ServeHTTP(w, r)
+	// Serve by the file's own path, whatever version the URL carried.
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = "/" + name
+	h.static.ServeHTTP(w, r2)
 }
 
 // chrome is what every page's layout needs.
