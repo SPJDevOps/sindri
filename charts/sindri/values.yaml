@@ -1,5 +1,39 @@
-# There is deliberately no replica count: upload sessions live in process
-# memory, so a chunked push breaks across replicas (ADR 28).
+# Pods that serve HTTP. More than one needs config.storage on the S3 backend:
+# upload sessions are rows in Postgres and staged bytes live in the bucket, so
+# any replica can take the next request of a push (ADR 39). The filesystem
+# backend serves one process, and the chart refuses more.
+replicaCount: 1
+
+# A separate Deployment of `sindri serve --worker-only` pods that drain the job
+# queue (garbage collection, retention, upload expiry, scans, webhooks). With it,
+# the pods above run `--api-only`; without it, each of them also runs the
+# worker, which is safe on any number of replicas because jobs are leased from
+# the queue table. Needs the S3 backend, and config.worker.enabled left on.
+workerDeployment:
+  enabled: false
+  replicaCount: 1
+  image:
+    # Empty means image.tag. Scans run here, so with scanning on this is the
+    # pod that needs the `-trivy` tag, and the API pods can keep the plain one.
+    tag: ""
+  # Scans run here, so size this for Trivy when scanning is on.
+  resources: {}
+
+# Rendered when replicaCount is above 1: a node drain or cluster upgrade takes
+# at most this many API pods down at once.
+podDisruptionBudget:
+  maxUnavailable: 1
+
+# When an API pod is stopped it keeps serving for shutdownDelaySeconds, while the
+# Service and the Ingress controller stop routing to it; only then does Sindri
+# get SIGTERM and drain requests in flight for config.listen.shutdownTimeout
+# (20s by default). terminationGracePeriodSeconds must exceed both together, or
+# a long upload is cut and its client retries. 0 turns the delay off. The delay
+# uses the preStop sleep action, so it is rendered only on Kubernetes 1.30 or
+# later, and only when the Deployment rolls (S3, no volume): with one pod that
+# stops first, there is no other pod for the traffic to move to.
+shutdownDelaySeconds: 10
+terminationGracePeriodSeconds: 45
 
 image:
   repository: ghcr.io/spjdevops/sindri
@@ -72,5 +106,7 @@ scanning:
 resources: {}
 nodeSelector: {}
 tolerations: []
+# Empty means a preferred anti-affinity that spreads each Deployment's pods
+# across nodes. Anything set here replaces it, for both Deployments.
 affinity: {}
 podAnnotations: {}

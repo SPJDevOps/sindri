@@ -151,8 +151,8 @@ What comes next, in order. The full plan and the reasons for the order are in
 1. **npm provenance verification.** Signature verification for OCI images shipped in 1.9
    ([Signatures](docs/signatures.md)); the same check for npm provenance is next.
 2. **High availability.** Several replicas behind a load balancer, with upload sessions
-   shared between them, and separate `--api-only` and `--worker-only` modes. Today Sindri
-   runs as one replica, because upload sessions live in memory.
+   shared between them, and separate `--api-only` and `--worker-only` modes, in 1.12. On
+   the S3 backend the Helm chart runs several API replicas and a worker Deployment.
 3. **A Kubernetes admission webhook** that refuses an image not approved for that
    environment.
 4. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or

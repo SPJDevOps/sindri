@@ -838,7 +838,9 @@ All background work goes through the queue. See ADR 20.
 **Replicas.** Several replicas may serve one database and one S3 bucket with no
 sticky sessions: upload sessions are rows (ADR 39), reconcile takes an advisory
 lock, and every other per-process structure is cache. The filesystem backend
-supports one replica.
+supports one replica. The Helm chart follows: `replicaCount` and an optional worker-only
+Deployment on S3, rolling upgrades, and a refusal to render either on the filesystem
+backend (ADR 28, addendum 2026-12-10).
 
 **Observability.** Structured logs via `log/slog`, Prometheus metrics, a request id on
 every log line and response.

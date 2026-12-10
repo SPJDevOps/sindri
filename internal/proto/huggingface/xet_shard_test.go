@@ -787,3 +787,36 @@ func TestRebuildReader_FallsBackToAnotherCoveringRangeAndDropsOnlyAConfirmedBadO
 		t.Errorf("a second read dropped %+v", dropped)
 	}
 }
+
+// shortBody returns its bytes, then the error net/http's body gives when the
+// connection ends before the Content-Length.
+type shortBody struct{ left []byte }
+
+func (b *shortBody) Read(p []byte) (int, error) {
+	if len(b.left) == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n := copy(p, b.left)
+	b.left = b.left[n:]
+	return n, nil
+}
+
+func TestStallReader_RecordsABodyThatEndsShort(t *testing.T) {
+	cases := []struct {
+		name  string
+		body  io.Reader
+		short bool
+	}{
+		{"EndsShort", &shortBody{left: []byte("half a xorb")}, true},
+		{"EndsAtItsLength", strings.NewReader("a whole xorb"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStallReader(tc.body, func(time.Time) error { return nil }, time.Minute, 0)
+			_, _ = io.Copy(io.Discard, s)
+			if got := s.endedShort(); got != tc.short {
+				t.Fatalf("endedShort() = %v, want %v", got, tc.short)
+			}
+		})
+	}
+}

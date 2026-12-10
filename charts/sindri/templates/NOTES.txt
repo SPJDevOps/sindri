@@ -1,4 +1,8 @@
-Sindri {{ .Chart.AppVersion }} is starting. It runs as one replica, so a restart or upgrade has brief downtime.
+{{- if include "sindri.rolling" . }}
+Sindri {{ .Chart.AppVersion }} is starting: {{ include "sindri.replicaCount" . }} API replica(s){{ if include "sindri.workerEnabled" . }} and {{ include "sindri.workerReplicaCount" . }} worker replica(s){{ end }}. Upgrades roll with no downtime.
+{{- else }}
+Sindri {{ .Chart.AppVersion }} is starting. It runs one replica with a volume, so a restart or upgrade has brief downtime.
+{{- end }}
 
 Check that it is ready:
 

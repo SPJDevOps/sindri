@@ -14,8 +14,8 @@
 # are throwaway deployments here, standing in for the ones an operator brings.
 #
 # crane runs from a pinned image on kind's Docker network and reaches Sindri on
-# a NodePort. An upgrade must recreate the pod and still serve every blob of the
-# image pushed before it.
+# a NodePort. An upgrade must replace the pod and still serve every blob of the
+# image pushed before it. Several replicas are scripts/ha-gate.sh's job.
 #
 # The page's Ingress then runs on a real ingress-nginx, with TLS ending there. An
 # image must push and pull through it, and upload locations must stay relative.
@@ -93,7 +93,14 @@ refuses "no token" "config.auth.static_token is required" \
   --set config.database=x --set config.storage=s3://b
 refuses "the filesystem backend with no volume" "persistence.enabled must be true" \
   --set config.database=x --set config.storage=/var/lib/sindri --set config.auth.static_token=y
-refuses "a replica count" "replicaCount" --values values.yaml --set replicaCount=2
+refuses "several replicas on the filesystem backend" "need config.storage on the S3 backend" \
+  --set config.database=x --set config.storage=/var/lib/sindri --set config.auth.static_token=y \
+  --set persistence.enabled=true --set replicaCount=2
+refuses "a worker Deployment on the filesystem backend" "need config.storage on the S3 backend" \
+  --set config.database=x --set config.storage=/var/lib/sindri --set config.auth.static_token=y \
+  --set persistence.enabled=true --set workerDeployment.enabled=true
+refuses "a worker Deployment with the worker off" "needs config.worker.enabled" \
+  --values values.yaml --set workerDeployment.enabled=true --set config.worker.enabled=false
 
 echo "== the Ingress publishes no operational path"
 routed="$(helm template s "${CHART}" --values values.yaml --values ingress.yaml --show-only templates/ingress.yaml)"
@@ -157,9 +164,13 @@ test "${before}" = "${source_digest}" || fail "pushed ${source_digest}, but Sind
 validate_pull "${TARGET}"
 
 pod_before="$(kubectl -n sindri get pods -l app.kubernetes.io/name=sindri -o jsonpath='{.items[0].metadata.uid}')"
+pod_before_name="$(kubectl -n sindri get pods -l app.kubernetes.io/name=sindri -o jsonpath='{.items[0].metadata.name}')"
 
 echo "== upgrading, by the page's commands"
 bash -euo pipefail upgrade.sh
+# On S3 the upgrade rolls: the new pod is ready before the old one stops, which
+# then drains for shutdownDelaySeconds and more.
+kubectl -n sindri wait --for=delete "pod/${pod_before_name}" --timeout=120s >/dev/null
 
 pods="$(kubectl -n sindri get pods -l app.kubernetes.io/name=sindri -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}')"
 test "$(wc -l <<<"${pods}" | tr -d ' ')" = 1 || fail "expected one pod after the upgrade, got: ${pods}"
@@ -176,9 +187,10 @@ echo "== installing ingress-nginx (${INGRESS_NGINX})"
 kubectl label node "${NODE}" ingress-ready=true >/dev/null
 kubectl apply -f "https://raw.githubusercontent.com/kubernetes/ingress-nginx/${INGRESS_NGINX}/deploy/static/provider/kind/deploy.yaml" >/dev/null
 kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=300s >/dev/null
-# The webhook's certificate comes from these jobs. They may already be gone,
-# and an upgrade the webhook still refuses fails loudly just below.
+# The webhook's certificate comes from these jobs. They may already be gone;
+# wait_ingress_webhook then waits until the webhook really answers.
 kubectl -n ingress-nginx wait --for=condition=complete job --all --timeout=120s >/dev/null 2>&1 || true
+wait_ingress_webhook
 
 echo "== enabling the Ingress, by the page's commands"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=${INGRESS_HOST}" \

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: sindri
-description: A registry for container images, Python and npm packages, and Hugging Face models, running as one replica.
+description: A registry for container images, Python and npm packages, and Hugging Face models, with several replicas on S3.
 type: application
 # The release workflow sets every 0.0.0-dev in this file, the image annotation
 # included, to the release tag when it packages the chart (ADR 28). 0.0.0-dev

@@ -1,0 +1,25 @@
+{{- if include "sindri.workerEnabled" . }}
+# `serve --worker-only`: drains the job queue and serves only /healthz, /readyz
+# and /metrics, so no Service routes to it. The API pods run --api-only.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sindri.fullname" . }}-worker
+  labels:
+    {{- include "sindri.workerLabels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ include "sindri.workerReplicaCount" . }}
+  # Jobs are leased from the queue table, so workers can overlap during an
+  # upgrade, and a worker that stops hands its job back.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "sindri.workerSelectorLabels" . | nindent 6 }}
+  template:
+    {{- include "sindri.podTemplate" (dict "root" . "mode" "worker") | nindent 4 }}
+{{- end }}

@@ -204,6 +204,9 @@ type stallReader struct {
 	start       time.Time
 	n           int64
 	aborted     bool
+	// short is set when the body ended before its Content-Length: the
+	// client's fault, however the reader that saw it wrapped the error.
+	short bool
 }
 
 func newStallReader(r io.Reader, setDeadline func(time.Time) error, stall time.Duration, minRate int64) *stallReader {
@@ -229,10 +232,15 @@ func (s *stallReader) Read(p []byte) (int, error) {
 	case errors.Is(err, io.EOF):
 		s.finish()
 	case err != nil:
+		s.short = s.short || errors.Is(err, io.ErrUnexpectedEOF)
 		s.abort()
 	}
 	return n, err
 }
+
+// endedShort reports whether the client's body ended before its declared
+// length. Read it only after every reader of the body has returned.
+func (s *stallReader) endedShort() bool { return s.short }
 
 // finish clears the read deadline once the body is done. A deadline left
 // behind would fire on the server's background read long after, and cut the
