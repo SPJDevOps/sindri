@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -191,7 +192,17 @@ func serve(parent context.Context, explicitConfig string, hooks serveHooks) erro
 	}
 
 	if hooks.reload != nil && loadedPath != "" {
-		go a.reloadLoop(ctx, loadedPath, cfg, hooks.reload)
+		// Joined before the pool closes (closeApp is deferred earlier, so this
+		// runs first): a SIGHUP during shutdown must not reconcile into a
+		// closed pool. The loop ends on its own context, since serve can
+		// return on an error with ctx still live.
+		reloadCtx, endReload := context.WithCancel(ctx)
+		var reloading sync.WaitGroup
+		reloading.Go(func() { a.reloadLoop(reloadCtx, loadedPath, cfg, hooks.reload) })
+		defer func() {
+			endReload()
+			reloading.Wait()
+		}()
 	}
 
 	if err := a.server.Serve(ctx, listener); err != nil {
@@ -216,7 +227,13 @@ func loadServeConfig(explicit string) (*config.Config, string, error) {
 // reloadLoop re-reads the file on every signal. A file that fails to load or
 // reconcile is logged and the running state is kept: a typo pushed to a
 // mounted ConfigMap must not take the registry down.
+//
+// running is what the process applies, not what the file says: a section that
+// takes effect only on restart keeps its booted value (appliedConfig), so the
+// fingerprint the heartbeat reports is the configuration that really runs, and
+// the restart warning repeats on every reload until the restart happens.
 func (a *app) reloadLoop(ctx context.Context, path string, running *config.Config, signals <-chan os.Signal) {
+	booted := running
 	for {
 		select {
 		case <-ctx.Done():
@@ -248,13 +265,33 @@ func (a *app) reloadLoop(ctx context.Context, path string, running *config.Confi
 				continue
 			}
 		}
-		a.setConfigHash(ctx, next)
 		a.auth.SetAdmins(next.Auth.Admins)
 		if running.Desired != nil && next.Desired == nil {
 			a.logger.WarnContext(ctx, "the configuration no longer declares repos or lifecycle; config-managed repositories are left as they are")
 		}
-		running = next
+		running = appliedConfig(booted, next)
+		a.setConfigHash(ctx, running)
 	}
+}
+
+// appliedConfig is next with every restart-only section taken from booted:
+// what the process runs after a reload. Credentials, notifications,
+// auth.admins and the desired state are the parts a reload does apply.
+func appliedConfig(booted, next *config.Config) *config.Config {
+	out := *next
+	out.Listen = booted.Listen
+	out.PublicURL = booted.PublicURL
+	out.Storage = booted.Storage
+	out.StoragePathAsWritten = booted.StoragePathAsWritten
+	out.Database = booted.Database
+	out.Log = booted.Log
+	out.UI = booted.UI
+	out.Worker = booted.Worker
+	out.Scanning = booted.Scanning
+	out.Signatures = booted.Signatures
+	out.Auth.StaticToken = booted.Auth.StaticToken
+	out.Auth.OIDC = booted.Auth.OIDC
+	return &out
 }
 
 // restartSections names the server settings a reload cannot apply in place.
@@ -280,6 +317,12 @@ func restartSections(before, after *config.Config) []string {
 	}
 	if before.Worker != after.Worker {
 		out = append(out, "worker")
+	}
+	if !reflect.DeepEqual(before.Scanning, after.Scanning) {
+		out = append(out, "scanning")
+	}
+	if !reflect.DeepEqual(before.Signatures, after.Signatures) {
+		out = append(out, "signatures")
 	}
 	if before.Auth.StaticToken != after.Auth.StaticToken || !sameOIDC(before.Auth.OIDC, after.Auth.OIDC) {
 		out = append(out, "auth (only auth.admins reloads)")

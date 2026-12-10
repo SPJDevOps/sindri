@@ -74,6 +74,8 @@ type app struct {
 	// configHash is config.Fingerprint of the running configuration, which the
 	// heartbeat reports; a reload replaces it.
 	configHash atomic.Pointer[string]
+	// fingerprintKey keys config.Fingerprint; it is the same on every replica.
+	fingerprintKey []byte
 }
 
 // buildOptions carries what differs between `serve` and a test.
@@ -197,7 +199,9 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 	tokens := auth.NewTokenService(database)
 	chain := auth.NewChain(cfg.Auth.StaticToken, tokens, nil, cfg.Auth.Admins)
 	var sessions http.Handler
-	if o := cfg.Auth.OIDC; o != nil {
+	// A worker-only process serves no auth route and checks no token, so it
+	// does not contact the identity provider.
+	if o := cfg.Auth.OIDC; o != nil && bo.Mode != serveWorker {
 		verifier, err := auth.NewOIDC(ctx, auth.OIDCConfig{
 			Issuer:        o.Issuer,
 			ClientID:      o.ClientID,
@@ -336,7 +340,12 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		return nil, nil, err
 	}
 
-	fingerprint, err := config.Fingerprint(cfg)
+	fpKey, err := loadFingerprintKey(ctx, database)
+	if err != nil {
+		database.Close()
+		return nil, nil, err
+	}
+	fingerprint, err := config.Fingerprint(cfg, fpKey)
 	if err != nil {
 		database.Close()
 		return nil, nil, fmt.Errorf("fingerprinting the configuration: %w", err)
@@ -363,6 +372,8 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 
 		mode:       bo.Mode,
 		instanceID: instanceID(),
+
+		fingerprintKey: fpKey,
 	}
 	a.configHash.Store(&fingerprint)
 	return a, func() {

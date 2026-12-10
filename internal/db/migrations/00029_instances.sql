@@ -19,11 +19,22 @@ CREATE TABLE instances (
 
 CREATE INDEX instances_last_seen_idx ON instances (last_seen_at);
 
+
+-- The key that makes config_hash a keyed hash (HMAC-SHA256), so a hash shown to
+-- an operator cannot be used to test guesses at a weak secret offline. One row
+-- per deployment; the first process to start inserts it, and every replica then
+-- reads the same value.
+CREATE TABLE fingerprint_key (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    key       bytea   NOT NULL CHECK (octet_length(key) = 32)
+);
+
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
 
+DROP TABLE IF EXISTS fingerprint_key;
 DROP TABLE IF EXISTS instances;
 
 -- +goose StatementEnd

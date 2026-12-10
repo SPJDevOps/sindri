@@ -22,6 +22,28 @@ func (q *Queries) DeleteInstancesNotSeenSince(ctx context.Context, cutoff time.T
 	return result.RowsAffected(), nil
 }
 
+const getFingerprintKey = `-- name: GetFingerprintKey :one
+SELECT key FROM fingerprint_key WHERE singleton
+`
+
+func (q *Queries) GetFingerprintKey(ctx context.Context) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getFingerprintKey)
+	var key []byte
+	err := row.Scan(&key)
+	return key, err
+}
+
+const insertFingerprintKey = `-- name: InsertFingerprintKey :exec
+INSERT INTO fingerprint_key (singleton, key) VALUES (true, $1)
+ON CONFLICT (singleton) DO NOTHING
+`
+
+// The first process to start wins; the others read the winner's key back.
+func (q *Queries) InsertFingerprintKey(ctx context.Context, key []byte) error {
+	_, err := q.db.Exec(ctx, insertFingerprintKey, key)
+	return err
+}
+
 const markInstanceStopped = `-- name: MarkInstanceStopped :exec
 UPDATE instances SET stopped_at = now() WHERE id = $1
 `

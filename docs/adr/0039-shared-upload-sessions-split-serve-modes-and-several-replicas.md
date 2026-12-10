@@ -57,7 +57,12 @@ safe on a cluster.
   shared by every replica, so a key in the file would be the wrong place for it.
   Each process records itself in an `instances` table (migration 00029) with a
   heartbeat, its mode, version, and a fingerprint of its loaded configuration, so
-  drift between replicas is visible. Its id prefixes the job lease owners.
+  drift between replicas is visible. Its id prefixes the job lease owners. The
+  fingerprint is an HMAC-SHA256 keyed by a random per-deployment key in the
+  database (`fingerprint_key`, written once with `ON CONFLICT DO NOTHING` and read
+  back), so a hash an admin page shows cannot be used to guess a weak secret offline.
+  It covers what a reload applied, not the file: restart-only sections keep their
+  booted values until a restart.
 
 ## Rejected
 

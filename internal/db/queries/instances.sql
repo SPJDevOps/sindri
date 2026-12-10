@@ -14,3 +14,11 @@ UPDATE instances SET stopped_at = now() WHERE id = @id;
 
 -- name: DeleteInstancesNotSeenSince :execrows
 DELETE FROM instances WHERE last_seen_at < @cutoff;
+
+-- name: InsertFingerprintKey :exec
+-- The first process to start wins; the others read the winner's key back.
+INSERT INTO fingerprint_key (singleton, key) VALUES (true, @key)
+ON CONFLICT (singleton) DO NOTHING;
+
+-- name: GetFingerprintKey :one
+SELECT key FROM fingerprint_key WHERE singleton;

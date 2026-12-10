@@ -828,7 +828,8 @@ process. Background work goes through a queue table from the start. Every proces
 itself in the `instances` table (mode, version, a fingerprint of its configuration) with a
 heartbeat.
 
-**Worker.** `serve` runs a worker unless `worker: false`. It runs garbage
+**Worker.** `serve` runs a worker unless `worker: false` or `--api-only`, which overrides
+`worker.enabled`; `--worker-only` requires it. It runs garbage
 collection when one is requested, or on `worker.gc.interval` when that is set;
 it is off by default. Every `worker.retention.interval` it evicts stale proxy
 cache entries and purges abandoned uploads, expiring idle upload sessions first.

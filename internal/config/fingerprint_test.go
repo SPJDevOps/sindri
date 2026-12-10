@@ -7,6 +7,8 @@ import (
 	"github.com/spj/sindri/internal/config"
 )
 
+var testKey = []byte("0123456789abcdef0123456789abcdef")
+
 func loadGolden(t *testing.T) *config.Config {
 	t.Helper()
 	cfg, err := config.Load(filepath.Join("..", "..", "testdata", "config", "sindri.yaml"))
@@ -21,7 +23,7 @@ func loadGolden(t *testing.T) *config.Config {
 
 func mustFingerprint(t *testing.T, c *config.Config) string {
 	t.Helper()
-	fp, err := config.Fingerprint(c)
+	fp, err := config.Fingerprint(c, testKey)
 	if err != nil {
 		t.Fatalf("Fingerprint: %v", err)
 	}
@@ -67,5 +69,34 @@ func TestFingerprint_IsStableAcrossLoads(t *testing.T) {
 	a, b := mustFingerprint(t, loadGolden(t)), mustFingerprint(t, loadGolden(t))
 	if a != b {
 		t.Fatalf("two loads of one file hash to %s and %s", a, b)
+	}
+}
+
+func TestFingerprint_KeyChangesTheHash(t *testing.T) {
+	cfg := loadGolden(t)
+	other, err := config.Fingerprint(cfg, []byte("fedcba9876543210fedcba9876543210"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == mustFingerprint(t, cfg) {
+		t.Fatal("two keys gave one hash")
+	}
+}
+
+func TestFingerprint_RelativeStoragePathIgnoresTheMountDirectory(t *testing.T) {
+	const body = "storage: ./data\ndatabase: postgres://u:p@h/db\n"
+	hash := func(dir string) string {
+		cfg, err := config.Parse([]byte(body), "sindri.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.AbsolutePaths(dir); err != nil {
+			t.Fatal(err)
+		}
+		return mustFingerprint(t, cfg)
+	}
+	a, b := hash(t.TempDir()), hash(t.TempDir())
+	if a != b {
+		t.Fatalf("the same file mounted in two directories hashes to %s and %s", a, b)
 	}
 }

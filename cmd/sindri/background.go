@@ -35,13 +35,13 @@ const (
 // /api/v1/jobs before the purge job removes it.
 const finishedJobRetention = 30 * 24 * time.Hour
 
+// instanceRetention is how long an instance row survives without a heartbeat.
+const instanceRetention = 7 * 24 * time.Hour
+
 // orphanStagingFloor is the youngest staged state the purge removes without a
 // session row vouching for it. A session's first bytes are staged just before
 // its row is written, and a purge reads the table once, so a day of margin
 // makes that window irrelevant.
-// instanceRetention is how long an instance row survives without a heartbeat.
-const instanceRetention = 7 * 24 * time.Hour
-
 const orphanStagingFloor = 24 * time.Hour
 
 func earlier(a, b time.Time) time.Time {

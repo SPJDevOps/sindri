@@ -65,6 +65,11 @@ type Config struct {
 	// the long form. Nil when the file declares none of them, in which case
 	// `serve` does not reconcile and repositories stay API-managed.
 	Desired *Manifests `yaml:"-"`
+
+	// StoragePathAsWritten is storage.path before AbsolutePaths resolved it,
+	// kept for Fingerprint: two containers that mount one file at different
+	// directories run the same configuration.
+	StoragePathAsWritten string `yaml:"-"`
 }
 
 // Default returns the configuration a server runs on with no file present.
@@ -287,6 +292,7 @@ func (c *Config) AbsolutePaths(dir string) error {
 	if err != nil {
 		return fmt.Errorf("resolving storage.path %s: %w", c.Storage.Path, err)
 	}
+	c.StoragePathAsWritten = c.Storage.Path
 	c.Storage.Path = abs
 	return nil
 }

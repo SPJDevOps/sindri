@@ -56,6 +56,36 @@ func instances(t *testing.T, url string) []instanceRow {
 	return out
 }
 
+// edit rewrites the config file's text and signals a reload.
+func (s *stack) edit(old, replacement string) {
+	s.t.Helper()
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), old) {
+		s.t.Fatalf("%q is not in the config file", old)
+	}
+	if err := os.WriteFile(s.path, []byte(strings.Replace(string(raw), old, replacement, 1)), 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+	s.reload <- os.Interrupt
+}
+
+func fingerprintKey(t *testing.T, url string) []byte {
+	t.Helper()
+	database, err := db.Open(t.Context(), testsupport.DBOptions(url))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	key, err := database.Queries().GetFingerprintKey(t.Context())
+	if err != nil {
+		t.Fatalf("reading the fingerprint key: %v", err)
+	}
+	return key
+}
+
 func TestServe_WorkerOnlyWithWorkerDisabledRefusesToStart(t *testing.T) {
 	path := t.TempDir() + "/sindri.yaml"
 	body := "listen: 127.0.0.1:0\nstorage: " + t.TempDir() + "\ndatabase: " + testsupport.DatabaseURL(t) + "\nworker: false\n"
@@ -113,18 +143,36 @@ func TestServe_APIOnlyLeavesJobsQueuedDespiteWorkerEnabled(t *testing.T) {
 	}
 }
 
-func TestServe_WorkerOnlySkipsReconcile(t *testing.T) {
+func TestServe_WorkerOnlySkipsReconcileButAppliesReloadableSettings(t *testing.T) {
 	url := testsupport.DatabaseURL(t)
 	const desired = "\n# --- desired\nrepos:\n  docker: { protocol: oci }\n"
-	// An API stack proves the file does reconcile when it should, and the
-	// worker-only stack on a fresh database proves it does not.
+	// A control on a separate database proves the file does reconcile in the
+	// default mode.
 	if names := startServe(t, testsupport.DatabaseURL(t), desired, withMode(serveBoth)).repoNames(); len(names) != 1 {
 		t.Fatalf("control: repositories = %v, want the declared one", names)
 	}
+
 	worker := startServe(t, url, desired, withMode(serveWorker))
-	// A reload swaps what it can and still does not reconcile.
-	worker.rewrite("repos:\n  other: { protocol: pypi }\n")
-	time.Sleep(500 * time.Millisecond)
+	var before string
+	eventually(t, "the worker's instance row", func() bool {
+		rows := instances(t, url)
+		if len(rows) == 1 && rows[0].Mode == "worker" {
+			before = rows[0].ConfigHash
+			return true
+		}
+		return false
+	})
+
+	// A reloadable setting changes, and the new repository is declared. Once
+	// the hash moves the reload was handled, so the missing repositories are
+	// not a missed signal.
+	worker.edit("\n# --- desired\n", "\ncredentials:\n  extra: { token: t1 }\n# --- desired\n")
+	worker.rewrite("repos:\n  docker: { protocol: oci }\n  other: { protocol: pypi }\n")
+	eventually(t, "the worker to apply the reloadable setting", func() bool {
+		rows := instances(t, url)
+		return len(rows) == 1 && rows[0].ConfigHash != before
+	})
+
 	database, err := db.Open(t.Context(), testsupport.DBOptions(url))
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +187,58 @@ func TestServe_WorkerOnlySkipsReconcile(t *testing.T) {
 	}
 }
 
+func TestServe_ReloadHashReportsOnlyWhatIsApplied(t *testing.T) {
+	url := testsupport.DatabaseURL(t)
+	s := startServe(t, url, "", withMode(serveAPI))
+	var before string
+	eventually(t, "the instance row", func() bool {
+		rows := instances(t, url)
+		if len(rows) == 1 {
+			before = rows[0].ConfigHash
+			return true
+		}
+		return false
+	})
+
+	// log.level takes effect only on restart; credentials reload. The file
+	// changes both, and the hash must move for the credentials alone.
+	s.edit("log: warn", "log: error\ncredentials:\n  extra: { token: t1 }")
+	var after string
+	eventually(t, "the reloadable change to reach the hash", func() bool {
+		rows := instances(t, url)
+		if len(rows) == 1 && rows[0].ConfigHash != before {
+			after = rows[0].ConfigHash
+			return true
+		}
+		return false
+	})
+
+	key := fingerprintKey(t, url)
+	next, _, err := loadServeConfig(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The booted configuration is the file without the credentials, so the
+	// applied one is that with the credentials and the boot's log section.
+	booted := *next
+	booted.Credentials = nil
+	booted.Log = config.Log{Level: "warn", Format: next.Log.Format}
+	applied, err := config.Fingerprint(appliedConfig(&booted, next), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asWritten, err := config.Fingerprint(next, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != applied {
+		t.Fatalf("reported hash %s is not the applied configuration's %s", after, applied)
+	}
+	if after == asWritten {
+		t.Fatal("the hash covers log.level, which only a restart applies")
+	}
+}
+
 func TestServe_HeartbeatRecordsModeVersionAndConfigHash(t *testing.T) {
 	url := testsupport.DatabaseURL(t)
 	s := startServe(t, url, "", withMode(serveAPI))
@@ -146,12 +246,12 @@ func TestServe_HeartbeatRecordsModeVersionAndConfigHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := config.Fingerprint(cfg)
+	var got []instanceRow
+	eventually(t, "the instance row", func() bool { got = instances(t, url); return len(got) == 1 })
+	want, err := config.Fingerprint(cfg, fingerprintKey(t, url))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []instanceRow
-	eventually(t, "the instance row", func() bool { got = instances(t, url); return len(got) == 1 })
 	r := got[0]
 	if r.Mode != "api" || r.Version != version.Version || r.ConfigHash != want || r.Stopped {
 		t.Fatalf("row = %+v, want mode api, version %q, config hash %s, not stopped", r, version.Version, want)
@@ -179,4 +279,13 @@ func TestServe_CleanStopMarksTheInstanceStopped(t *testing.T) {
 	if rows := instances(t, url); len(rows) != 1 || !rows[0].Stopped {
 		t.Fatalf("rows after a clean stop = %+v, want one marked stopped", rows)
 	}
+}
+
+func TestServe_HeartbeatRecordsWorkerMode(t *testing.T) {
+	url := testsupport.DatabaseURL(t)
+	startServe(t, url, "", withMode(serveWorker))
+	eventually(t, "a row with mode worker", func() bool {
+		rows := instances(t, url)
+		return len(rows) == 1 && rows[0].Mode == "worker"
+	})
 }
