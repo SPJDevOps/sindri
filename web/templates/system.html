@@ -4,6 +4,32 @@
 
 <p class="status-block"><a class="status-line {{.StatusClass}}" href="{{.StatusHref}}"><span class="dot {{.StatusClass}}" aria-hidden="true"></span>{{.StatusText}}</a></p>
 
+{{with .Instances}}{{if .Shown}}
+<section class="section">
+  <h2 class="section-title">Instances</h2>
+  {{if .VersionDrift}}<p class="status-block"><span class="status-line warn"><span class="dot warn" aria-hidden="true"></span>Mixed versions: {{.Versions}}. Expected during a rollout; if it persists, a replica did not restart.</span></p>{{end}}
+  {{if .ConfigDrift}}<p class="status-block"><span class="status-line warn"><span class="dot warn" aria-hidden="true"></span>Config drift: live instances run different configurations.</span></p>{{end}}
+  {{if .Rows}}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Server instances">
+  <table><caption class="sr-only">Server instances seen in the last 24 hours</caption>
+    <thead><tr><th scope="col">Instance</th><th scope="col">Host</th><th scope="col">Mode</th><th scope="col">Version</th><th scope="col">Config</th><th scope="col">Started</th><th scope="col">Last heartbeat</th><th scope="col">State</th></tr></thead>
+    <tbody>
+    {{range .Rows}}
+      <tr><th scope="row" class="mono">{{.ID}}</th><td class="mono">{{.Host}}</td><td>{{.Mode}}</td><td class="mono">{{.Version}}</td><td class="mono"><abbr title="{{.ConfigHash}}">{{.ConfigTag}}</abbr></td><td>{{when .StartedAt}}</td><td>{{ago .LastSeenAt}}</td><td><span class="dot {{.Dot}}" aria-hidden="true"></span>{{.State}}</td></tr>
+      {{range .Jobs}}
+      <tr><td colspan="8" class="hint">Running job {{.ID}} <span class="mono">{{.Kind}}</span> since {{when .Since}}</td></tr>
+      {{end}}
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  <p class="hint">Live means a heartbeat in the last 45 seconds. Config is a keyed hash of the effective configuration, so equal hashes mean equal configuration.</p>
+  {{else}}
+  <p class="hint">No instance has reported in the last 24 hours.</p>
+  {{end}}
+</section>
+{{end}}{{end}}
+
 <section class="section">
   <h2 class="section-title">Notifications</h2>
   {{if .Configured}}

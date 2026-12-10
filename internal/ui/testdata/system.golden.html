@@ -42,6 +42,41 @@
 
 <p class="status-block"><a class="status-line bad" href="/ui/system/notifications?state=failed"><span class="dot bad" aria-hidden="true"></span>1 webhook failing</a></p>
 
+
+<section class="section">
+  <h2 class="section-title">Instances</h2>
+  
+  
+  
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Server instances">
+  <table><caption class="sr-only">Server instances seen in the last 24 hours</caption>
+    <thead><tr><th scope="col">Instance</th><th scope="col">Host</th><th scope="col">Mode</th><th scope="col">Version</th><th scope="col">Config</th><th scope="col">Started</th><th scope="col">Last heartbeat</th><th scope="col">State</th></tr></thead>
+    <tbody>
+    
+      <tr><th scope="row" class="mono">node-a/1/deadbeef</th><td class="mono">node-a</td><td>both</td><td class="mono">1.12.0</td><td class="mono"><abbr title="aaaaaaaaaaaa1111">aaaaaaaaaaaa</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot ok" aria-hidden="true"></span>live</td></tr>
+      
+      <tr><td colspan="8" class="hint">Running job 41 <span class="mono">scan</span> since <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td></tr>
+      
+    
+      <tr><th scope="row" class="mono">node-b/1/0badc0de</th><td class="mono">node-b</td><td>both</td><td class="mono">1.12.0</td><td class="mono"><abbr title="aaaaaaaaaaaa1111">aaaaaaaaaaaa</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot ok" aria-hidden="true"></span>live</td></tr>
+      
+      <tr><td colspan="8" class="hint">Running job 42 <span class="mono">gc</span> since <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td></tr>
+      
+    
+      <tr><th scope="row" class="mono">node-c/1/cafef00d</th><td class="mono">node-c</td><td>worker</td><td class="mono">1.12.0</td><td class="mono"><abbr title="aaaaaaaaaaaa1111">aaaaaaaaaaaa</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot warn" aria-hidden="true"></span>stale</td></tr>
+      
+    
+      <tr><th scope="row" class="mono">node-d/1/feedface</th><td class="mono">node-d</td><td>api</td><td class="mono">1.11.0</td><td class="mono"><abbr title="cccccccccccc3333">cccccccccccc</abbr></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">2020-03-14T15:09:26Z</time></td><td><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></td><td><span class="dot none" aria-hidden="true"></span>stopped</td></tr>
+      
+    
+    </tbody>
+  </table>
+  </div>
+  <p class="hint">Live means a heartbeat in the last 45 seconds. Config is a keyed hash of the effective configuration, so equal hashes mean equal configuration.</p>
+  
+</section>
+
+
 <section class="section">
   <h2 class="section-title">Notifications</h2>
   
