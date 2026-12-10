@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -568,4 +569,34 @@ func TestMetrics_Instances(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Overlapping scrapes must each see the series: a scrape's refresh may not
+// reset what another is gathering.
+func TestMetrics_InstancesSurviveConcurrentScrapes(t *testing.T) {
+	srv, err := server.New(server.Options{
+		Address:  "127.0.0.1:0",
+		Database: &stubPinger{},
+		Logger:   slog.New(slog.DiscardHandler),
+		Instances: func(context.Context) ([]server.InstanceGroup, error) {
+			return []server.InstanceGroup{{Mode: "both", Version: "1.12.0", ConfigHash: "a", Count: 2}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 25 {
+				body := get(t, srv, "/metrics").Body.String()
+				if !strings.Contains(body, `sindri_instances{mode="both",version="1.12.0"} 2`) ||
+					!strings.Contains(body, "sindri_instances_mismatched 0") {
+					t.Errorf("a scrape lost the instance series:\n%s", body)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

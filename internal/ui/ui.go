@@ -61,9 +61,11 @@ type Options struct {
 	Lifecycle *lifecycle.Service
 	Evidence  *evidence.Service
 	Logger    *slog.Logger
-	// Notifier and NotifyDB feed the administrator's /system pages and the
-	// deliveries on an artifact page. Both may be nil: the pages still exist
-	// and say that no webhooks are configured.
+	// Notifier and NotifyDB feed the administrator's /system pages: the
+	// webhooks, the delivery log, and the Instances table, which NotifyDB
+	// alone reads (the table is read from the database, whatever the webhooks
+	// are), and the deliveries on an artifact page. Both may be nil: the pages
+	// still exist, say that no webhooks are configured, and omit Instances.
 	Notifier *notify.Notifier
 	NotifyDB *db.DB
 	// PublicURL is the server's own address, shown in the redelivery command.
