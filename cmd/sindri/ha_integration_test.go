@@ -270,3 +270,21 @@ func TestHA_ImagePushAndPullThroughTheBalancer(t *testing.T) {
 		t.Fatalf("requests reached %d replicas, want 3", c.served())
 	}
 }
+
+// The last bytes may ride on the PUT that commits, and that PUT may land on a
+// replica that has seen neither of the other requests.
+func TestHA_FinalChunkInThePUTOnAnotherReplica(t *testing.T) {
+	c := startCluster(t, 3)
+	data := patterned(6<<20 + 99)
+	head, last := data[:4<<20], data[4<<20:]
+
+	loc := c.replicas[0].startUpload("ha/final")
+	if r := c.replicas[1].patch(loc, 0, head); r.status != http.StatusAccepted {
+		t.Fatalf("PATCH: %d %s", r.status, r.body)
+	}
+	r := c.replicas[2].finish(loc, sha(data), last)
+	if r.status != http.StatusCreated {
+		t.Fatalf("PUT with a final chunk: %d %s", r.status, r.body)
+	}
+	c.replicas[0].mustGetBlob("ha/final", sha(data), data)
+}

@@ -197,9 +197,38 @@ func TestOCIUpload_ASecondRequestWhileOneIsRunningIsBusyAndSeesTheSize(t *testin
 	}
 }
 
+func (f *uploadFixture) leaseExpiry(id storage.UploadID) time.Time {
+	f.t.Helper()
+	var at *time.Time
+	if err := f.db.Pool().QueryRow(f.t.Context(), "SELECT lease_expires_at FROM upload_sessions WHERE id = $1", string(id)).Scan(&at); err != nil {
+		f.t.Fatal(err)
+	}
+	if at == nil {
+		return time.Time{}
+	}
+	return *at
+}
+
+// retryWhileBusy calls do until it stops answering ErrUploadBusy, which is how
+// a client waits out another replica's lease without the test timing it.
+func retryWhileBusy(t *testing.T, do func() error) error {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		err := do()
+		if !errors.Is(err, registry.ErrUploadBusy) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func TestOCIUpload_ALongAppendKeepsItsLease(t *testing.T) {
 	f := newUploadFixture(t)
-	f.reg.SetUploadLeaseTiming(time.Second, 150*time.Millisecond)
+	// A lease far longer than the test waits for anything, renewed often: the
+	// expiry moving forward is the renewal, observed in the table, with no
+	// reliance on how long the body is held.
+	f.reg.SetUploadLeaseTiming(30*time.Second, 50*time.Millisecond)
 	id := f.start()
 
 	g := newGate("abc", "def")
@@ -209,10 +238,16 @@ func TestOCIUpload_ALongAppendKeepsItsLease(t *testing.T) {
 		done <- err
 	}()
 	<-g.reached
-	// Three leases pass while the body is held open: only renewal keeps it.
-	time.Sleep(3 * time.Second)
+	first := f.leaseExpiry(id)
+	deadline := time.Now().Add(30 * time.Second)
+	for !f.leaseExpiry(id).After(first) {
+		if time.Now().After(deadline) {
+			t.Fatal("the lease was never renewed while the body was held open")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if _, err := f.reg.AppendBlobUpload(t.Context(), uploadRepo, uploadActor, id, nil, bytes.NewReader([]byte("x"))); !errors.Is(err, registry.ErrUploadBusy) {
-		t.Fatalf("append after the lease's lifetime = %v, want ErrUploadBusy: the lease was not renewed", err)
+		t.Fatalf("append while the long one runs = %v, want ErrUploadBusy", err)
 	}
 	close(g.release)
 	if err := <-done; err != nil {
@@ -225,7 +260,7 @@ func TestOCIUpload_ALongAppendKeepsItsLease(t *testing.T) {
 
 func TestOCIUpload_ALostLeaseFailsTheSaveAndTheNextRequestResumesFromTheSavedSize(t *testing.T) {
 	f := newUploadFixture(t)
-	f.reg.SetUploadLeaseTiming(time.Second, 150*time.Millisecond)
+	f.reg.SetUploadLeaseTiming(2*time.Second, 50*time.Millisecond)
 	id := f.start()
 	f.append(id, "0123456789")
 
@@ -235,7 +270,7 @@ func TestOCIUpload_ALostLeaseFailsTheSaveAndTheNextRequestResumesFromTheSavedSiz
 		if _, err := f.db.Pool().Exec(t.Context(), "UPDATE upload_sessions SET lease_token = gen_random_uuid() WHERE id = $1", string(id)); err != nil {
 			t.Error(err)
 		}
-		time.Sleep(600 * time.Millisecond) // a renewal finds the lease gone
+		time.Sleep(500 * time.Millisecond) // many renewals, all finding the lease gone
 	}
 	close(g.release)
 	_, err := f.reg.AppendBlobUpload(t.Context(), uploadRepo, uploadActor, id, nil, g)
@@ -245,13 +280,69 @@ func TestOCIUpload_ALostLeaseFailsTheSaveAndTheNextRequestResumesFromTheSavedSiz
 
 	// The takeover's lease runs out; the session is still at the saved size and
 	// what the failed request staged is not part of it.
-	time.Sleep(1200 * time.Millisecond)
-	if got := f.append(id, "XY"); got != 12 {
-		t.Fatalf("size after resuming = %d, want 12", got)
+	var size int64
+	if err := retryWhileBusy(t, func() (err error) {
+		size, err = f.reg.AppendBlobUpload(t.Context(), uploadRepo, uploadActor, id, nil, bytes.NewReader([]byte("XY")))
+		return err
+	}); err != nil || size != 12 {
+		t.Fatalf("append after the takeover ended = (%d, %v), want (12, nil)", size, err)
 	}
 	want := sha256Digest([]byte("0123456789XY"))
 	if _, err := f.reg.CommitBlobUploadSession(t.Context(), uploadRepo, uploadActor, id, want, nil); err != nil {
 		t.Fatalf("commit after a lost lease: %v", err)
+	}
+}
+
+// A client that hangs up right after sending its body must not lose the chunk:
+// the work after the body is not tied to the request's context.
+func TestOCIUpload_AClientThatDisconnectsAfterItsBodyKeepsTheChunk(t *testing.T) {
+	f := newUploadFixture(t)
+	id := f.start()
+	ctx, hangUp := context.WithCancel(t.Context())
+	sent := false
+	body := readerFunc(func(p []byte) (int, error) {
+		if !sent {
+			sent = true
+			return copy(p, "0123456789"), nil
+		}
+		hangUp() // the body is complete, and the client is gone
+		return 0, io.EOF
+	})
+	size, err := f.reg.AppendBlobUpload(ctx, uploadRepo, uploadActor, id, nil, body)
+	if err != nil || size != 10 {
+		t.Fatalf("append = (%d, %v), want the chunk saved", size, err)
+	}
+	// The retry is neither busy nor behind.
+	if got := f.append(id, "!"); got != 11 {
+		t.Fatalf("size after the retry = %d, want 11", got)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A session whose state can never be resumed is ended instead of retried
+// forever, so it stops being live and the purge can reclaim what it staged.
+func TestOCIUpload_ExpiryEndsASessionWhoseStateIsUnreadable(t *testing.T) {
+	f := newUploadFixture(t)
+	broken, fine := f.start(), f.start()
+	f.append(broken, "bytes")
+	f.append(fine, "bytes")
+	if _, err := f.db.Pool().Exec(t.Context(),
+		"UPDATE upload_sessions SET backend_state = '{}'::text::bytea WHERE id = $1", string(broken)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Pool().Exec(t.Context(), "UPDATE upload_sessions SET last_active_at = now() - interval '2 hours'"); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := f.reg.ExpireUploadSessions(t.Context(), time.Now().Add(-time.Hour))
+	if err != nil || n != 2 {
+		t.Fatalf("ExpireUploadSessions = (%d, %v), want both sessions ended without an error", n, err)
+	}
+	if f.sessions() != 0 {
+		t.Fatalf("%d sessions survived expiry", f.sessions())
 	}
 }
 

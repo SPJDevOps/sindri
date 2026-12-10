@@ -410,10 +410,6 @@ func (h *handler) startUpload(w http.ResponseWriter, r *http.Request, repo model
 	}
 
 	// Cross-repository mount (?mount=&from=) is out of scope for M3. Per the
-	// distribution spec, a failed mount falls back to a fresh upload session.
-	// A future mount must LinkBlob into this repository before any manifest put
-	// that references the blob: PutManifest requires its children placed here.
-	// Cross-repository mount (?mount=&from=) is out of scope for M3. Per the
 	// distribution spec, a failed mount falls back to a fresh upload session, so
 	// a mount request and a plain start go the same way. A future mount must
 	// LinkBlob into this repository before any manifest put that references the
@@ -525,7 +521,13 @@ func (h *handler) putUpload(w http.ResponseWriter, r *http.Request, repo model.R
 		writeError(w, http.StatusBadRequest, CodeDigestInvalid, "invalid digest")
 		return
 	}
-	info, err := h.reg.CommitBlobUploadSession(r.Context(), writeRepo, actorOf(r), id, digest, r.Body)
+	// A PUT that carries no bytes passes none, so a push whose bytes all went
+	// in PATCHes can commit from the staged state without reading a body.
+	var final io.Reader
+	if r.ContentLength != 0 && r.Body != nil {
+		final = r.Body
+	}
+	info, err := h.reg.CommitBlobUploadSession(r.Context(), writeRepo, actorOf(r), id, digest, final)
 	if err != nil {
 		h.uploadSessionError(w, r, model.Repository{Name: writeRepo}, clientPath, id, -1, err)
 		return
