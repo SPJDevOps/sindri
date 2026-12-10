@@ -123,6 +123,10 @@ type instancesView struct {
 	VersionDrift bool
 	ConfigDrift  bool
 	Versions     string // the distinct live versions, for the warning text
+	// Orphans counts running jobs whose lease owner matches no listed
+	// instance: a worker from before the instances table, or one not seen for
+	// a day.
+	Orphans int
 }
 
 // shortHash is the first characters of a config hash; the whole value is in the
@@ -172,6 +176,18 @@ func buildInstances(rows []db.ListInstancesRow, jobs []db.ListRunningJobOwnersRo
 			}
 		}
 		view.Rows = append(view.Rows, row)
+	}
+	for _, j := range jobs {
+		held := false
+		for _, in := range rows {
+			if j.LeaseOwner.Valid && ownerBelongsTo(j.LeaseOwner.String, in.ID) {
+				held = true
+				break
+			}
+		}
+		if !held {
+			view.Orphans++
+		}
 	}
 	view.VersionDrift = len(versions) > 1
 	view.ConfigDrift = len(hashes) > 1

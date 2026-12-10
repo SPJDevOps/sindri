@@ -199,7 +199,7 @@ func TestSystem_InstancesFromTheDatabase(t *testing.T) {
 	e.instance("node-d/1/dddddddd", "node-d", "1.11.0", "hashhashhash3", 10*time.Minute, true)
 	if _, err := e.pool.Exec(e.t.Context(), `
 INSERT INTO jobs (kind, state, created_by, lease_owner, started_at)
-VALUES ('gc', 'running', 'test', 'node-b/1/bbbbbbbb-scan', now())`); err != nil {
+VALUES ('scan', 'running', 'test', 'node-b/1/bbbbbbbb-scan', now())`); err != nil {
 		t.Fatal(err)
 	}
 	r := e.get("admin", "/ui/system")

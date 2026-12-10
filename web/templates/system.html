@@ -23,6 +23,7 @@
     </tbody>
   </table>
   </div>
+  {{if .Orphans}}<p class="hint">{{.Orphans}} running {{if eq .Orphans 1}}job is{{else}}jobs are{{end}} held by an unknown owner: a worker from before 1.12, or one not seen for a day.</p>{{end}}
   <p class="hint">Live means a heartbeat in the last 45 seconds. Config is a keyed hash of the effective configuration, so equal hashes mean equal configuration.</p>
   {{else}}
   <p class="hint">No instance has reported in the last 24 hours.</p>
