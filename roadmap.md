@@ -1774,7 +1774,7 @@ early); this record lands with the last. It ships in v1.12.0.
   one heartbeat row per process with its mode, version and configuration hash.
 - #128, SIN-134: the chart runs several API replicas and a worker Deployment on S3, with a
   PodDisruptionBudget and a graceful drain.
-- SIN-113, UI for replicas (#129): the System page lists the instances with the jobs they
+- #129, SIN-113: the System page lists the instances with the jobs they
   hold and warns on mixed versions and on configuration drift. `sindri_instances` and
   `sindri_instances_mismatched` expose the same on `/metrics`, with an alert. An asset URL
   under another version now gets the current bytes with `no-store` instead of a 404, so a
