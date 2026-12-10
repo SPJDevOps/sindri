@@ -326,6 +326,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		QueueCounts: jobs.Counts,
 		// Nil with scanning off, so the gauge has no series then.
 		ApprovedFindings: approvedFindings,
+		Instances:        liveInstanceGroups(database.Queries()),
 	}
 	if bo.Mode == serveWorker {
 		// A worker-only process serves no protocol: only the operational
@@ -493,6 +494,23 @@ func approvedFindingCounts(q *db.Queries) func(context.Context) (map[string]int6
 			counts[r.Severity] = r.Subjects
 		}
 		return counts, nil
+	}
+}
+
+// liveInstanceGroups reads the live serve processes for sindri_instances and
+// sindri_instances_mismatched. Every replica reads the same table, so every
+// replica reports the same numbers.
+func liveInstanceGroups(q *db.Queries) func(context.Context) ([]server.InstanceGroup, error) {
+	return func(ctx context.Context) ([]server.InstanceGroup, error) {
+		rows, err := q.CountLiveInstances(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("counting live instances: %w", err)
+		}
+		groups := make([]server.InstanceGroup, 0, len(rows))
+		for _, r := range rows {
+			groups = append(groups, server.InstanceGroup{Mode: r.Mode, Version: r.Version, ConfigHash: r.ConfigHash, Count: r.Instances})
+		}
+		return groups, nil
 	}
 }
 

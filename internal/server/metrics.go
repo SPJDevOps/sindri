@@ -33,6 +33,19 @@ type metrics struct {
 
 	approvedFindings      *prometheus.GaugeVec
 	approvedFindingCounts func(ctx context.Context) (map[string]int64, error)
+
+	instances          *prometheus.GaugeVec
+	instancesMismatch  *prometheus.GaugeVec
+	instanceGroupsFunc func(ctx context.Context) ([]InstanceGroup, error)
+}
+
+// InstanceGroup is a number of live serve processes that share a mode, a
+// version, and a configuration hash. It is what sindri_instances is built from.
+type InstanceGroup struct {
+	Mode       string
+	Version    string
+	ConfigHash string
+	Count      int64
 }
 
 // newMetrics registers Sindri's instruments on registry.
@@ -40,11 +53,20 @@ type metrics struct {
 // An explicit registry rather than the global default: a global registry makes
 // two servers in one process collide, which is exactly what an integration test
 // does.
-func newMetrics(registry *prometheus.Registry, queueCounts, approvedFindingCounts func(ctx context.Context) (map[string]int64, error)) (*metrics, error) {
+func newMetrics(registry *prometheus.Registry, queueCounts, approvedFindingCounts func(ctx context.Context) (map[string]int64, error), instanceGroups func(ctx context.Context) ([]InstanceGroup, error)) (*metrics, error) {
 	m := &metrics{
 		registry:              registry,
 		queueCounts:           queueCounts,
 		approvedFindingCounts: approvedFindingCounts,
+		instanceGroupsFunc:    instanceGroups,
+		instances: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "sindri_instances",
+			Help: "Live serve processes by mode and version, read from the instances table at scrape time. Aggregate across replicas with max(), not sum().",
+		}, []string{"mode", "version"}),
+		instancesMismatch: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "sindri_instances_mismatched",
+			Help: "1 when live instances disagree on version or configuration hash, else 0. Read at scrape time; aggregate across replicas with max(), not sum().",
+		}, nil),
 		approvedFindings: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "sindri_approved_findings",
 			Help: "Currently approved subjects whose newest Sindri scan has a finding of this severity, read at scrape time.",
@@ -77,6 +99,8 @@ func newMetrics(registry *prometheus.Registry, queueCounts, approvedFindingCount
 		m.duration,
 		m.queueJobs,
 		m.approvedFindings,
+		m.instances,
+		m.instancesMismatch,
 		buildInfo,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
@@ -99,6 +123,7 @@ func (m *metrics) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.refreshQueue(r.Context())
 		m.refreshApprovedFindings(r.Context())
+		m.refreshInstances(r.Context())
 		serve.ServeHTTP(w, r)
 	})
 }
@@ -140,5 +165,41 @@ func (m *metrics) refreshApprovedFindings(ctx context.Context) {
 	}
 	for _, sev := range findingSeverities {
 		m.approvedFindings.WithLabelValues(sev).Set(float64(counts[sev]))
+	}
+}
+
+// refreshInstances reads the live instances at scrape time, like refreshQueue.
+// Every series is rebuilt each scrape, so a version that is no longer running
+// disappears instead of lingering at its last value. A failed read drops the
+// series: a stale 0 would tell an alert that no replica disagrees.
+func (m *metrics) refreshInstances(ctx context.Context) {
+	if m.instanceGroupsFunc == nil {
+		return
+	}
+	m.instances.Reset()
+	m.instancesMismatch.Reset()
+	groups, err := m.instanceGroupsFunc(ctx)
+	if err != nil {
+		m.instancesMismatch.Reset()
+		LoggerFromContext(ctx).WarnContext(ctx, "metrics: reading the instances failed",
+			slog.String("error", err.Error()))
+		return
+	}
+	type key struct{ mode, version string }
+	counts := map[key]int64{}
+	versions := map[string]bool{}
+	hashes := map[string]bool{}
+	for _, g := range groups {
+		counts[key{g.Mode, g.Version}] += g.Count
+		versions[g.Version] = true
+		hashes[g.ConfigHash] = true
+	}
+	for k, n := range counts {
+		m.instances.WithLabelValues(k.mode, k.version).Set(float64(n))
+	}
+	if len(versions) > 1 || len(hashes) > 1 {
+		m.instancesMismatch.WithLabelValues().Set(1)
+	} else {
+		m.instancesMismatch.WithLabelValues().Set(0)
 	}
 }

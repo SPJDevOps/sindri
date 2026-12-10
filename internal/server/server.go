@@ -87,6 +87,11 @@ type Options struct {
 	// the sindri_approved_findings gauge (ADR 31). Optional: without it the
 	// gauge has no series, which is how a server with scanning off looks.
 	ApprovedFindings func(ctx context.Context) (map[string]int64, error)
+
+	// Instances reports the live serve processes, grouped by mode, version,
+	// and configuration hash, for sindri_instances and
+	// sindri_instances_mismatched. Optional: without it neither has a series.
+	Instances func(ctx context.Context) ([]InstanceGroup, error)
 }
 
 // Server owns an HTTP listener and the handler behind it.
@@ -119,7 +124,7 @@ func New(opts Options) (*Server, error) {
 	if registry == nil {
 		registry = prometheus.NewRegistry()
 	}
-	m, err := newMetrics(registry, opts.QueueCounts, opts.ApprovedFindings)
+	m, err := newMetrics(registry, opts.QueueCounts, opts.ApprovedFindings, opts.Instances)
 	if err != nil {
 		return nil, err
 	}

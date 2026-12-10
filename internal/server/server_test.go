@@ -484,3 +484,88 @@ func TestRoot_RedirectsToTheUIWhenThereIsOne(t *testing.T) {
 		t.Fatalf("GET / without a UI: %d, want 404", res.Code)
 	}
 }
+
+func TestMetrics_Instances(t *testing.T) {
+	tests := []struct {
+		name    string
+		groups  []server.InstanceGroup
+		err     error
+		off     bool
+		want    []string
+		wantNot []string
+	}{
+		{
+			name: "OneVersionAndConfigurationIsNotMismatched",
+			groups: []server.InstanceGroup{
+				{Mode: "both", Version: "1.12.0", ConfigHash: "a", Count: 2},
+				{Mode: "worker", Version: "1.12.0", ConfigHash: "a", Count: 1},
+			},
+			want: []string{
+				`sindri_instances{mode="both",version="1.12.0"} 2`,
+				`sindri_instances{mode="worker",version="1.12.0"} 1`,
+				`sindri_instances_mismatched 0`,
+			},
+		},
+		{
+			name: "TwoVersionsAreMismatched",
+			groups: []server.InstanceGroup{
+				{Mode: "both", Version: "1.12.0", ConfigHash: "a", Count: 2},
+				{Mode: "both", Version: "1.12.1", ConfigHash: "a", Count: 1},
+			},
+			want: []string{
+				`sindri_instances{mode="both",version="1.12.1"} 1`,
+				`sindri_instances_mismatched 1`,
+			},
+		},
+		{
+			name: "TwoConfigurationsOnOneVersionAreMismatched",
+			groups: []server.InstanceGroup{
+				{Mode: "both", Version: "1.12.0", ConfigHash: "a", Count: 1},
+				{Mode: "both", Version: "1.12.0", ConfigHash: "b", Count: 1},
+			},
+			want: []string{
+				`sindri_instances{mode="both",version="1.12.0"} 2`,
+				`sindri_instances_mismatched 1`,
+			},
+		},
+		{
+			name:    "AFailedReadDropsTheSeriesAndKeepsTheScrape",
+			err:     errors.New("database is down"),
+			want:    []string{"sindri_build_info"},
+			wantNot: []string{"sindri_instances{", "sindri_instances_mismatched "},
+		},
+		{
+			name:    "WithoutASourceThereAreNoSeries",
+			off:     true,
+			want:    []string{"sindri_build_info"},
+			wantNot: []string{"sindri_instances{", "sindri_instances_mismatched "},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := server.Options{
+				Address:  "127.0.0.1:0",
+				Database: &stubPinger{},
+				Logger:   slog.New(slog.DiscardHandler),
+			}
+			if !tt.off {
+				opts.Instances = func(context.Context) ([]server.InstanceGroup, error) { return tt.groups, tt.err }
+			}
+			srv, err := server.New(opts)
+			if err != nil {
+				t.Fatalf("server.New: %v", err)
+			}
+			body := get(t, srv, "/metrics").Body.String()
+			for _, want := range tt.want {
+				if !strings.Contains(body, want) {
+					t.Errorf("/metrics lacks %q:\n%s", want, body)
+				}
+			}
+			for _, not := range tt.wantNot {
+				if strings.Contains(body, not) {
+					t.Errorf("/metrics contains %q:\n%s", not, body)
+				}
+			}
+		})
+	}
+}
