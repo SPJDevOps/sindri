@@ -1766,7 +1766,7 @@ answers 404.
 
 **Goal.** M13: several API replicas behind a load balancer with no sticky sessions, and a
 worker that scales apart from them. Four stacked PRs in Sprint 19 (Dec 10–27, started
-early); this record lands with the last. It ships in v1.12.0.
+early, closed on Dec 10); this record landed with the last. v1.12.0 was released on Dec 10.
 
 - #126, SIN-71: upload sessions are rows in Postgres and staged bytes live in the bucket, so
   each request of a chunked push may reach a different replica (ADR 39).
@@ -1826,7 +1826,7 @@ plus a small additive migration for its protocol and subject kind, as npm needed
 Watch out for file size: a model is many gigabytes, so uploads, the proxy cache, and garbage
 collection get their first real test at that scale.
 
-**M13, high availability ✅.** Built in Sprint 19 and shipping in v1.12.0 (see its record above). Shared upload sessions, several replicas (SIN-71), and the split
+**M13, high availability ✅.** Built in Sprint 19 and shipped in v1.12.0 on 2026-12-10 (see its record above). Shared upload sessions, several replicas (SIN-71), and the split
 `--api-only` and `--worker-only` modes the pitch promises; the queue table was built for
 this (ADR 20), so the work is moving upload sessions out of process memory and adding the
 two flags. This was first until 2026-12-02 because "grows with you" is the claim no competitor makes, and
