@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -278,12 +279,73 @@ func (s *Store) AbortUpload(_ context.Context, id storage.UploadID) error {
 	return nil
 }
 
-// PurgeUploads removes staging files last written to before olderThan. Every
+// uploadState is the filesystem's UploadState: the length the upload had.
+type uploadState struct {
+	V    int   `json:"v"`
+	Size int64 `json:"size"`
+}
+
+// SuspendUpload records the length of the staging file. Append syncs it, so
+// the bytes are durable and another store over the same directory can resume.
+func (s *Store) SuspendUpload(_ context.Context, id storage.UploadID) (storage.UploadState, error) {
+	path, err := s.uploadPath(id)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("suspending upload %s: %w", id, storage.ErrUploadNotFound)
+		}
+		return nil, fmt.Errorf("stating upload %s: %w", id, err)
+	}
+	state, err := json.Marshal(uploadState{V: 1, Size: info.Size()})
+	if err != nil {
+		return nil, fmt.Errorf("encoding upload state: %w", err)
+	}
+	return state, nil
+}
+
+// ResumeUpload truncates the staging file to the recorded length, discarding
+// what a request that never saved its state appended after it.
+func (s *Store) ResumeUpload(_ context.Context, id storage.UploadID, state storage.UploadState) error {
+	var st uploadState
+	if err := json.Unmarshal(state, &st); err != nil || st.V != 1 || st.Size < 0 {
+		return fmt.Errorf("resuming upload %s: unreadable state", id)
+	}
+	path, err := s.uploadPath(id)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("resuming upload %s: %w", id, storage.ErrUploadNotFound)
+		}
+		return fmt.Errorf("stating upload %s: %w", id, err)
+	}
+	if info.Size() < st.Size {
+		return fmt.Errorf("resuming upload %s: %d bytes staged, state records %d", id, info.Size(), st.Size)
+	}
+	if info.Size() == st.Size {
+		return nil
+	}
+	if err := os.Truncate(path, st.Size); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("resuming upload %s: %w", id, storage.ErrUploadNotFound)
+		}
+		return fmt.Errorf("truncating upload %s: %w", id, err)
+	}
+	return nil
+}
+
+// PurgeUploads removes staging files last written to before olderThan, except
+// those live reports as live. Every
 // Append rewrites the file, so its modification time is when the upload was
 // last active. The staging directory is the whole of an upload's state, so
 // this also covers uploads a crashed process left behind, and the put-* files
 // of a Put that never finished.
-func (s *Store) PurgeUploads(ctx context.Context, olderThan time.Time) (int, error) {
+func (s *Store) PurgeUploads(ctx context.Context, olderThan time.Time, live func(storage.UploadID) bool) (int, error) {
 	dir := filepath.Join(s.root, stagingDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -305,6 +367,9 @@ func (s *Store) PurgeUploads(ctx context.Context, olderThan time.Time) (int, err
 			return n, fmt.Errorf("stating staged upload %s: %w", e.Name(), err)
 		}
 		if !info.ModTime().Before(olderThan) {
+			continue
+		}
+		if live != nil && live(storage.UploadID(e.Name())) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {

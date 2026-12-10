@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/storage"
@@ -57,7 +56,6 @@ type Reserver interface {
 type Store struct {
 	blobs    storage.BlobStore
 	reserver Reserver
-	uploads  sync.Map // storage.UploadID -> *Upload
 }
 
 // Option configures a Store.

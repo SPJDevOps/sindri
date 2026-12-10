@@ -14,5 +14,8 @@ import (
 func TestMemStore_Conformance(t *testing.T) {
 	storagetest.RunSuite(t, func(_ *testing.T) storage.BlobStore {
 		return memstore.New()
-	})
+	}, storagetest.WithPeers(func(_ *testing.T) (storage.BlobStore, storage.BlobStore) {
+		a := memstore.New()
+		return a, a.Peer()
+	}))
 }

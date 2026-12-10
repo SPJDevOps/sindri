@@ -75,6 +75,11 @@ type Registry struct {
 	backend string
 
 	scanOnPublish bool
+
+	// uploadLease and uploadRenew time the leases of chunked upload requests;
+	// zero is the default (ociupload.go).
+	uploadLease time.Duration
+	uploadRenew time.Duration
 }
 
 // SetScanOnPublish makes every hosted publish of a scannable kind enqueue a

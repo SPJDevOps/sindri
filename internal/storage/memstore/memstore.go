@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"sync"
@@ -22,7 +23,7 @@ import (
 
 // Store keeps blobs in memory.
 type Store struct {
-	mu      sync.RWMutex
+	mu      *sync.RWMutex
 	blobs   map[model.Digest][]byte
 	uploads map[storage.UploadID][]byte
 	// active is when each upload was last written to, for PurgeUploads.
@@ -37,10 +38,19 @@ var (
 // New returns an empty Store.
 func New() *Store {
 	return &Store{
+		mu:      new(sync.RWMutex),
 		blobs:   make(map[model.Digest][]byte),
 		uploads: make(map[storage.UploadID][]byte),
 		active:  make(map[storage.UploadID]time.Time),
 	}
+}
+
+// Peer returns a second Store over the same blobs and uploads, as another
+// replica over one shared backing store would be. Everything but the handle is
+// shared, so an upload suspended on one is resumable on the other.
+func (s *Store) Peer() *Store {
+	cp := *s
+	return &cp
 }
 
 // Len reports how many distinct blobs are stored, which is how a test asserts
@@ -190,13 +200,54 @@ func (s *Store) AbortUpload(_ context.Context, id storage.UploadID) error {
 	return nil
 }
 
-// PurgeUploads discards uploads last written to before olderThan.
-func (s *Store) PurgeUploads(_ context.Context, olderThan time.Time) (int, error) {
+// uploadState is the memstore's UploadState: the length the upload had.
+type uploadState struct {
+	V    int   `json:"v"`
+	Size int64 `json:"size"`
+}
+
+// SuspendUpload records how long the upload is.
+func (s *Store) SuspendUpload(_ context.Context, id storage.UploadID) (storage.UploadState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	staged, ok := s.uploads[id]
+	if !ok {
+		return nil, fmt.Errorf("suspending upload %s: %w", id, storage.ErrUploadNotFound)
+	}
+	state, err := json.Marshal(uploadState{V: 1, Size: int64(len(staged))})
+	if err != nil {
+		return nil, fmt.Errorf("encoding upload state: %w", err)
+	}
+	return state, nil
+}
+
+// ResumeUpload cuts the upload back to the recorded length.
+func (s *Store) ResumeUpload(_ context.Context, id storage.UploadID, state storage.UploadState) error {
+	var st uploadState
+	if err := json.Unmarshal(state, &st); err != nil || st.V != 1 || st.Size < 0 {
+		return fmt.Errorf("resuming upload %s: unreadable state", id)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	staged, ok := s.uploads[id]
+	if !ok {
+		return fmt.Errorf("resuming upload %s: %w", id, storage.ErrUploadNotFound)
+	}
+	if int64(len(staged)) < st.Size {
+		return fmt.Errorf("resuming upload %s: %d bytes staged, state records %d", id, len(staged), st.Size)
+	}
+	s.uploads[id] = staged[:st.Size:st.Size]
+	return nil
+}
+
+// PurgeUploads discards uploads last written to before olderThan, except those
+// live reports as live.
+func (s *Store) PurgeUploads(_ context.Context, olderThan time.Time, live func(storage.UploadID) bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
 	for id, at := range s.active {
-		if at.Before(olderThan) {
+		if at.Before(olderThan) && (live == nil || !live(id)) {
 			delete(s.uploads, id)
 			delete(s.active, id)
 			n++

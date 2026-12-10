@@ -234,23 +234,30 @@ func TestStore_RejectsTheZeroDigestOnEveryReadPath(t *testing.T) {
 	}
 }
 
-func TestResumeUpload_AppendsAcrossCalls(t *testing.T) {
-	store := cas.New(memstore.New())
+func TestSuspendResume_ContinuesOnAnotherStoreWithOneRunningHash(t *testing.T) {
+	blobs := memstore.New()
+	first, second := cas.New(blobs), cas.New(blobs.Peer())
 	payload := []byte("hello chunked world")
 
-	upload, err := store.NewUpload(t.Context())
+	upload, err := first.NewUpload(t.Context())
 	if err != nil {
 		t.Fatalf("NewUpload: %v", err)
 	}
 	id := upload.ID()
-
 	if _, err := upload.Append(t.Context(), bytes.NewReader(payload[:5])); err != nil {
 		t.Fatalf("Append head: %v", err)
 	}
-
-	resumed, err := store.ResumeUpload(id)
+	state, err := upload.Suspend(t.Context())
 	if err != nil {
-		t.Fatalf("ResumeUpload: %v", err)
+		t.Fatalf("Suspend: %v", err)
+	}
+	if _, err := upload.Append(t.Context(), bytes.NewReader(payload[5:])); err == nil {
+		t.Fatal("Append on a suspended upload succeeded")
+	}
+
+	resumed, err := second.Resume(t.Context(), id, state)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
 	}
 	if resumed.Size() != 5 {
 		t.Fatalf("resumed size = %d, want 5", resumed.Size())
@@ -258,7 +265,6 @@ func TestResumeUpload_AppendsAcrossCalls(t *testing.T) {
 	if _, err := resumed.Append(t.Context(), bytes.NewReader(payload[5:])); err != nil {
 		t.Fatalf("Append tail: %v", err)
 	}
-
 	info, err := resumed.Commit(t.Context(), digestOf(payload), int64(len(payload)))
 	if err != nil {
 		t.Fatalf("Commit: %v", err)
@@ -266,15 +272,77 @@ func TestResumeUpload_AppendsAcrossCalls(t *testing.T) {
 	if info.Digest != digestOf(payload) {
 		t.Fatalf("digest = %v, want %v", info.Digest, digestOf(payload))
 	}
-	if _, err := store.ResumeUpload(id); !errors.Is(err, storage.ErrUploadNotFound) {
-		t.Fatalf("ResumeUpload after commit = %v, want ErrUploadNotFound", err)
+	if _, err := second.Resume(t.Context(), id, state); !errors.Is(err, storage.ErrUploadNotFound) {
+		t.Fatalf("Resume after commit = %v, want ErrUploadNotFound", err)
 	}
 }
 
-func TestResumeUpload_UnknownID(t *testing.T) {
+func TestSuspendResume_BytesAfterTheSavedStateDoNotCount(t *testing.T) {
 	store := cas.New(memstore.New())
-	if _, err := store.ResumeUpload(storage.UploadID("0123456789abcdef0123456789abcdef")); !errors.Is(err, storage.ErrUploadNotFound) {
-		t.Fatalf("ResumeUpload unknown = %v, want ErrUploadNotFound", err)
+	upload, err := store.NewUpload(t.Context())
+	if err != nil {
+		t.Fatalf("NewUpload: %v", err)
+	}
+	if _, err := upload.Append(t.Context(), bytes.NewReader([]byte("kept "))); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	saved, err := upload.Suspend(t.Context())
+	if err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+
+	lost, err := store.Resume(t.Context(), upload.ID(), saved)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, err := lost.Append(t.Context(), bytes.NewReader([]byte("from a request that never saved"))); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	again, err := store.Resume(t.Context(), upload.ID(), saved)
+	if err != nil {
+		t.Fatalf("Resume again: %v", err)
+	}
+	if _, err := again.Append(t.Context(), bytes.NewReader([]byte("and more"))); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	want := []byte("kept and more")
+	// The digest is the running hash over the saved state plus what was
+	// appended since; commit succeeding against the digest of exactly the
+	// intended bytes shows the lost request's bytes are gone from both.
+	if _, err := again.Commit(t.Context(), digestOf(want), int64(len(want))); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	rc, err := store.Get(t.Context(), digestOf(want))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	got, _ := io.ReadAll(rc)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("blob = %q, want %q", got, want)
+	}
+}
+
+func TestResume_UnknownID(t *testing.T) {
+	store := cas.New(memstore.New())
+	upload, err := store.NewUpload(t.Context())
+	if err != nil {
+		t.Fatalf("NewUpload: %v", err)
+	}
+	state, err := upload.Suspend(t.Context())
+	if err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	for name, id := range map[string]storage.UploadID{
+		"AnIDNobodyCreated": "0123456789abcdef0123456789abcdef",
+		"AnEmptyID":         "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := store.Resume(t.Context(), id, state); !errors.Is(err, storage.ErrUploadNotFound) {
+				t.Fatalf("Resume = %v, want ErrUploadNotFound", err)
+			}
+		})
 	}
 }
 

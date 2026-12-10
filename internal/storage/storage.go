@@ -73,13 +73,39 @@ type BlobStore interface {
 	// gone is not an error.
 	AbortUpload(ctx context.Context, id UploadID) error
 
+	// SuspendUpload ends this store's working session on an upload and returns
+	// the state another store, or this one in a later request, needs to carry
+	// it on with ResumeUpload. Everything an Append staged is durable in the
+	// backing store when it returns, so a different process can continue the
+	// upload; no handle to it is held here afterwards, and the upload takes no
+	// memory. The caller keeps the state and saves it where every replica can
+	// read it. Suspending an upload that is not open here is
+	// ErrUploadNotFound.
+	SuspendUpload(ctx context.Context, id UploadID) (UploadState, error)
+
+	// ResumeUpload reopens an upload from the state SuspendUpload returned. Bytes
+	// staged after that state was taken, by a request that failed or lost its
+	// place, are discarded: the upload continues from exactly the recorded
+	// length. An upload that no longer exists in the backing store, because it
+	// was committed, aborted or purged, is ErrUploadNotFound.
+	ResumeUpload(ctx context.Context, id UploadID, state UploadState) error
+
 	// PurgeUploads discards every staged upload last written to before
 	// olderThan, including staging state a crashed process left behind, and
-	// reports how many it removed. It never touches committed blobs. A purged
-	// upload behaves as unknown: Append and CommitUpload return
-	// ErrUploadNotFound, and the client starts again.
-	PurgeUploads(ctx context.Context, olderThan time.Time) (int, error)
+	// reports how many it removed. It never touches committed blobs. An upload
+	// for which live returns true is never purged, whatever its age: it is a
+	// session another process still tracks, and a backing store records when an
+	// upload began, not when it was last written to. A nil live reports nothing
+	// as live. A purged upload behaves as unknown: Append, ResumeUpload and
+	// CommitUpload return ErrUploadNotFound, and the client starts again.
+	PurgeUploads(ctx context.Context, olderThan time.Time, live func(UploadID) bool) (int, error)
 }
+
+// UploadState is what a store needs to resume a suspended upload. It is opaque
+// above storage: only the store that produced it reads it, and each backend
+// carries its own version field "v" inside, so that a state saved by an older
+// binary stays readable after an upgrade.
+type UploadState []byte
 
 type sizeHintKey struct{}
 

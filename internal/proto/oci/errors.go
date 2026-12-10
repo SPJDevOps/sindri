@@ -23,6 +23,7 @@ const apiVersion = "registry/2.0"
 const (
 	CodeBlobUnknown         = "BLOB_UNKNOWN"
 	CodeBlobUploadUnknown   = "BLOB_UPLOAD_UNKNOWN"
+	CodeBlobUploadInvalid   = "BLOB_UPLOAD_INVALID"
 	CodeDigestInvalid       = "DIGEST_INVALID"
 	CodeManifestBlobUnknown = "MANIFEST_BLOB_UNKNOWN"
 	CodeManifestInvalid     = "MANIFEST_INVALID"
@@ -79,6 +80,10 @@ func mapRegistryError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, CodeDigestInvalid, err.Error())
 	case errors.Is(err, cas.ErrSizeMismatch):
 		writeError(w, http.StatusBadRequest, CodeSizeInvalid, err.Error())
+	case errors.Is(err, registry.ErrUploadBusy), errors.Is(err, registry.ErrUploadOffset):
+		// Handlers that know the session add its Range (uploadSessionError);
+		// this is the answer for one that does not.
+		writeError(w, http.StatusRequestedRangeNotSatisfiable, CodeBlobUploadInvalid, "upload is busy or the chunk is out of order")
 	case errors.Is(err, storage.ErrUploadNotFound):
 		writeError(w, http.StatusNotFound, CodeBlobUploadUnknown, "blob upload unknown to registry")
 	default:

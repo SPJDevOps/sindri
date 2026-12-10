@@ -34,6 +34,19 @@ const (
 // /api/v1/jobs before the purge job removes it.
 const finishedJobRetention = 30 * 24 * time.Hour
 
+// orphanStagingFloor is the youngest staged state the purge removes without a
+// session row vouching for it. A session's first bytes are staged just before
+// its row is written, and a purge reads the table once, so a day of margin
+// makes that window irrelevant.
+const orphanStagingFloor = 24 * time.Hour
+
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
 // handlers are the jobs this binary knows how to run.
 func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 	h := map[string]worker.Handler{
@@ -52,7 +65,22 @@ func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 			return json.Marshal(res)
 		},
 		jobPurgeUploads: func(ctx context.Context, _ queue.Job) (json.RawMessage, error) {
-			uploads, err := a.blobs.PurgeUploads(ctx, time.Now().Add(-cfg.Retention.UploadMaxIdle.Duration()))
+			// In this order: sessions that expired are gone from the table before
+			// it is read, and what is purged is judged against the table as it
+			// stands, so nothing a session still owns is touched.
+			cutoff := time.Now().Add(-cfg.Retention.UploadMaxIdle.Duration())
+			sessions, err := a.reg.ExpireUploadSessions(ctx, cutoff)
+			if err != nil {
+				return nil, fmt.Errorf("expiring idle upload sessions: %w", err)
+			}
+			live, err := a.reg.LiveUploadIDs(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// A backing store dates an upload by when it began, so a session
+			// opened between the snapshot above and the purge looks old only if
+			// it is old: the purge never goes closer than a day.
+			uploads, err := a.blobs.PurgeUploads(ctx, earlier(cutoff, time.Now().Add(-orphanStagingFloor)), live)
 			if err != nil {
 				return nil, fmt.Errorf("purging staged uploads: %w", err)
 			}
@@ -71,7 +99,7 @@ func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 			if err != nil {
 				return nil, err
 			}
-			return json.Marshal(map[string]int64{"uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging})
+			return json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging})
 		},
 		jobRotateHFKey: func(ctx context.Context, _ queue.Job) (json.RawMessage, error) {
 			rot, err := a.reg.RotateHFSigningKey(ctx, false, registry.HFKeyRotateAfter)
@@ -114,16 +142,13 @@ func schedules(cfg config.Worker, scanning config.Scanning) []worker.Schedule {
 }
 
 // startBackground starts the work that runs beside the HTTP server: the
-// worker, when the configuration enables it, and the expiry of idle upload
-// sessions held in this process's memory, which always runs because only this
-// process can reach them (ADR 20). stop cancels both and waits for them, and
-// must run before the database pool closes: a worker stopping mid-job hands
-// the job back through the database.
+// worker, when the configuration enables it. Upload sessions are rows, so their
+// expiry is a job like any other (ADR 20, ADR 39). stop cancels the worker and
+// waits for it, and must run before the database pool closes: a worker
+// stopping mid-job hands the job back through the database.
 func (a *app) startBackground(parent context.Context, cfg *config.Config, bo buildOptions) (stop func()) {
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
-
-	wg.Go(func() { a.expireUploads(ctx, cfg.Worker.Retention.UploadMaxIdle.Duration()) })
 
 	if cfg.Worker.Enabled {
 		if cfg.Worker.GC.Grace.Duration() < time.Hour {
@@ -215,24 +240,6 @@ func workerLanes(opts worker.Options) []worker.Options {
 		lanes[0].Owner = opts.Owner
 	}
 	return lanes
-}
-
-// expireUploads aborts upload sessions idle longer than maxIdle, checking a
-// few times per allowance so an abandoned session is gone soon after it
-// qualifies.
-func (a *app) expireUploads(ctx context.Context, maxIdle time.Duration) {
-	t := time.NewTicker(min(max(maxIdle/4, time.Second), 15*time.Minute))
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		if n := a.cas.ExpireIdle(ctx, time.Now().Add(-maxIdle)); n > 0 {
-			a.logger.InfoContext(ctx, "expired idle upload sessions", "sessions", n)
-		}
-	}
 }
 
 // workerOwner names this worker on the leases it holds: the host and process
