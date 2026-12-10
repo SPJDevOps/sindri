@@ -21,7 +21,8 @@
 #   4. Start a chunked push, restart every API pod with a rolling restart while
 #      sending chunks, then finish it. No request may fail.
 #   5. The instances table lists three api and one worker process, all with one
-#      configuration hash.
+#      configuration hash. The System page shows them, and a UI asset (also under
+#      another version's URL) is served by every replica.
 #   6. With the worker scaled to zero, a garbage collection job stays queued
 #      (the API pods run no worker); with one worker pod, it succeeds.
 #
@@ -324,6 +325,28 @@ done
 test "${modes}" = $'api|3\nworker|1' || fail "live instances by mode: ${modes}"
 hashes="$(psql "SELECT count(DISTINCT config_hash) FROM instances WHERE ${live}")"
 test "${hashes}" = 1 || fail "the live instances have ${hashes} configuration hashes, want 1"
+
+echo "== the UI: the System page and its assets, through the Ingress, on every replica"
+# A bearer token is admitted by the UI's guard, so no sign-in is needed. Six
+# requests rotate over the three API pods.
+for _ in $(seq 1 6); do
+  page="$(api "https://${INGRESS_HOST}/ui/system")"
+  grep -q '<h2 class="section-title">Instances</h2>' <<<"${page}" || fail "the System page has no Instances table"
+  grep -q 'worker' <<<"${page}" || fail "the System page lists no worker instance"
+done
+home="$(api "https://${INGRESS_HOST}/ui/")"
+href="$(sed -n 's/.*<link rel="stylesheet" href="\([^"]*\)".*/\1/p' <<<"${home}" | head -1)"
+test -n "${href}" || fail "the UI page links no stylesheet"
+for _ in $(seq 1 6); do
+  code="$(api -o /dev/null -w '%{http_code}' "https://${INGRESS_HOST}${href}")"
+  test "${code}" = 200 || fail "${href} answered ${code}"
+done
+# An asset URL from a replica of another version still gets the current bytes,
+# uncached, so a page mid-rollout is not left unstyled.
+other="$(sed -E 's#/static/[^/]+/#/static/0000000000/#' <<<"${href}")"
+out="$(api -D - -o /dev/null "https://${INGRESS_HOST}${other}" | tr -d '\r')"
+grep -q '^HTTP/[0-9.]* 200' <<<"${out}" || fail "${other} did not answer 200: ${out}"
+grep -qi '^cache-control: no-store' <<<"${out}" || fail "${other} is cacheable: ${out}"
 
 echo "== the worker-only pod drains the queue, and the API pods do not"
 kubectl -n sindri scale deployment/sindri-worker --replicas=0 >/dev/null

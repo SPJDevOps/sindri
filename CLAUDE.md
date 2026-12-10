@@ -158,6 +158,11 @@ This is a registry. Supply-chain security is the product, so these are not style
   `Reserver` touches `blobs.last_seen_at` before bytes are written or a dedup check relies
   on them. A new write path that bypasses it races the garbage collector and loses data
   (ADR 19). Delete bytes only in `internal/gc`.
+- **Per-process state is cache only.** Anything a second replica must see goes to
+  Postgres: upload sessions live in `upload_sessions`, running processes in `instances`,
+  the job queue in `jobs`. Browser sign-in state lives in cookies, never in a replica.
+  A new field on a struct that holds request state across requests is a bug until proven
+  a cache (ADR 39).
 - Protocol adapters translate errors to their own specified shapes at the edge. An OCI
   client needs the OCI error body; a generic JSON error breaks real clients.
 - Migrations apply on startup and must be backward compatible for one version, so a
@@ -176,6 +181,7 @@ make reference         # regenerate docs/configuration.md's server tables from i
 make ui-seed           # seed the make-up database with 500 repos, 50,000 packages
 make up / make down    # local Postgres, MinIO, and Dex
 make run               # build and serve against them, UI sign-in included
+make ha-gate           # three API pods and a worker on kind (needs Docker, kind, helm)
 make ci                # what CI runs
 make tools             # install golangci-lint v2, sqlc, goreleaser, mdbook, lychee
 ```

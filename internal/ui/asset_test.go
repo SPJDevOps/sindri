@@ -34,7 +34,7 @@ func TestAsset_OtherVersionServesCurrentBytesUncached(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			assetRouter().ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			assetRouter().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil))
 			if w.Code != tc.status {
 				t.Fatalf("status %d, want %d", w.Code, tc.status)
 			}
@@ -54,7 +54,7 @@ func TestAsset_OtherVersionServesCurrentBytesUncached(t *testing.T) {
 func TestAsset_OtherVersionBytesEqualCurrentBytes(t *testing.T) {
 	get := func(path string) string {
 		w := httptest.NewRecorder()
-		assetRouter().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		assetRouter().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
 		return w.Body.String()
 	}
 	if get("/static/"+web.Version+"/sindri.css") != get("/static/0000000000/sindri.css") {

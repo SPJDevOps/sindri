@@ -843,7 +843,7 @@ publish is scanned, and promotion is refused above a severity.
 | 16, Dec 2 (closed early) | Tidy-up and signature verification ✅ | SIN-42, 56, 65, 74, 76, 120, 121, 122 | v1.9.0 ✅ |
 | 17, Dec 3–6 (closed early) | M15 Hugging Face ✅ | SIN-129, 47, 130, 131, 132, 111, 137; 139, 142 | v1.10.0, v1.10.1 ✅ |
 | 18, Dec 8 (closed early) | M15 Xet upload ✅ | SIN-136; 143 follow-up | v1.11.0 ✅ |
-| 19, Dec 29–Jan 4 | M13 high availability | SIN-71, 133, 134, 113 | v1.12.0 |
+| 19, Dec 10–27 | M13 high availability ✅ | SIN-71, 133, 134, 113 (UI for replicas); SIN-148 split out | v1.12.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
 week. Sprint 7 closed early on Nov 6, so Sprint 8 started on Nov 9 and Sprints 9 and 10
@@ -1762,6 +1762,34 @@ the last review land with this roadmap update: a test that now names the truncat
 refusal, and ADR 37's reason for the one-frame rule. Follow-up: SIN-143, `list_repo_commits`
 answers 404.
 
+### v1.12.0 — High availability ✅
+
+**Goal.** M13: several API replicas behind a load balancer with no sticky sessions, and a
+worker that scales apart from them. Four stacked PRs in Sprint 19 (Dec 10–27, started
+early); this record lands with the last. It ships in v1.12.0.
+
+- #126, SIN-71: upload sessions are rows in Postgres and staged bytes live in the bucket, so
+  each request of a chunked push may reach a different replica (ADR 39).
+- #127, SIN-133: `serve --api-only` and `serve --worker-only`, and the `instances` table,
+  one heartbeat row per process with its mode, version and configuration hash.
+- #128, SIN-134: the chart runs several API replicas and a worker Deployment on S3, with a
+  PodDisruptionBudget and a graceful drain.
+- SIN-113, UI for replicas (this PR): the System page lists the instances with the jobs they
+  hold and warns on mixed versions and on configuration drift. `sindri_instances` and
+  `sindri_instances_mismatched` expose the same on `/metrics`, with an alert. An asset URL
+  under another version now gets the current bytes with `no-store` instead of a 404, so a
+  page from an old pod keeps its styling during a rollout. The htmx fragments are plain
+  server-rendered HTML with no state, so a fragment from a newer replica is safe in an
+  older page. `TestHA_UISignInAndPagesAcrossReplicas` signs in across three replicas, and
+  `scripts/ha-gate.sh` fetches the System page and an asset on every pod.
+
+SIN-113's second half, the admission decisions view, is SIN-148, "UI for admission decisions
+(M14)": unscheduled, and it follows SIN-40.
+
+**Gate.** `scripts/ha-gate.sh` (`make ha-gate`): a chunked push through the Ingress across
+three API pods, a push that outlives a rolling restart, and a worker-only pod draining the
+queue.
+
 ---
 
 ### Later
@@ -1786,8 +1814,8 @@ announcement. Sprint 17 started early on Dec 3. ADR 37's client spike found that
 downloads and LFS upload (with `HF_HUB_DISABLE_XET=1`), and Xet upload, about three weeks
 of work, shipped as v1.11.0 in Sprint 18 (planned for Dec 8–28, closed early on Dec 8,
 SIN-136), before
-high availability, which moves to Sprint 19 (Dec 29–Jan 4) as v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
-admission webhook (SIN-40) follows M13.
+high availability, which moves to Sprint 19 (Dec 10–27, started early) as v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
+admission webhook (SIN-40) follows M13, and its UI view is SIN-148.
 
 **M15, Hugging Face as the fourth protocol.** Shipped in v1.10.0, with Xet upload in v1.11.0 (SIN-136); the epic SIN-127 is closed. Committed on 2026-11-16: the Hub download
 protocol for models and datasets behind `HF_ENDPOINT`, hosted, proxy, and virtual, proxying
@@ -1798,7 +1826,7 @@ plus a small additive migration for its protocol and subject kind, as npm needed
 Watch out for file size: a model is many gigabytes, so uploads, the proxy cache, and garbage
 collection get their first real test at that scale.
 
-**M13, high availability.** Shared upload sessions, several replicas (SIN-71), and the split
+**M13, high availability ✅.** Built in Sprint 19 and shipping in v1.12.0 (see its record above). Shared upload sessions, several replicas (SIN-71), and the split
 `--api-only` and `--worker-only` modes the pitch promises; the queue table was built for
 this (ADR 20), so the work is moving upload sessions out of process memory and adding the
 two flags. This was first until 2026-12-02 because "grows with you" is the claim no competitor makes, and
@@ -1859,7 +1887,7 @@ shared look, UX, and size targets, and each ticket gets a milestone when it is p
   (SIN-107), resolution explainer (SIN-108), compare (SIN-109).
 - **With a milestone above:** referrers and signature state with SIN-37 and M14 (SIN-110),
   protocol presenters before M15 (SIN-111), webhook deliveries with notifications in
-  Sprint 14 (SIN-112), replicas and admission decisions with M13 and M14 (SIN-113),
+  Sprint 14 (SIN-112), replicas with M13 (SIN-113, shipped in v1.12.0) and admission decisions with M14 (SIN-148, which follows SIN-40),
   printable report and waivers when those are scheduled (SIN-114, ADR 33).
 - **One decision, after M12:** whether the browser may ever promote, revoke, or re-scan
   (SIN-115). Until that ADR exists, the gap below stands.

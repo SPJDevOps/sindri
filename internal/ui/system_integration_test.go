@@ -211,9 +211,12 @@ VALUES ('gc', 'running', 'test', 'node-b/1/bbbbbbbb-scan', now())`); err != nil 
 			t.Errorf("the System page lacks %q", want)
 		}
 	}
-	// The job sits under node-b's row, not node-a's.
-	if a, b, j := strings.Index(r.body, "node-a/1/"), strings.Index(r.body, "node-b/1/"), strings.Index(r.body, "Running job"); !(b < j && (a > j || a < b)) || strings.Index(r.body[b:], "node-c/1/") < strings.Index(r.body[b:], "Running job") {
-		t.Errorf("the running job is not under node-b (a=%d b=%d job=%d)", a, b, j)
+	// The job sits under node-b's row: after it, before the next instance.
+	b := strings.Index(r.body, "node-b/1/")
+	j := strings.Index(r.body, "Running job")
+	next := strings.Index(r.body[b+1:], "node-c/1/") + b + 1
+	if b < 0 || j < b || j > next {
+		t.Errorf("the running job is not under node-b (b=%d job=%d next=%d)", b, j, next)
 	}
 	for _, user := range []string{"alice", "bob", ""} {
 		if r := e.get(user, "/ui/system"); r.status != http.StatusNotFound {
