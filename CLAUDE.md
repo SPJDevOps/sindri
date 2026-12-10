@@ -181,7 +181,7 @@ make reference         # regenerate docs/configuration.md's server tables from i
 make ui-seed           # seed the make-up database with 500 repos, 50,000 packages
 make up / make down    # local Postgres, MinIO, and Dex
 make run               # build and serve against them, UI sign-in included
-make ha-gate           # three API pods and a worker on kind (needs Docker, kind, helm)
+make ha-gate           # three API pods and a worker on kind (needs Docker, kind, kubectl, helm)
 make ci                # what CI runs
 make tools             # install golangci-lint v2, sqlc, goreleaser, mdbook, lychee
 ```

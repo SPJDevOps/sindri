@@ -326,9 +326,16 @@ test "${modes}" = $'api|3\nworker|1' || fail "live instances by mode: ${modes}"
 hashes="$(psql "SELECT count(DISTINCT config_hash) FROM instances WHERE ${live}")"
 test "${hashes}" = 1 || fail "the live instances have ${hashes} configuration hashes, want 1"
 
-echo "== the UI: the System page and its assets, through the Ingress, on every replica"
-# A bearer token is admitted by the UI's guard, so no sign-in is needed. Six
-# requests rotate over the three API pods.
+echo "== the UI: the System page and its assets, through the Ingress, across the replicas"
+# ui_requests POD: UI requests the pod has answered, from its own /metrics.
+ui_requests() {
+  kubectl get --raw "/api/v1/namespaces/sindri/pods/$1:8080/proxy/metrics" \
+    | awk '/^sindri_http_requests_total\{/ && /route="\/ui/ {n += $NF} END {printf "%d", n}'
+}
+mkdir -p "${WORK}/ui-counts"
+for pod in $(api_pods); do ui_requests "${pod}" > "${WORK}/ui-counts/${pod}"; done
+# A bearer token is admitted by the UI's guard, so no sign-in is needed. Twelve
+# page and asset requests go through the Ingress, which picks a pod for each.
 for _ in $(seq 1 6); do
   page="$(api "https://${INGRESS_HOST}/ui/system")"
   grep -q '<h2 class="section-title">Instances</h2>' <<<"${page}" || fail "the System page has no Instances table"
@@ -347,6 +354,13 @@ other="$(sed -E 's#/static/[^/]+/#/static/0000000000/#' <<<"${href}")"
 out="$(api -D - -o /dev/null "https://${INGRESS_HOST}${other}" | tr -d '\r')"
 grep -q '^HTTP/[0-9.]* 200' <<<"${out}" || fail "${other} did not answer 200: ${out}"
 grep -qi '^cache-control: no-store' <<<"${out}" || fail "${other} is cacheable: ${out}"
+ui_reached=0
+for pod in $(api_pods); do
+  n=$(($(ui_requests "${pod}") - $(cat "${WORK}/ui-counts/${pod}" 2>/dev/null || echo 0)))
+  echo "   ${pod}: ${n} UI requests"
+  [ "${n}" -gt 0 ] && ui_reached=$((ui_reached + 1))
+done
+[ "${ui_reached}" -ge 2 ] || fail "the UI requests reached ${ui_reached} replica(s); the Ingress did not spread them"
 
 echo "== the worker-only pod drains the queue, and the API pods do not"
 kubectl -n sindri scale deployment/sindri-worker --replicas=0 >/dev/null
