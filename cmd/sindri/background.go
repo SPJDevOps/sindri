@@ -35,6 +35,9 @@ const (
 // /api/v1/jobs before the purge job removes it.
 const finishedJobRetention = 30 * 24 * time.Hour
 
+// instanceRetention is how long an instance row survives without a heartbeat.
+const instanceRetention = 7 * 24 * time.Hour
+
 // orphanStagingFloor is the youngest staged state the purge removes without a
 // session row vouching for it. A session's first bytes are staged just before
 // its row is written, and a purge reads the table once, so a day of margin
@@ -104,12 +107,18 @@ func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 			if err != nil {
 				return nil, errors.Join(append(failures, err)...)
 			}
+			// A row of a process that stopped long ago, or died without a
+			// clean stop, is only history by now.
+			instances, err := a.db.Queries().DeleteInstancesNotSeenSince(ctx, time.Now().Add(-instanceRetention))
+			if err != nil {
+				failures = append(failures, fmt.Errorf("deleting stale instances: %w", err))
+			}
 			// Rows only; the collector reclaims what no other root reaches.
 			staging, err := a.reg.PurgeExpiredHFStaging(ctx)
 			if err != nil {
 				return nil, errors.Join(append(failures, err)...)
 			}
-			res, err := json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging})
+			res, err := json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging, "instances": instances})
 			if err != nil {
 				return nil, err
 			}
@@ -164,7 +173,7 @@ func (a *app) startBackground(parent context.Context, cfg *config.Config, bo bui
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
 
-	if cfg.Worker.Enabled {
+	if effectiveWorker(cfg, bo.Mode) {
 		if cfg.Worker.GC.Grace.Duration() < time.Hour {
 			a.logger.WarnContext(ctx, "worker.gc.grace is under an hour; a push slower than the grace period can lose a layer the moment it is uploaded",
 				"grace", cfg.Worker.GC.Grace.String())
@@ -176,7 +185,7 @@ func (a *app) startBackground(parent context.Context, cfg *config.Config, bo bui
 		opts := worker.Options{
 			Queue:     a.queue,
 			Handlers:  handlers,
-			Owner:     workerOwner(),
+			Owner:     a.instanceID,
 			Poll:      bo.WorkerPoll,
 			Backoff:   bo.WorkerBackoff,
 			Schedules: schedules(cfg.Worker, cfg.Scanning),
@@ -190,7 +199,8 @@ func (a *app) startBackground(parent context.Context, cfg *config.Config, bo bui
 			})
 		}
 	} else {
-		a.logger.InfoContext(ctx, "worker disabled; queued jobs wait for a worker elsewhere")
+		a.logger.InfoContext(ctx, "worker not running in this process; queued jobs wait for a worker elsewhere",
+			"mode", bo.Mode.String(), "worker_enabled", cfg.Worker.Enabled)
 	}
 
 	return func() {
@@ -256,10 +266,11 @@ func workerLanes(opts worker.Options) []worker.Options {
 	return lanes
 }
 
-// workerOwner names this worker on the leases it holds: the host and process
-// for an operator reading the jobs table, and a random suffix so that two
-// workers can never share a name.
-func workerOwner() string {
+// instanceID names this process: in the instances table, and as the prefix of
+// the lease owner of each worker lane, so a job's owner can be matched to its
+// instance. It carries the host and process for an operator reading the jobs
+// table, and a random suffix so that two processes can never share a name.
+func instanceID() string {
 	host, err := os.Hostname()
 	if err != nil {
 		host = "unknown"

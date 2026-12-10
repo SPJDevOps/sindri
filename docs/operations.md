@@ -229,6 +229,69 @@ groups:
 ```
 <!-- /ops:alerts -->
 
+## Serve modes
+
+By default one `sindri serve` process serves HTTP and runs the background worker. To scale
+them apart, for example API replicas behind a Service plus a separate worker Deployment,
+choose a mode per process with a flag. The mode is a flag and not a configuration key,
+because the configuration file is shared by every replica while the mode belongs to one
+process.
+
+| Flag | What the process does |
+|---|---|
+| none | Serves HTTP and runs the worker lanes (the default). |
+| `--api-only` | Serves HTTP and runs no worker lanes and no scanner, even when `worker.enabled` is true. |
+| `--worker-only` | Drains the job queue and serves only `/healthz`, `/readyz` and `/metrics`. |
+
+`--api-only` and `--worker-only` exclude each other. `--worker-only` with
+`worker.enabled: false` refuses to start. Every mode applies the embedded migrations on
+startup.
+
+A worker-only process serves no protocol: `/v2`, `/api/v1`, `/pypi`, `/npm`,
+`/huggingface` and the UI answer 404. It does not reconcile the configuration file, at
+start or on SIGHUP; the API replicas do that. On SIGHUP it still reloads credentials and
+notifications. API-only processes still enqueue scan jobs when scanning is enabled.
+
+**At least one worker is required.** Jobs wait in the queue table while no process runs a
+worker. A process runs one when it is started without a flag (or with `--worker-only`) and
+`worker.enabled` is true. If no process does, for example because every one runs
+`--api-only`, then idle upload sessions and their staged bytes are never expired (that is the `purge_uploads` job), and
+garbage collection, retention, scans, re-scans and webhook deliveries all wait too.
+Running at least one worker is not optional.
+
+**The `instances` table.** Every process, in every mode, upserts one row every 15 seconds:
+an id (host, process id and a random suffix, which prefixes its `jobs.lease_owner`), host,
+mode, version, `config_hash`, `started_at` and `last_seen_at`. A clean stop sets
+`stopped_at`. `config_hash` is an HMAC-SHA256 over the configuration the process
+runs, with secrets resolved, so replicas that differ show different hashes. It is keyed
+with a random per-deployment key kept in the `fingerprint_key` table, so the hash cannot
+be used to guess a weak secret offline. A relative `storage.path` is hashed as written, so
+mounting the file at another directory is not drift. The `purge_uploads` job deletes rows
+not seen for 7 days.
+
+The hash covers only what each process loads from its own `sindri.yaml`: the server
+sections, plus `repos:` and `lifecycle:` when they are declared there, hashed as the
+expanded long form so the short and long spellings hash equal. Manifests applied with
+`sindri apply` are reconciled once into Postgres and shared by every replica, so they
+cannot drift between replicas and are not part of the hash; in such setups it covers the
+server sections only. To compare manifests against the server, use `sindri diff`, which
+exits 1 on drift.
+
+The hash describes what is applied, not what the file says. A SIGHUP reload applies
+credentials, notifications, `auth.admins` and the repository and lifecycle declarations,
+and recomputes the hash. Every other section (`listen`, `publicUrl`, `storage`,
+`database`, `log`, `ui`, `worker`, `scanning`, `signatures` and the rest of `auth`) takes
+effect only on restart: a reload logs a warning naming it on every SIGHUP and leaves the
+hash alone until the process restarts. A secret written as `${VAR}` comes from the
+process environment, which a reload cannot change, so a rotated Secret shows as drift
+until the pod restarts (a Deployment rollout). Literal values in a mounted file change on
+SIGHUP only in the reloadable sections. A worker-only process reconciles nothing, but its
+hash still follows the declarations, so API and worker replicas stay comparable.
+
+```sql
+SELECT id, mode, version, config_hash, last_seen_at, stopped_at FROM instances ORDER BY started_at;
+```
+
 ## Sizing
 
 No load test has been published yet, so these say what grows rather than giving numbers.

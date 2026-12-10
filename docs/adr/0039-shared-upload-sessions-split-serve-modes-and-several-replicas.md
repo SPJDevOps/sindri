@@ -52,7 +52,19 @@ safe on a cluster.
 - **S3 only is supported for several replicas.** Sessions are in the database on
   every backend, but the filesystem backend shares one mutable file per upload,
   so it is not a multi-replica backend.
-- **Split serve modes are a flag**, not configuration (PR 2 of this milestone).
+- **Split serve modes are a flag**, not configuration: `serve --api-only` and
+  `serve --worker-only` (SIN-133). The mode is per process while the config file is
+  shared by every replica, so a key in the file would be the wrong place for it.
+  Each process records itself in an `instances` table (migration 00029) with a
+  heartbeat, its mode, version, and a fingerprint of its loaded configuration, so
+  drift between replicas is visible. Its id prefixes the job lease owners. The
+  fingerprint is an HMAC-SHA256 keyed by a random per-deployment key in the
+  database (`fingerprint_key`, written once with `ON CONFLICT DO NOTHING` and read
+  back), so a hash an admin page shows cannot be used to guess a weak secret offline.
+  It covers only what the process loads from its own `sindri.yaml` (manifests
+  applied with `sindri apply` live in Postgres, shared by all replicas; `sindri diff`
+  compares those). It covers what a reload applied, not the file: restart-only sections keep their
+  booted values until a restart.
 
 ## Rejected
 

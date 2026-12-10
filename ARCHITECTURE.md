@@ -821,11 +821,15 @@ while the code still enforces it.
 ## 9. Operations
 
 **Modes.** One binary. `sindri serve` runs everything in one process, which is the Compose
-story. `--api-only` and `--worker-only` split the same binary for Kubernetes and are
-post-v1, but no v1 design may assume that API and worker share a process. Background work
-goes through a queue table from the start.
+story. `--api-only` and `--worker-only` split the same binary for Kubernetes: API replicas
+serve HTTP and run no worker, and a worker-only process drains the queue and serves only
+`/healthz`, `/readyz` and `/metrics`. No design may assume that API and worker share a
+process. Background work goes through a queue table from the start. Every process records
+itself in the `instances` table (mode, version, a fingerprint of its configuration) with a
+heartbeat.
 
-**Worker.** `serve` runs a worker unless `worker: false`. It runs garbage
+**Worker.** `serve` runs a worker unless `worker: false` or `--api-only`, which overrides
+`worker.enabled`; `--worker-only` requires it. It runs garbage
 collection when one is requested, or on `worker.gc.interval` when that is set;
 it is off by default. Every `worker.retention.interval` it evicts stale proxy
 cache entries and purges abandoned uploads, expiring idle upload sessions first.

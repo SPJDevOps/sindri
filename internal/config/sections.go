@@ -584,7 +584,9 @@ func validRefName(name string) bool {
 type Worker struct {
 	// Run a worker inside `serve`. With it off, the server still enqueues
 	// work, such as `sindri gc`, for a worker elsewhere to claim. An absent
-	// `enabled` in the mapping means `true`.
+	// `enabled` in the mapping means `true`. `serve --api-only` overrides it
+	// for that process, and `serve --worker-only` refuses to start when it is
+	// off.
 	Enabled   bool            `yaml:"enabled"`
 	GC        WorkerGC        `yaml:"gc"`
 	Retention WorkerRetention `yaml:"retention"`

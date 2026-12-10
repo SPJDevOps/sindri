@@ -225,7 +225,7 @@ Short form: `worker: true` is the same as `worker: {enabled: true}`.
 
 | Key | Type | Meaning | Default |
 |---|---|---|---|
-| `enabled` | boolean | Run a worker inside `serve`. With it off, the server still enqueues work, such as `sindri gc`, for a worker elsewhere to claim. An absent `enabled` in the mapping means `true`. | `true` |
+| `enabled` | boolean | Run a worker inside `serve`. With it off, the server still enqueues work, such as `sindri gc`, for a worker elsewhere to claim. An absent `enabled` in the mapping means `true`. `serve --api-only` overrides it for that process, and `serve --worker-only` refuses to start when it is off. | `true` |
 | `gc.interval` | duration | How often to schedule garbage collection. Unset never schedules it: "untagged and unpromoted is garbage" is a policy to adopt after a dry run, not one to inherit by upgrading. `sindri gc` works either way. | unset |
 | `gc.grace` | duration | Blobs seen more recently than this are kept, whatever references them. | `24h` |
 | `retention.interval` | duration | How often the cleanup jobs run. | `1h` |

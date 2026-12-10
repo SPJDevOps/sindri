@@ -153,7 +153,7 @@ This is a registry. Supply-chain security is the product, so these are not style
 ## Operational rules
 
 - Background work goes through a **queue table**, even while the worker runs in the same
-  process. That is what keeps the post-v1 split serve modes a config change (ADR 20).
+  process. That is what keeps the split serve modes (`serve --api-only` / `--worker-only`, a flag, not config) honest (ADR 20, ADR 39).
 - **Record write intent before touching bytes.** Every write goes through `cas`, whose
   `Reserver` touches `blobs.last_seen_at` before bytes are written or a dedup check relies
   on them. A new write path that bypasses it races the garbage collector and loses data

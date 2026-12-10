@@ -61,6 +61,11 @@ type File struct {
 	YankedBy       pgtype.Text        `json:"yanked_by"`
 }
 
+type FingerprintKey struct {
+	Singleton bool   `json:"singleton"`
+	Key       []byte `json:"key"`
+}
+
 type HfPlacedBlob struct {
 	RepoID uuid.UUID `json:"repo_id"`
 	Digest string    `json:"digest"`
@@ -173,6 +178,17 @@ type HfXorbRange struct {
 	BlobDigest string    `json:"blob_digest"`
 	FileOffset int64     `json:"file_offset"`
 	CreatedAt  time.Time `json:"created_at"`
+}
+
+type Instance struct {
+	ID         string             `json:"id"`
+	Host       string             `json:"host"`
+	Mode       string             `json:"mode"`
+	Version    string             `json:"version"`
+	ConfigHash string             `json:"config_hash"`
+	StartedAt  time.Time          `json:"started_at"`
+	LastSeenAt time.Time          `json:"last_seen_at"`
+	StoppedAt  pgtype.Timestamptz `json:"stopped_at"`
 }
 
 type Job struct {
