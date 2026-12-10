@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -64,6 +65,15 @@ type app struct {
 	notifier       *notify.Notifier
 	deliverer      *notify.Deliverer
 	webhookMetrics *webhookMetrics
+
+	// mode is which halves of the server this process runs.
+	mode serveMode
+	// instanceID names this process in the instances table and, as a prefix,
+	// on the job leases its worker lanes hold.
+	instanceID string
+	// configHash is config.Fingerprint of the running configuration, which the
+	// heartbeat reports; a reload replaces it.
+	configHash atomic.Pointer[string]
 }
 
 // buildOptions carries what differs between `serve` and a test.
@@ -86,6 +96,11 @@ type buildOptions struct {
 	// WebhookClient sends webhook deliveries; tests pass the receiver's.
 	// Redirects are never followed whatever it says.
 	WebhookClient *http.Client
+	// Mode selects which halves of the server run; the zero value runs both.
+	Mode serveMode
+	// HeartbeatEvery overrides how often the instances row is refreshed; tests
+	// shorten it.
+	HeartbeatEvery time.Duration
 }
 
 // build migrates the database and wires every component. close finishes the pending upstream failure records, then releases
@@ -155,7 +170,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		// Jobs are enqueued whenever scanning is on, so a worker elsewhere (or
 		// started later) can run them. Only a process that runs the worker
 		// builds the scanner and prepares its cache directory.
-		if cfg.Worker.Enabled {
+		if effectiveWorker(cfg, bo.Mode) {
 			scanner, scanMx, err = buildScanner(ctx, cfg.Scanning, logger, casStore, database.Queries(), evidence.New(database, casStore, string(cfg.Storage.Backend)), metricsReg)
 			if err != nil {
 				database.Close()
@@ -288,7 +303,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		approvedFindings = approvedFindingCounts(database.Queries())
 	}
 
-	srv, err := server.New(server.Options{
+	serverOpts := server.Options{
 		Address:           cfg.Listen.Address,
 		ReadHeaderTimeout: cfg.Listen.ReadHeaderTimeout.Duration(),
 		ShutdownTimeout:   cfg.Listen.ShutdownTimeout.Duration(),
@@ -307,13 +322,27 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		QueueCounts: jobs.Counts,
 		// Nil with scanning off, so the gauge has no series then.
 		ApprovedFindings: approvedFindings,
-	})
+	}
+	if bo.Mode == serveWorker {
+		// A worker-only process serves no protocol: only the operational
+		// routes server.New always mounts remain, which need no
+		// authorization and expose no repository data.
+		serverOpts.API, serverOpts.OCI, serverOpts.PyPI = nil, nil, nil
+		serverOpts.NPM, serverOpts.HuggingFace, serverOpts.Auth, serverOpts.UI = nil, nil, nil, nil
+	}
+	srv, err := server.New(serverOpts)
 	if err != nil {
 		database.Close()
 		return nil, nil, err
 	}
 
-	return &app{
+	fingerprint, err := config.Fingerprint(cfg)
+	if err != nil {
+		database.Close()
+		return nil, nil, fmt.Errorf("fingerprinting the configuration: %w", err)
+	}
+
+	a := &app{
 		logger:      logger,
 		db:          database,
 		reg:         reg,
@@ -331,7 +360,12 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		notifier:       notifier,
 		deliverer:      deliverer,
 		webhookMetrics: webhookMx,
-	}, func() {
+
+		mode:       bo.Mode,
+		instanceID: instanceID(),
+	}
+	a.configHash.Store(&fingerprint)
+	return a, func() {
 		// After the server stopped (serve returned) and before the pool closes:
 		// the last upstream failure records are written through it.
 		remoteClient.Shutdown()

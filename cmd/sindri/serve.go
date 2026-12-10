@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 
 func newServeCmd() *cobra.Command {
 	var configPath string
+	var apiOnly, workerOnly bool
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -30,25 +32,86 @@ Reads one configuration file (sindri.yaml by default, or --config), applies
 embedded database migrations, opens the configured blob store, and serves
 /healthz, /readyz, /metrics, /api/v1, /v2, /pypi, /npm, and /huggingface until SIGTERM or SIGINT.
 
+By default one process does both the HTTP serving and the background work. To
+scale them apart, run replicas with --api-only (HTTP, no worker lanes, no
+scanner) and at least one process with --worker-only (drains the job queue and
+serves only /healthz, /readyz and /metrics; it does not reconcile the
+configuration file). --worker-only needs worker.enabled to be true, and
+--api-only overrides it. Queued jobs, upload expiry, gc, retention and scans
+wait while no worker runs.
+
 When the file declares repos: or lifecycle:, the database is reconciled onto
 them before the server listens, and again on SIGHUP. Nothing is deleted by a
 reconcile from the file; a repository removed from it is reported as orphaned.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runServe(cmd.Context(), configPath)
+			mode := serveBoth
+			switch {
+			case apiOnly:
+				mode = serveAPI
+			case workerOnly:
+				mode = serveWorker
+			}
+			return runServe(cmd.Context(), configPath, mode)
 		},
 	}
 
 	cmd.Flags().StringVar(&configPath, "config", "",
 		"path to sindri.yaml (default: sindri.yaml when present, else built-in defaults)")
+	cmd.Flags().BoolVar(&apiOnly, "api-only", false,
+		"serve HTTP and run no worker (queued jobs wait for a --worker-only process)")
+	cmd.Flags().BoolVar(&workerOnly, "worker-only", false,
+		"drain the job queue and serve only /healthz, /readyz and /metrics")
+	cmd.MarkFlagsMutuallyExclusive("api-only", "worker-only")
 
 	return cmd
 }
 
-func runServe(parent context.Context, explicitConfig string) error {
+// serveMode is which halves of the server this process runs. It is a flag, not
+// a configuration key: the mode belongs to the process, while the file is shared
+// by every replica (ADR 20, ADR 39).
+type serveMode int
+
+const (
+	// serveBoth serves HTTP and runs the worker, as the process always did.
+	serveBoth serveMode = iota
+	// serveAPI serves HTTP and runs no worker lanes.
+	serveAPI
+	// serveWorker drains the queue and serves only health and metrics.
+	serveWorker
+)
+
+// String is the value stored in instances.mode.
+func (m serveMode) String() string {
+	switch m {
+	case serveAPI:
+		return "api"
+	case serveWorker:
+		return "worker"
+	default:
+		return "both"
+	}
+}
+
+// effectiveWorker reports whether this process runs the worker: the
+// configuration enables it and the mode is not --api-only. The scanner build
+// and the worker lanes both ask it, so they cannot disagree.
+func effectiveWorker(cfg *config.Config, mode serveMode) bool {
+	return cfg.Worker.Enabled && mode != serveAPI
+}
+
+// checkServeMode refuses a mode the configuration cannot honour.
+func checkServeMode(cfg *config.Config, mode serveMode) error {
+	if mode == serveWorker && !cfg.Worker.Enabled {
+		return errors.New("--worker-only needs the worker, but the configuration sets worker.enabled to false")
+	}
+	return nil
+}
+
+func runServe(parent context.Context, explicitConfig string, mode serveMode) error {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
-	return serve(parent, explicitConfig, serveHooks{reload: hup})
+	return serve(parent, explicitConfig, serveHooks{reload: hup, build: buildOptions{Mode: mode}})
 }
 
 // serveHooks are the seams a test drives instead of process signals.
@@ -64,6 +127,10 @@ type serveHooks struct {
 func serve(parent context.Context, explicitConfig string, hooks serveHooks) error {
 	cfg, loadedPath, err := loadServeConfig(explicitConfig)
 	if err != nil {
+		return err
+	}
+
+	if err := checkServeMode(cfg, hooks.build.Mode); err != nil {
 		return err
 	}
 
@@ -89,15 +156,23 @@ func serve(parent context.Context, explicitConfig string, hooks serveHooks) erro
 		return err
 	}
 	defer closeApp()
+	// Deferred after closeApp so it runs before it, and before the worker
+	// stops so the stopped mark follows the last job handed back: the
+	// heartbeat writes through the pool.
+	stopHeartbeat := a.startHeartbeat(ctx, hooks.build.HeartbeatEvery)
+	defer stopHeartbeat()
 	// Deferred after closeApp so it runs before it: the worker hands a job
 	// back through the database on its way out.
 	stopBackground := a.startBackground(ctx, cfg, hooks.build)
 	defer stopBackground()
 
 	// Reconcile before listening: a client that can connect sees the
-	// repositories the file declares, with no apply step (ADR 7).
-	if err := a.reconcileFile(ctx, cfg); err != nil {
-		return err
+	// repositories the file declares, with no apply step (ADR 7). A worker-only
+	// process leaves it to the API replicas: it serves no repository.
+	if a.mode != serveWorker {
+		if err := a.reconcileFile(ctx, cfg); err != nil {
+			return err
+		}
 	}
 
 	listener, err := a.server.Listen(ctx)
@@ -163,13 +238,17 @@ func (a *app) reloadLoop(ctx context.Context, path string, running *config.Confi
 		a.credentials.Swap(next.Credentials)
 		a.notifier.Swap(webhooksFromConfig(next.Notifications))
 		a.notifier.SetMaxAttempts(next.Notifications.MaxAttempts)
-		if err := a.reconcileFile(ctx, next); err != nil {
-			a.credentials.Swap(running.Credentials)
-			a.notifier.Swap(webhooksFromConfig(running.Notifications))
-			a.notifier.SetMaxAttempts(running.Notifications.MaxAttempts)
-			a.logger.ErrorContext(ctx, "reload failed; keeping the running configuration", "error", err)
-			continue
+		// A worker-only process reconciles nothing: it serves no repository.
+		if a.mode != serveWorker {
+			if err := a.reconcileFile(ctx, next); err != nil {
+				a.credentials.Swap(running.Credentials)
+				a.notifier.Swap(webhooksFromConfig(running.Notifications))
+				a.notifier.SetMaxAttempts(running.Notifications.MaxAttempts)
+				a.logger.ErrorContext(ctx, "reload failed; keeping the running configuration", "error", err)
+				continue
+			}
 		}
+		a.setConfigHash(ctx, next)
 		a.auth.SetAdmins(next.Auth.Admins)
 		if running.Desired != nil && next.Desired == nil {
 			a.logger.WarnContext(ctx, "the configuration no longer declares repos or lifecycle; config-managed repositories are left as they are")
