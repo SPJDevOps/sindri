@@ -75,8 +75,15 @@ safe on a cluster.
 ## Consequences
 
 - Each PATCH costs one lease claim, one save, and on S3 up to a tail read and write.
-- A session opened by a pre-upgrade binary is unknown to the new one; the client
-  retries once.
-- A stale writer on the filesystem backend can still land bytes between the
-  commit's length check and the rename. This is one reason it is not a
-  multi-replica backend.
+- A session opened by a pre-upgrade binary is unknown to the new one, and a
+  v1.11 worker that claims `purge_uploads` during a rolling upgrade runs the old
+  purge, which has no live set and no age floor and can abort a v1.12 push in
+  flight. Chunked pushes in flight during the upgrade may need one retry
+  (`docs/upgrading.md`); the old binary cannot be fixed from here.
+- The filesystem backend is for one server. Within a process, operations on one
+  upload are serialised per id, a resume or commit waits for a write still in
+  flight (honouring its context), and cas compares the hashed length with the
+  length the store holds on resume, suspend and commit. Another process over the
+  same directory is not covered: a stale writer there holds an open handle on a
+  file that a rename keeps the inode of, so it could write into a committed
+  blob. That is why S3 is the only backend supported for several replicas.
