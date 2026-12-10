@@ -96,6 +96,14 @@ func (h *handler) handleCASXorb(w http.ResponseWriter, r *http.Request, rt route
 		},
 	})
 	if err != nil {
+		// A client that ends its body short and closes its side also cancels
+		// the request's context, which can fail the store's upload before the
+		// verifier reports the short body; that reads as a staging failure, a
+		// 5xx. The body ending short is the client's fault either way.
+		if body.endedShort() && !errors.Is(err, errBodyStalled) {
+			writeAPIError(w, hubError{http.StatusBadRequest, "", "the body ended before its Content-Length"})
+			return
+		}
 		h.failCAS(w, r, err)
 		return
 	}
