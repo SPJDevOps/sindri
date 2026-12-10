@@ -85,3 +85,47 @@ annotation names the image and its `-trivy` variant, so Artifact Hub scans exact
 chart deploys. The release workflow sets those tags along with the version.
 Rejected: a separate GitHub Pages chart repository with `index.yaml`. That would be a second
 place to publish the chart, kept only to suit the listing.
+
+## Addendum, 2026-12-10: several replicas (M13)
+
+ADR 39 moved upload sessions into Postgres and staged bytes into the bucket, so the reason
+for one replica and `Recreate` is gone on the S3 backend. This addendum supersedes the
+"One replica, with no value to change it" decision and the rejected `replicaCount`
+alternative, for S3 only.
+
+- **`replicaCount`**, default 1. Above 1 the chart adds a PodDisruptionBudget
+  (`maxUnavailable: 1`) and, unless `affinity` is set, a preferred pod anti-affinity on
+  the hostname.
+- **`workerDeployment.enabled`** adds a second Deployment running `serve --worker-only`,
+  and the API pods then run `--api-only`. Its pods are named `sindri-worker` in
+  `app.kubernetes.io/name`, so neither the API Deployment's selector nor the Service's
+  matches them. The API selector stays the one every earlier chart used, because a
+  Deployment's selector cannot change on upgrade.
+- **On S3 the strategy is `RollingUpdate`** with `maxSurge: 1, maxUnavailable: 0`, unless
+  `persistence.enabled` is still set, which keeps `Recreate` and one replica: a
+  ReadWriteOnce volume cannot follow a surge pod to another node. Rolling API pods keep
+  serving for `shutdownDelaySeconds` before SIGTERM, so the endpoints update before
+  Sindri drains. The `preStop` sleep action needs Kubernetes 1.30, so it is rendered only
+  there.
+- **Every value 1.12 added is read with its default in the templates**, so `helm upgrade
+  --reuse-values` from an earlier chart, whose stored values lack them, still renders.
+- **On the filesystem backend nothing changes:** `Recreate`, and the chart refuses
+  `replicaCount` above 1 or a worker Deployment, since the volume is ReadWriteOnce and an
+  upload is one mutable file (ADR 39).
+- The chart refuses a worker Deployment with `config.worker.enabled: false`, which would
+  refuse to start.
+
+`scripts/ha-gate.sh` upgrades the previous release's chart to three API pods and a worker
+behind ingress-nginx, pushes in chunks across replicas, keeps a push alive across a
+rolling restart, and drains the queue from the worker pod only.
+
+Rejected:
+
+- **A component label added to the existing selector.** Cleaner labels, but `helm
+  upgrade` from any earlier chart would fail on an immutable selector.
+- **A rolling update on the filesystem backend.** The new pod cannot mount a
+  ReadWriteOnce volume held by the old one on another node.
+- **A required anti-affinity.** A small cluster could not schedule three replicas.
+- **A `preStop` that runs `sleep` in the container.** The image has no shell or `sleep`.
+- **The drain delay on every install.** On a cluster older than 1.30 the field fails or
+  is dropped, and a single pod that stops first gains only ten seconds of downtime.

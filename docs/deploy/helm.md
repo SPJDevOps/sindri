@@ -1,11 +1,12 @@
 # Deploying on Kubernetes with Helm
 
 <!-- commands checked by: scripts/helm-gate.sh -->
+<!-- commands checked by: scripts/ha-gate.sh -->
 
-The chart runs Sindri as **one replica**. Upload sessions live in process memory, so a
-chunked `docker push` would break if two pods shared the work. The chart has no replica
-setting for that reason, and a restart or upgrade has brief downtime
-([ADR 28](../adr/0028-helm-chart-location-and-publishing.md)).
+The chart runs one replica by default. On the S3 backend it can run several behind one
+Service, with a separate worker Deployment if you want one, and upgrades roll without
+downtime; see [Several replicas](#several-replicas). The filesystem backend serves one
+process, so with it the chart stays at one replica and a restart has brief downtime.
 
 ## What you need first
 
@@ -150,10 +151,79 @@ helm upgrade sindri oci://ghcr.io/spjdevops/charts/sindri --version 1.2.0 \
 ```
 <!-- /helm:upgrade -->
 
-The chart stops the old pod before starting the new one, so a push in progress during an
-upgrade fails and the client has to retry it. Migrations run when the new pod starts. Read
+On the S3 backend the upgrade rolls: each new pod is ready before an old one stops, and a
+push in progress carries on through another replica. On the filesystem backend the chart
+stops the old pod before starting the new one, so a push in progress fails and the client
+has to retry it. Migrations run when the first new pod starts. Read
 [Upgrading](../upgrading.md) for what they guarantee, and take a
 [backup](../operations.md#backup-and-restore) first.
+
+## Several replicas
+
+With `storage.backend: s3`, Sindri runs as several replicas behind the chart's Service.
+Upload sessions are rows in Postgres and staged bytes live in the bucket, so each request
+of a chunked push may reach a different replica, and the load balancer needs no sticky
+sessions ([ADR 39](../adr/0039-shared-upload-sessions-split-serve-modes-and-several-replicas.md)).
+This needs chart 1.12.0 or later. The filesystem backend serves one process, and the
+chart refuses to render more than one, as it does with `persistence.enabled` on S3: the
+volume is ReadWriteOnce, and S3 needs none.
+
+Save this as `ha.yaml`:
+
+<!-- helm:ha -->
+```yaml
+replicaCount: 3
+workerDeployment:
+  enabled: true
+```
+<!-- /helm:ha -->
+
+Then add it to the upgrade:
+
+<!-- helm:ha-upgrade -->
+```bash
+helm upgrade sindri oci://ghcr.io/spjdevops/charts/sindri --version 1.12.0 \
+  --namespace sindri --values values.yaml --values ingress.yaml --values ha.yaml \
+  --wait --timeout 5m
+```
+<!-- /helm:ha-upgrade -->
+
+That runs three API pods and one worker pod:
+
+- **The API pods** serve HTTP with `serve --api-only`. Above one replica the chart adds a
+  PodDisruptionBudget, so a node drain takes them down one at a time
+  (`podDisruptionBudget.maxUnavailable`, 1 by default). A preferred anti-affinity spreads
+  them across nodes when the cluster has room; setting `affinity` replaces it.
+- **The worker pod** runs `serve --worker-only`: it drains the job queue (upload expiry,
+  garbage collection, retention, scans and webhook deliveries) and serves only `/healthz`,
+  `/readyz` and `/metrics`, so no Service routes to it. When scanning is on, Trivy runs
+  here, so give `workerDeployment.resources` room for it.
+  `workerDeployment.image.tag` sets the worker's tag alone, so the API pods can keep
+  the smaller image. See [Serve modes](../operations.md#serve-modes).
+
+The worker Deployment is optional. Without it, every API pod also runs the worker, which
+is safe on any number of replicas because each job is leased from the queue table by one
+process. Separate it when scans or garbage collection should not share CPU and memory with
+requests, or to scale the two apart. Keep `config.worker.enabled` on, since the chart
+refuses a worker Deployment that would refuse to start. To scale the workers, watch
+`sindri_queue_jobs{state="queued"}` on `/metrics`.
+
+When a pod stops it keeps serving for `shutdownDelaySeconds` (10 by default), while the
+Service and the Ingress controller stop routing to it. Then Sindri drains the requests in
+flight for `config.listen.shutdownTimeout` (20 seconds by default). Keep
+`terminationGracePeriodSeconds` (45 by default) above the two together. The delay uses the
+`preStop` sleep action, so the chart renders it only on Kubernetes 1.30 or later, and only
+when the Deployment rolls; a single pod that stops first has no other pod to hand its
+traffic to.
+
+Each process records itself in the `instances` table with its mode, version and a hash of
+its configuration, so a replica running another version or configuration shows up there.
+See [Serve modes](../operations.md#serve-modes) for the query.
+
+The first upgrade from a one-replica chart (1.11 or earlier) runs the old and the new
+version side by side for a moment. A chunked push in flight at that moment may need one
+retry; [Upgrading](../upgrading.md#chunked-pushes-during-the-v111-to-v112-upgrade) explains
+why.
 
 ## Scanning
 

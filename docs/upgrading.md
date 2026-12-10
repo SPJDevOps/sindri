@@ -29,6 +29,11 @@ v1.12 keeps chunked upload sessions in Postgres, so replicas can share them
   push in flight. The same retry recovers it. No code in v1.12 can change the
   old binary; finishing the rollout quickly, or draining pushes first, avoids it.
 
+With the Helm chart on the S3 backend, this upgrade is the first that rolls: chart 1.12
+replaces 1.11's `Recreate` strategy with a rolling update, so the v1.11 pod keeps serving
+until a v1.12 pod is ready, and the two overlap briefly. On the filesystem backend the
+chart still stops the old pod first.
+
 ## Upgrading
 
 1. Back up Postgres. Migrations are written to be safe, but a backup is what

@@ -1,0 +1,15 @@
+{{- if gt (int (include "sindri.replicaCount" .)) 1 }}
+# A node drain takes API pods down one at a time, so the rest keep serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "sindri.fullname" . }}
+  labels:
+    {{- include "sindri.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  maxUnavailable: {{ include "sindri.pdbMaxUnavailable" . }}
+  selector:
+    matchLabels:
+      {{- include "sindri.selectorLabels" . | nindent 6 }}
+{{- end }}

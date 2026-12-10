@@ -1,8 +1,10 @@
 # Sindri
 
-A registry for container images, Python packages, and npm packages, running as one
-replica. The chart deploys Sindri and nothing else: bring Postgres, an S3-compatible
-bucket or a volume, and optionally an OIDC provider for UI sign-in.
+A registry for container images, Python and npm packages, and Hugging Face models. On the
+S3 backend it runs as several replicas (`replicaCount`) with an optional worker-only
+Deployment (`workerDeployment.enabled`); on the filesystem backend, as one. The chart
+deploys Sindri and nothing else: bring Postgres, an S3-compatible bucket or a volume, and
+optionally an OIDC provider for UI sign-in.
 
 The full guide, with a working `values.yaml`, the Secret it reads, an Ingress, storage,
 scanning, and upgrades, is

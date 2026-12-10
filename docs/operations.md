@@ -311,7 +311,10 @@ Measure your own deployment against them.
   this on Kubernetes.
 - **CPU** goes mostly to hashing, because every uploaded byte is digested.
 
-One replica is the supported size for now, so scale it up rather than out.
+On the S3 backend, scale out: API replicas share upload sessions through Postgres and the
+bucket, and a worker Deployment takes the background jobs off them (see
+[Several replicas](deploy/helm.md#several-replicas)). The filesystem backend serves one
+process, so with it, scale up.
 
 ## Upgrading
 

@@ -79,3 +79,18 @@ export S3_SECRET_ACCESS_KEY="${S3_SECRET}"
 SINDRI_TOKEN="$(openssl rand -hex 32)"
 export SINDRI_TOKEN
 }
+
+# wait_ingress_webhook: until ingress-nginx's admission webhook answers. Its
+# Deployment reports ready before the webhook Service routes, and an Ingress
+# created in that window fails with "connection refused". A server-side dry run
+# calls the webhook without creating anything.
+wait_ingress_webhook() {
+local probe
+probe='{"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":"webhook-probe","namespace":"default"},"spec":{"ingressClassName":"nginx","rules":[{"host":"probe.invalid","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"probe","port":{"number":80}}}}]}}]}}'
+for _ in $(seq 1 60); do
+  if kubectl apply --dry-run=server -f - <<<"${probe}" >/dev/null 2>&1; then return 0; fi
+  sleep 2
+done
+echo "ingress-nginx's admission webhook never answered" >&2
+return 1
+}
