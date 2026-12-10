@@ -3,6 +3,7 @@ package oci
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -329,13 +330,13 @@ func (h *handler) handleUpload(w http.ResponseWriter, r *http.Request, repo mode
 		}
 		switch r.Method {
 		case http.MethodPatch:
-			h.patchUpload(w, r, clientPath, id)
+			h.patchUpload(w, r, repo, clientPath, id)
 		case http.MethodPut:
 			h.putUpload(w, r, repo, image, clientPath, id)
 		case http.MethodGet:
-			h.getUploadStatus(w, r, clientPath, id)
+			h.getUploadStatus(w, r, repo, clientPath, id)
 		case http.MethodDelete:
-			h.abortUpload(w, r, clientPath, id)
+			h.abortUpload(w, r, repo, clientPath, id)
 		default:
 			writeError(w, http.StatusMethodNotAllowed, CodeUnsupported, "method not allowed")
 		}
@@ -409,62 +410,76 @@ func (h *handler) startUpload(w http.ResponseWriter, r *http.Request, repo model
 	}
 
 	// Cross-repository mount (?mount=&from=) is out of scope for M3. Per the
-	// distribution spec, a failed mount falls back to a fresh upload session.
-	// A future mount must LinkBlob into this repository before any manifest put
-	// that references the blob: PutManifest requires its children placed here.
-	if r.URL.Query().Get("mount") != "" {
-		upload, err := h.cas.NewUpload(r.Context())
-		if err != nil {
-			mapRegistryError(w, err)
-			return
-		}
-		w.Header().Set("Location", uploadLocation(clientPath, upload.ID()))
-		w.Header().Set("Range", inclusiveRangeHeader(0))
-		w.Header().Set("Docker-Upload-UUID", string(upload.ID()))
-		w.Header().Set("Docker-Distribution-API-Version", apiVersion)
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-
-	upload, err := h.cas.NewUpload(r.Context())
+	// distribution spec, a failed mount falls back to a fresh upload session, so
+	// a mount request and a plain start go the same way. A future mount must
+	// LinkBlob into this repository before any manifest put that references the
+	// blob: PutManifest requires its children placed here.
+	id, err := h.reg.StartBlobUpload(r.Context(), writeRepo, actorOf(r))
 	if err != nil {
-		mapRegistryError(w, err)
-		return
-	}
-	w.Header().Set("Location", uploadLocation(clientPath, upload.ID()))
-	w.Header().Set("Range", inclusiveRangeHeader(0))
-	w.Header().Set("Docker-Upload-UUID", string(upload.ID()))
-	w.Header().Set("Docker-Distribution-API-Version", apiVersion)
-	w.WriteHeader(http.StatusAccepted)
-}
-
-func (h *handler) patchUpload(w http.ResponseWriter, r *http.Request, clientPath string, id storage.UploadID) {
-	upload, err := h.cas.ResumeUpload(id)
-	if err != nil {
-		mapRegistryError(w, err)
-		return
-	}
-
-	// Content-Range is optional; when present the start must equal the current
-	// size. Out-of-order or duplicate chunks are 416 (inclusive Range stays
-	// at the previous end).
-	if cr := r.Header.Get("Content-Range"); cr != "" {
-		start, ok := parseContentRangeStart(cr)
-		if !ok || start != upload.Size() {
-			w.Header().Set("Range", inclusiveRangeHeader(upload.Size()))
-			w.Header().Set("Location", uploadLocation(clientPath, id))
-			w.Header().Set("Docker-Upload-UUID", string(id))
-			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
-	}
-
-	if _, err := upload.Append(r.Context(), r.Body); err != nil {
 		mapRegistryError(w, err)
 		return
 	}
 	w.Header().Set("Location", uploadLocation(clientPath, id))
-	w.Header().Set("Range", inclusiveRangeHeader(upload.Size()))
+	w.Header().Set("Range", inclusiveRangeHeader(0))
+	w.Header().Set("Docker-Upload-UUID", string(id))
+	w.Header().Set("Docker-Distribution-API-Version", apiVersion)
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// actorOf names the caller on an upload session. The session is bound to it, so
+// another caller who learns the id finds nothing.
+func actorOf(r *http.Request) string {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	return p.Subject
+}
+
+// uploadSessionError answers an error from an upload session call. A session
+// that is busy, or a chunk that is out of order, is 416 with the session's
+// current Range, which is how a client learns where to resume. size is the
+// session's size when the call reported it, and negative otherwise.
+func (h *handler) uploadSessionError(w http.ResponseWriter, r *http.Request, repo model.Repository, clientPath string, id storage.UploadID, size int64, err error) {
+	if !errors.Is(err, registry.ErrUploadBusy) && !errors.Is(err, registry.ErrUploadOffset) {
+		mapRegistryError(w, err)
+		return
+	}
+	if size < 0 {
+		var statusErr error
+		if size, statusErr = h.reg.BlobUploadStatus(r.Context(), repo.Name, actorOf(r), id); statusErr != nil {
+			mapRegistryError(w, statusErr)
+			return
+		}
+	}
+	w.Header().Set("Range", inclusiveRangeHeader(size))
+	w.Header().Set("Location", uploadLocation(clientPath, id))
+	w.Header().Set("Docker-Upload-UUID", string(id))
+	w.Header().Set("Docker-Distribution-API-Version", apiVersion)
+	w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+}
+
+func (h *handler) patchUpload(w http.ResponseWriter, r *http.Request, repo model.Repository, clientPath string, id storage.UploadID) {
+	if repo.ID == "" {
+		writeError(w, http.StatusNotFound, CodeBlobUploadUnknown, "blob upload unknown to registry")
+		return
+	}
+	// Content-Range is optional; when present the start must equal the current
+	// size. Out-of-order or duplicate chunks are 416 (inclusive Range stays
+	// at the previous end). One that cannot be read is held to the same rule.
+	var start *int64
+	if cr := r.Header.Get("Content-Range"); cr != "" {
+		n, ok := parseContentRangeStart(cr)
+		if !ok {
+			n = -1 // no session has a negative size, so the registry refuses it
+		}
+		start = &n
+	}
+
+	size, err := h.reg.AppendBlobUpload(r.Context(), repo.Name, actorOf(r), id, start, r.Body)
+	if err != nil {
+		h.uploadSessionError(w, r, repo, clientPath, id, size, err)
+		return
+	}
+	w.Header().Set("Location", uploadLocation(clientPath, id))
+	w.Header().Set("Range", inclusiveRangeHeader(size))
 	w.Header().Set("Docker-Upload-UUID", string(id))
 	w.Header().Set("Docker-Distribution-API-Version", apiVersion)
 	w.WriteHeader(http.StatusAccepted)
@@ -506,20 +521,15 @@ func (h *handler) putUpload(w http.ResponseWriter, r *http.Request, repo model.R
 		writeError(w, http.StatusBadRequest, CodeDigestInvalid, "invalid digest")
 		return
 	}
-	upload, err := h.cas.ResumeUpload(id)
-	if err != nil {
-		mapRegistryError(w, err)
-		return
+	// A PUT that carries no bytes passes none, so a push whose bytes all went
+	// in PATCHes can commit from the staged state without reading a body.
+	var final io.Reader
+	if r.ContentLength != 0 && r.Body != nil {
+		final = r.Body
 	}
-	if r.Body != nil {
-		if _, err := upload.Append(r.Context(), r.Body); err != nil {
-			mapRegistryError(w, err)
-			return
-		}
-	}
-	info, err := h.reg.CommitBlobUpload(r.Context(), writeRepo, upload, digest)
+	info, err := h.reg.CommitBlobUploadSession(r.Context(), writeRepo, actorOf(r), id, digest, final)
 	if err != nil {
-		mapRegistryError(w, err)
+		h.uploadSessionError(w, r, model.Repository{Name: writeRepo}, clientPath, id, -1, err)
 		return
 	}
 	w.Header().Set("Docker-Content-Digest", info.Digest.String())
@@ -528,27 +538,30 @@ func (h *handler) putUpload(w http.ResponseWriter, r *http.Request, repo model.R
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (h *handler) getUploadStatus(w http.ResponseWriter, r *http.Request, clientPath string, id storage.UploadID) {
-	upload, err := h.cas.ResumeUpload(id)
+func (h *handler) getUploadStatus(w http.ResponseWriter, r *http.Request, repo model.Repository, clientPath string, id storage.UploadID) {
+	if repo.ID == "" {
+		writeError(w, http.StatusNotFound, CodeBlobUploadUnknown, "blob upload unknown to registry")
+		return
+	}
+	size, err := h.reg.BlobUploadStatus(r.Context(), repo.Name, actorOf(r), id)
 	if err != nil {
 		mapRegistryError(w, err)
 		return
 	}
-	w.Header().Set("Range", inclusiveRangeHeader(upload.Size()))
+	w.Header().Set("Range", inclusiveRangeHeader(size))
 	w.Header().Set("Docker-Upload-UUID", string(id))
 	w.Header().Set("Location", uploadLocation(clientPath, id))
 	w.Header().Set("Docker-Distribution-API-Version", apiVersion)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *handler) abortUpload(w http.ResponseWriter, r *http.Request, clientPath string, id storage.UploadID) {
-	upload, err := h.cas.ResumeUpload(id)
-	if err != nil {
-		mapRegistryError(w, err)
+func (h *handler) abortUpload(w http.ResponseWriter, r *http.Request, repo model.Repository, clientPath string, id storage.UploadID) {
+	if repo.ID == "" {
+		writeError(w, http.StatusNotFound, CodeBlobUploadUnknown, "blob upload unknown to registry")
 		return
 	}
-	if err := upload.Abort(r.Context()); err != nil {
-		mapRegistryError(w, err)
+	if err := h.reg.AbortBlobUpload(r.Context(), repo.Name, actorOf(r), id); err != nil {
+		h.uploadSessionError(w, r, repo, clientPath, id, -1, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

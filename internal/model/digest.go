@@ -5,6 +5,7 @@ package model
 
 import (
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -131,6 +132,41 @@ func NewDigester(algo Algorithm) *Digester {
 		panic(fmt.Sprintf("model.NewDigester: unsupported algorithm %q", algo))
 	}
 	return &Digester{algo: algo, h: sha256.New()}
+}
+
+// RestoreDigester returns a Digester that carries on from state, which
+// MarshalBinary produced after n bytes were written. It is how an upload hashed
+// across several requests, possibly on several servers, keeps one running hash
+// without reading the bytes again.
+func RestoreDigester(algo Algorithm, state []byte, n int64) (*Digester, error) {
+	if algo != AlgorithmSHA256 {
+		return nil, fmt.Errorf("restoring a digester: unsupported algorithm %q", algo)
+	}
+	if n < 0 {
+		return nil, fmt.Errorf("restoring a digester: negative length %d", n)
+	}
+	h := sha256.New()
+	u, ok := h.(encoding.BinaryUnmarshaler)
+	if !ok {
+		return nil, errors.New("restoring a digester: the hash cannot be restored")
+	}
+	if err := u.UnmarshalBinary(state); err != nil {
+		return nil, fmt.Errorf("restoring a digester: %w", err)
+	}
+	return &Digester{algo: algo, h: h, n: n}, nil
+}
+
+// MarshalBinary returns the running hash state, for RestoreDigester.
+func (d *Digester) MarshalBinary() ([]byte, error) {
+	m, ok := d.h.(encoding.BinaryMarshaler)
+	if !ok {
+		return nil, errors.New("marshalling a digester: the hash cannot be saved")
+	}
+	state, err := m.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("marshalling a digester: %w", err)
+	}
+	return state, nil
 }
 
 // Write implements io.Writer and never returns an error.

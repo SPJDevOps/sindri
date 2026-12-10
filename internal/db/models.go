@@ -378,6 +378,19 @@ type Tag struct {
 	TargetDigest string    `json:"target_digest"`
 }
 
+type UploadSession struct {
+	ID             string             `json:"id"`
+	RepoID         uuid.UUID          `json:"repo_id"`
+	Actor          string             `json:"actor"`
+	Size           int64              `json:"size"`
+	HashState      []byte             `json:"hash_state"`
+	BackendState   []byte             `json:"backend_state"`
+	LeaseToken     pgtype.UUID        `json:"lease_token"`
+	LeaseExpiresAt pgtype.Timestamptz `json:"lease_expires_at"`
+	CreatedAt      time.Time          `json:"created_at"`
+	LastActiveAt   time.Time          `json:"last_active_at"`
+}
+
 type Version struct {
 	ID             uuid.UUID          `json:"id"`
 	PackageID      uuid.UUID          `json:"package_id"`

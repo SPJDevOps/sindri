@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-09-21
+- **Amended by:** [ADR 39](0039-shared-upload-sessions-split-serve-modes-and-several-replicas.md)
 - **Relates to:** [ADR 3, A content-addressable store with placement](0003-content-addressable-store-with-placement.md)
 
 ## Context
@@ -55,11 +56,9 @@ at commit, which is safe for the same reason `Put` is.
   that behave differently per backend.
 - M3's chunked upload has a home: `Append` already returns a running offset, which is what
   the OCI `Range` response header reports.
-- **Known limit.** S3 upload sessions are held in process memory, so an upload cannot be
-  resumed by a different instance. This is invisible in v1, where `sindri serve` is one
-  process, and it must be revisited when the post-v1 split serve modes arrive. The fix is
-  known: recover the multipart upload by listing in-progress uploads for the staging key.
-  That is deliberately not built before something needs it.
+- **Known limit, lifted.** S3 upload sessions were held in process memory, so a
+  different instance could not resume an upload. ADR 39 added `SuspendUpload` and
+  `ResumeUpload` and keeps the session in Postgres, so any replica can continue it.
 
 ## Rejected
 

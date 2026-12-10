@@ -14,6 +14,12 @@ var (
 	// includes an upload that was already committed or aborted.
 	ErrUploadNotFound = errors.New("upload not found")
 
+	// ErrUploadCorrupt is returned when a suspended upload cannot be resumed
+	// and never will be: its state is unreadable or disagrees with the bytes
+	// the store holds. Unlike a transient failure, retrying cannot help, so the
+	// caller ends the session.
+	ErrUploadCorrupt = errors.New("upload state is unusable")
+
 	// ErrInvalidRange is returned when a requested range does not lie within
 	// the blob.
 	ErrInvalidRange = errors.New("invalid range")

@@ -70,3 +70,4 @@
   - [36. Signature verification at promotion](adr/0036-signature-verification.md)
   - [37. Hugging Face as the fourth protocol: Hub routes, one commit per subject, Xet as an upload transfer only](adr/0037-hugging-face-protocol.md)
   - [38. Integration tests run in four CI shards from template databases](adr/0038-integration-test-shards-and-template-databases.md)
+  - [39. Shared upload sessions, split serve modes, and several replicas](adr/0039-shared-upload-sessions-split-serve-modes-and-several-replicas.md)

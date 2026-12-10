@@ -16,6 +16,19 @@ restart is safe.
 The blob store needs nothing. Blobs are content-addressed bytes whose layout
 does not change between releases.
 
+## Chunked pushes during the v1.11 to v1.12 upgrade
+
+v1.12 keeps chunked upload sessions in Postgres, so replicas can share them
+(ADR 39). v1.11 kept them in memory. During a rolling upgrade:
+
+- A push that began on a v1.11 pod is unknown to a v1.12 pod, and the reverse.
+  The client sees `BLOB_UPLOAD_UNKNOWN` and retries once from the start; Docker
+  and `regctl` do this on their own.
+- A v1.11 worker that is still running can claim the `purge_uploads` job. It
+  does not know the sessions table or the live set, so it may abort a v1.12
+  push in flight. The same retry recovers it. No code in v1.12 can change the
+  old binary; finishing the rollout quickly, or draining pushes first, avoids it.
+
 ## Upgrading
 
 1. Back up Postgres. Migrations are written to be safe, but a backup is what

@@ -127,8 +127,9 @@ type Store struct {
 }
 
 var (
-	_ storage.BlobStore = (*Store)(nil)
-	_ storage.Prober    = (*Store)(nil)
+	_ storage.BlobStore   = (*Store)(nil)
+	_ storage.Prober      = (*Store)(nil)
+	_ storage.UploadSizer = (*Store)(nil)
 )
 
 // New builds a Store from cfg, resolving AWS configuration as it goes.

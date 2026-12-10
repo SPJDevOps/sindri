@@ -36,8 +36,21 @@ type ReopenFunc func(t *testing.T) (first storage.BlobStore, reopen func() stora
 // Option adjusts RunSuite.
 type Option func(*suiteOptions)
 
+// PeersFunc returns two stores over the same backing state, as two replicas of
+// the server are: an upload one suspends, the other resumes.
+type PeersFunc func(t *testing.T) (a, b storage.BlobStore)
+
 type suiteOptions struct {
 	reopen ReopenFunc
+	peers  PeersFunc
+}
+
+// WithPeers enables the cases that run an upload across two stores, which is
+// what several replicas over one backing store do. Every backend takes it,
+// test fakes included: a fake that cannot share an upload would let a test
+// pass on behaviour the real backend lacks.
+func WithPeers(f PeersFunc) Option {
+	return func(o *suiteOptions) { o.peers = f }
 }
 
 // WithReopen enables the cases that need a second store over the same state.
@@ -83,6 +96,16 @@ func RunSuite(t *testing.T, newStore NewStoreFunc, opts ...Option) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.run(t, newStore(t))
+		})
+	}
+
+	for _, tc := range peerCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if o.peers == nil {
+				t.Skip("this run supplies no pair of stores over one backing state")
+			}
+			a, b := o.peers(t)
+			tc.run(t, a, b)
 		})
 	}
 
@@ -582,7 +605,7 @@ func testPurgeRemovesIdle(t *testing.T, s storage.BlobStore) {
 		t.Fatalf("Append: %v", err)
 	}
 
-	n, err := s.PurgeUploads(ctx, time.Now().Add(purgeMargin))
+	n, err := s.PurgeUploads(ctx, time.Now().Add(purgeMargin), nil)
 	if err != nil {
 		t.Fatalf("PurgeUploads: %v", err)
 	}
@@ -608,7 +631,7 @@ func testPurgeKeepsRecent(t *testing.T, s storage.BlobStore) {
 		t.Fatalf("Append: %v", err)
 	}
 
-	n, err := s.PurgeUploads(ctx, time.Now().Add(-time.Hour))
+	n, err := s.PurgeUploads(ctx, time.Now().Add(-time.Hour), nil)
 	if err != nil {
 		t.Fatalf("PurgeUploads: %v", err)
 	}
@@ -641,7 +664,7 @@ func testPurgeKeepsBlobs(t *testing.T, s storage.BlobStore) {
 		t.Fatalf("CommitUpload: %v", err)
 	}
 
-	if _, err := s.PurgeUploads(ctx, time.Now().Add(purgeMargin)); err != nil {
+	if _, err := s.PurgeUploads(ctx, time.Now().Add(purgeMargin), nil); err != nil {
 		t.Fatalf("PurgeUploads: %v", err)
 	}
 	if got := mustGet(t, ctx, s, digestOf(put)); !bytes.Equal(got, put) {
@@ -667,18 +690,213 @@ func testPurgeAfterReopen(t *testing.T, reopen ReopenFunc) {
 	}
 
 	second := again()
-	n, err := second.PurgeUploads(ctx, time.Now().Add(purgeMargin))
+	n, err := second.PurgeUploads(ctx, time.Now().Add(purgeMargin), nil)
 	if err != nil {
 		t.Fatalf("PurgeUploads after a restart: %v", err)
 	}
 	if n < 1 {
 		t.Fatalf("PurgeUploads after a restart removed %d uploads, want the orphan", n)
 	}
-	n, err = second.PurgeUploads(ctx, time.Now().Add(purgeMargin))
+	n, err = second.PurgeUploads(ctx, time.Now().Add(purgeMargin), nil)
 	if err != nil {
 		t.Fatalf("second PurgeUploads: %v", err)
 	}
 	if n != 0 {
 		t.Fatalf("a second purge found %d more uploads: the first left the orphan behind", n)
+	}
+}
+
+// peerCases run an upload across two stores over one backing state.
+var peerCases = []struct {
+	name string
+	run  func(t *testing.T, a, b storage.BlobStore)
+}{
+	{"SuspendedUploadResumesOnAnotherStore", testSuspendResumeAcrossStores},
+	{"SmallChunksAcrossStoresCommitIntact", testSmallChunksAcrossStores},
+	{"SmallUploadCommitsFromTailOnly", testCommitFromTailOnly},
+	{"ResumeDiscardsBytesWrittenAfterTheSavedState", testResumeDiscardsLaterBytes},
+	{"PurgeKeepsALiveSuspendedUpload", testPurgeKeepsLiveSuspended},
+	{"PurgeRemovesASuspendedUploadThatIsNotLive", testPurgeRemovesDeadSuspended},
+	{"ResumeAfterAbortIsNotFound", testResumeAfterAbort},
+}
+
+// extend resumes an upload on st (when it has a state), appends chunk and
+// suspends it again, as one request does.
+func extend(t *testing.T, st storage.BlobStore, id storage.UploadID, state storage.UploadState, chunk []byte) storage.UploadState {
+	t.Helper()
+	ctx := t.Context()
+	if state != nil {
+		if err := st.ResumeUpload(ctx, id, state); err != nil {
+			t.Fatalf("ResumeUpload: %v", err)
+		}
+	}
+	if _, err := st.Append(ctx, id, bytes.NewReader(chunk)); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	next, err := st.SuspendUpload(ctx, id)
+	if err != nil {
+		t.Fatalf("SuspendUpload: %v", err)
+	}
+	return next
+}
+
+func commitResumed(t *testing.T, st storage.BlobStore, id storage.UploadID, state storage.UploadState, want []byte) {
+	t.Helper()
+	ctx := t.Context()
+	if err := st.ResumeUpload(ctx, id, state); err != nil {
+		t.Fatalf("ResumeUpload before commit: %v", err)
+	}
+	if err := st.CommitUpload(ctx, id, digestOf(want)); err != nil {
+		t.Fatalf("CommitUpload: %v", err)
+	}
+	if got := mustGet(t, ctx, st, digestOf(want)); !bytes.Equal(got, want) {
+		t.Fatalf("committed blob differs from the bytes appended: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
+func testSuspendResumeAcrossStores(t *testing.T, a, b storage.BlobStore) {
+	ctx := t.Context()
+	id, err := a.CreateUpload(ctx)
+	if err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+	state := extend(t, a, id, nil, []byte("first half, written on a; "))
+	state = extend(t, b, id, state, []byte("second half, written on b"))
+	commitResumed(t, a, id, state, []byte("first half, written on a; second half, written on b"))
+}
+
+func testSmallChunksAcrossStores(t *testing.T, a, b storage.BlobStore) {
+	ctx := t.Context()
+	data := pseudoRandom(partSizeCrossing + 123)
+	id, err := a.CreateUpload(ctx)
+	if err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+	var state storage.UploadState
+	stores := []storage.BlobStore{a, b}
+	// Chunks of an awkward size, each on the other store, crossing the size at
+	// which an object store cuts a part.
+	const chunk = 700<<10 + 17
+	for i, off := 0, 0; off < len(data); i, off = i+1, off+chunk {
+		state = extend(t, stores[i%2], id, state, data[off:min(off+chunk, len(data))])
+	}
+	commitResumed(t, stores[1], id, state, data)
+}
+
+func testCommitFromTailOnly(t *testing.T, a, b storage.BlobStore) {
+	ctx := t.Context()
+	payload := []byte("small enough never to become a part")
+	id, err := a.CreateUpload(ctx)
+	if err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+	state := extend(t, a, id, nil, payload)
+	commitResumed(t, b, id, state, payload)
+
+	empty, err := a.CreateUpload(ctx)
+	if err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+	emptyState, err := a.SuspendUpload(ctx, empty)
+	if err != nil {
+		t.Fatalf("SuspendUpload of an empty upload: %v", err)
+	}
+	commitResumed(t, b, empty, emptyState, nil)
+}
+
+func testResumeDiscardsLaterBytes(t *testing.T, a, b storage.BlobStore) {
+	tests := []struct {
+		name string
+		lost int
+	}{
+		{"ASmallRequestThatNeverSaved", 1 << 10},
+		{"ARequestLargeEnoughToFlushAPart", partSizeCrossing},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			kept, lost, after := pseudoRandom(1<<20), pseudoRandom(tc.lost), []byte("continues from the saved length")
+			id, err := a.CreateUpload(ctx)
+			if err != nil {
+				t.Fatalf("CreateUpload: %v", err)
+			}
+			saved := extend(t, a, id, nil, kept)
+
+			// A request that appended and then lost its place: its bytes are in
+			// the backing store, its state was never saved.
+			_ = extend(t, a, id, saved, lost)
+
+			state := extend(t, b, id, saved, after)
+			commitResumed(t, a, id, state, append(append([]byte(nil), kept...), after...))
+		})
+	}
+}
+
+func testPurgeKeepsLiveSuspended(t *testing.T, a, b storage.BlobStore) {
+	ctx := t.Context()
+	payload := pseudoRandom(partSizeCrossing / 2)
+	id, err := a.CreateUpload(ctx)
+	if err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+	state := extend(t, a, id, nil, payload)
+
+	n, err := b.PurgeUploads(ctx, time.Now().Add(purgeMargin), func(u storage.UploadID) bool { return u == id })
+	if err != nil {
+		t.Fatalf("PurgeUploads: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("PurgeUploads removed %d uploads while the session was live", n)
+	}
+	commitResumed(t, b, id, state, payload)
+}
+
+func testPurgeRemovesDeadSuspended(t *testing.T, a, b storage.BlobStore) {
+	ctx := t.Context()
+	id, err := a.CreateUpload(ctx)
+	if err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+	state := extend(t, a, id, nil, pseudoRandom(partSizeCrossing+1))
+
+	n, err := b.PurgeUploads(ctx, time.Now().Add(purgeMargin), func(storage.UploadID) bool { return false })
+	if err != nil {
+		t.Fatalf("PurgeUploads: %v", err)
+	}
+	if n < 1 {
+		t.Fatalf("PurgeUploads removed %d uploads, want the suspended one", n)
+	}
+	if err := b.ResumeUpload(ctx, id, state); !errors.Is(err, storage.ErrUploadNotFound) {
+		t.Fatalf("ResumeUpload after a purge = %v, want ErrUploadNotFound", err)
+	}
+}
+
+func testResumeAfterAbort(t *testing.T, a, b storage.BlobStore) {
+	tests := []struct {
+		name  string
+		bytes int
+	}{
+		{"AnEmptyUpload", 0},
+		{"ASmallUpload", 1 << 10},
+		{"AnUploadWithAFlushedPart", partSizeCrossing},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			id, err := a.CreateUpload(ctx)
+			if err != nil {
+				t.Fatalf("CreateUpload: %v", err)
+			}
+			state := extend(t, a, id, nil, pseudoRandom(tc.bytes))
+			if err := a.ResumeUpload(ctx, id, state); err != nil {
+				t.Fatalf("ResumeUpload: %v", err)
+			}
+			if err := a.AbortUpload(ctx, id); err != nil {
+				t.Fatalf("AbortUpload: %v", err)
+			}
+			if err := b.ResumeUpload(ctx, id, state); !errors.Is(err, storage.ErrUploadNotFound) {
+				t.Fatalf("ResumeUpload after an abort = %v, want ErrUploadNotFound", err)
+			}
+		})
 	}
 }

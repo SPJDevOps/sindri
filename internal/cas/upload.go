@@ -6,7 +6,6 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/storage"
@@ -24,46 +23,84 @@ type Upload struct {
 	id       storage.UploadID
 	digester *model.Digester
 
-	// mu serialises the operations on one upload, and is what ExpireIdle
-	// tries, so that it never expires an upload in the middle of a write.
+	// mu serialises the operations on one upload.
 	mu   sync.Mutex
 	done atomic.Bool
-	// lastActive is the UnixNano of the last write, readable without mu.
-	lastActive atomic.Int64
 }
 
-// NewUpload opens a staging area for a blob whose digest is not known yet and
-// registers it so a later request can ResumeUpload by id.
+// NewUpload opens a staging area for a blob whose digest is not known yet.
+//
+// The upload belongs to the caller's request: use it, then Commit or Abort it.
+// An upload that outlives a request, such as an OCI chunked push, is Suspended
+// at the end of each request and Resumed by the next, which may be on another
+// server.
 func (s *Store) NewUpload(ctx context.Context) (*Upload, error) {
 	id, err := s.blobs.CreateUpload(ctx)
 	if err != nil {
 		return nil, err
 	}
-	u := &Upload{
+	return &Upload{
 		store:    s,
 		id:       id,
 		digester: model.NewDigester(model.AlgorithmSHA256),
-	}
-	u.touch()
-	s.uploads.Store(id, u)
-	return u, nil
+	}, nil
 }
 
-// ResumeUpload returns an in-flight upload previously opened by NewUpload.
-// Sessions live in process memory (same v1 limit as ADR 8 for S3 multipart
-// state): a different instance cannot resume another process's upload.
-func (s *Store) ResumeUpload(id storage.UploadID) (*Upload, error) {
+// UploadState is what a suspended upload needs to continue somewhere else: how
+// long it is, the running hash of its bytes, and the backing store's own state.
+// The hash state is trusted because the caller keeps it where only the server
+// writes; Commit never hashes the staged bytes again.
+type UploadState struct {
+	Size    int64
+	Hash    []byte
+	Backend storage.UploadState
+}
+
+// Suspend ends this process's work on the upload and returns the state that
+// Resume needs. The upload cannot be used afterwards. Everything appended is
+// durable in the backing store when it returns.
+func (u *Upload) Suspend(ctx context.Context) (UploadState, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.done.Load() {
+		return UploadState{}, fmt.Errorf("suspending upload %s: %w", u.id, storage.ErrUploadNotFound)
+	}
+	hash, err := u.digester.MarshalBinary()
+	if err != nil {
+		return UploadState{}, fmt.Errorf("suspending upload %s: %w", u.id, err)
+	}
+	// The state is saved as the truth about the bytes, so they must be exactly
+	// the ones hashed. A writer that lost its lease and wrote late makes the
+	// lengths differ, and its request must not save.
+	if err := u.checkStagedLength(ctx, "suspending"); err != nil {
+		return UploadState{}, err
+	}
+	backend, err := u.store.blobs.SuspendUpload(ctx, u.id)
+	if err != nil {
+		return UploadState{}, fmt.Errorf("suspending upload %s: %w", u.id, err)
+	}
+	u.done.Store(true)
+	return UploadState{Size: u.digester.Size(), Hash: hash, Backend: backend}, nil
+}
+
+// Resume reopens an upload from the state Suspend returned. Bytes staged after
+// that state was taken are discarded, so a request that failed part way leaves
+// no trace. An upload the backing store no longer has is
+// storage.ErrUploadNotFound.
+func (s *Store) Resume(ctx context.Context, id storage.UploadID, state UploadState) (*Upload, error) {
 	if id == "" {
 		return nil, storage.ErrUploadNotFound
 	}
-	v, ok := s.uploads.Load(id)
-	if !ok {
-		return nil, storage.ErrUploadNotFound
+	digester, err := model.RestoreDigester(model.AlgorithmSHA256, state.Hash, state.Size)
+	if err != nil {
+		return nil, fmt.Errorf("resuming upload %s: %w: %w", id, storage.ErrUploadCorrupt, err)
 	}
-	u, ok := v.(*Upload)
-	if !ok || u.done.Load() {
-		s.uploads.Delete(id)
-		return nil, storage.ErrUploadNotFound
+	if err := s.blobs.ResumeUpload(ctx, id, state.Backend); err != nil {
+		return nil, fmt.Errorf("resuming upload %s: %w", id, err)
+	}
+	u := &Upload{store: s, id: id, digester: digester}
+	if err := u.checkStagedLength(ctx, "resuming"); err != nil {
+		return nil, err
 	}
 	return u, nil
 }
@@ -84,15 +121,15 @@ func (u *Upload) Digest() model.Digest { return u.digester.Digest() }
 func (u *Upload) Append(ctx context.Context, r io.Reader) (int64, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.touch()
-	defer u.touch()
 	if u.done.Load() {
 		return 0, fmt.Errorf("appending to upload %s: %w", u.id, storage.ErrUploadNotFound)
 	}
 
 	// Hash what the store accepted, not what the caller offered: the tee only
 	// sees bytes that made it into r's read, and Append reports what landed.
-	digested := u.digester.Tee(r)
+	// The reader also fails once ctx is done: a request that lost its lease must
+	// stop staging bytes at once, not when the copy happens to finish.
+	digested := u.digester.Tee(ctxReader{ctx: ctx, r: r})
 
 	staged, err := u.store.blobs.Append(ctx, u.id, digested)
 	if err != nil {
@@ -121,6 +158,15 @@ func (u *Upload) Commit(ctx context.Context, expected model.Digest, size int64) 
 	actual := u.digester.Digest()
 	actualSize := u.digester.Size()
 
+	// The digest covers what this upload hashed. If the store holds a different
+	// length, something else wrote to the staged bytes after they were hashed,
+	// such as a request that lost its lease and kept going, and those bytes were
+	// never verified: fail closed (security rule 2).
+	if err := u.checkStagedLength(ctx, "committing"); err != nil {
+		u.abortQuietly(ctx)
+		return storage.BlobInfo{}, err
+	}
+
 	if size >= 0 && actualSize != size {
 		u.abortQuietly(ctx)
 		return storage.BlobInfo{}, fmt.Errorf("committing upload %s: %w: received %d bytes, client claimed %d",
@@ -143,7 +189,6 @@ func (u *Upload) Commit(ctx context.Context, expected model.Digest, size int64) 
 		return storage.BlobInfo{}, err
 	}
 	u.done.Store(true)
-	u.store.uploads.Delete(u.id)
 
 	return storage.BlobInfo{Digest: actual, Size: actualSize}, nil
 }
@@ -156,7 +201,6 @@ func (u *Upload) Abort(ctx context.Context) error {
 		return nil
 	}
 	u.done.Store(true)
-	u.store.uploads.Delete(u.id)
 	return u.store.blobs.AbortUpload(ctx, u.id)
 }
 
@@ -166,35 +210,36 @@ func (u *Upload) Abort(ctx context.Context) error {
 // time an upload fails, and leaked staging objects are what fills a disk.
 func (u *Upload) abortQuietly(ctx context.Context) {
 	u.done.Store(true)
-	u.store.uploads.Delete(u.id)
 	_ = u.store.blobs.AbortUpload(context.WithoutCancel(ctx), u.id)
 }
 
-func (u *Upload) touch() { u.lastActive.Store(time.Now().UnixNano()) }
+// ctxReader fails reads once ctx is done.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
 
-// ExpireIdle aborts every upload session this process holds that was last
-// written to before olderThan, and reports how many it aborted. An upload in
-// the middle of a write is active by definition and is skipped.
-//
-// Sessions live in this process's memory, so this is the one cleanup that does
-// not go through the queue table: a job claimed by another process could not
-// reach them (ADR 20). Staging state in storage is purged separately, by
-// BlobStore.PurgeUploads, which also reaches what a crashed process left.
-func (s *Store) ExpireIdle(ctx context.Context, olderThan time.Time) int {
-	cutoff := olderThan.UnixNano()
-	n := 0
-	s.uploads.Range(func(_, v any) bool {
-		u, ok := v.(*Upload)
-		if !ok || u.lastActive.Load() >= cutoff || !u.mu.TryLock() {
-			return true
-		}
-		defer u.mu.Unlock()
-		if u.done.Load() {
-			return true
-		}
-		u.abortQuietly(ctx)
-		n++
-		return true
-	})
-	return n
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, fmt.Errorf("reading upload body: %w", context.Cause(c.ctx))
+	}
+	return c.r.Read(p)
+}
+
+// checkStagedLength compares the length the store holds with the length this
+// upload hashed, for the stores that can report it.
+func (u *Upload) checkStagedLength(ctx context.Context, doing string) error {
+	sizer, ok := u.store.blobs.(storage.UploadSizer)
+	if !ok {
+		return nil
+	}
+	staged, err := sizer.StagedSize(ctx, u.id)
+	if err != nil {
+		return fmt.Errorf("%s upload %s: %w", doing, u.id, err)
+	}
+	if staged != u.digester.Size() {
+		return fmt.Errorf("%s upload %s: %w: %d bytes staged but %d hashed",
+			doing, u.id, ErrStagedBytesChanged, staged, u.digester.Size())
+	}
+	return nil
 }

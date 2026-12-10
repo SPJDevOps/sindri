@@ -167,3 +167,67 @@ func TestDigester_TeeHashesTheStream(t *testing.T) {
 		t.Fatalf("Digest() = %v, want %v", got, want)
 	}
 }
+
+func TestRestoreDigester_ContinuesTheHashFromASavedState(t *testing.T) {
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{"SplitInTwo", []string{"first part, ", "second part"}},
+		{"SplitAcrossABlockBoundary", []string{strings.Repeat("a", 63), strings.Repeat("b", 130), "c"}},
+		{"AnEmptyFirstPart", []string{"", "only"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			whole := model.NewDigester(model.AlgorithmSHA256)
+			carried := model.NewDigester(model.AlgorithmSHA256)
+			for _, c := range tc.chunks {
+				_, _ = whole.Write([]byte(c))
+
+				state, err := carried.MarshalBinary()
+				if err != nil {
+					t.Fatalf("MarshalBinary: %v", err)
+				}
+				carried, err = model.RestoreDigester(model.AlgorithmSHA256, state, carried.Size())
+				if err != nil {
+					t.Fatalf("model.RestoreDigester: %v", err)
+				}
+				_, _ = carried.Write([]byte(c))
+			}
+			if carried.Digest() != whole.Digest() || carried.Size() != whole.Size() {
+				t.Fatalf("restored digester = %s (%d bytes), want %s (%d bytes)",
+					carried.Digest(), carried.Size(), whole.Digest(), whole.Size())
+			}
+		})
+	}
+}
+
+func TestRestoreDigester_RejectsStateItCannotUse(t *testing.T) {
+	tests := []struct {
+		name  string
+		algo  model.Algorithm
+		state []byte
+		n     int64
+	}{
+		{"GarbageState", model.AlgorithmSHA256, []byte("not a hash state"), 0},
+		{"EmptyState", model.AlgorithmSHA256, nil, 0},
+		{"NegativeLength", model.AlgorithmSHA256, mustState(t), -1},
+		{"UnknownAlgorithm", model.Algorithm("md5"), mustState(t), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := model.RestoreDigester(tc.algo, tc.state, tc.n); err == nil {
+				t.Fatal("model.RestoreDigester succeeded, want an error")
+			}
+		})
+	}
+}
+
+func mustState(t *testing.T) []byte {
+	t.Helper()
+	state, err := model.NewDigester(model.AlgorithmSHA256).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}

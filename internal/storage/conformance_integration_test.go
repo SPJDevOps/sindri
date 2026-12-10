@@ -56,6 +56,7 @@ func TestBlobStore_Conformance(t *testing.T) {
 		name     string
 		newStore storagetest.NewStoreFunc
 		reopen   storagetest.ReopenFunc
+		peers    storagetest.PeersFunc
 	}{
 		{
 			name:     "Filesystem",
@@ -63,6 +64,10 @@ func TestBlobStore_Conformance(t *testing.T) {
 			reopen: func(t *testing.T) (storage.BlobStore, func() storage.BlobStore) {
 				root := t.TempDir()
 				return openFS(t, root), func() storage.BlobStore { return openFS(t, root) }
+			},
+			peers: func(t *testing.T) (storage.BlobStore, storage.BlobStore) {
+				root := t.TempDir()
+				return openFS(t, root), openFS(t, root)
 			},
 		},
 		{
@@ -76,6 +81,10 @@ func TestBlobStore_Conformance(t *testing.T) {
 					return openS3(t, prefix)
 				}
 			},
+			peers: func(t *testing.T) (storage.BlobStore, storage.BlobStore) {
+				prefix := prefixFor(t)
+				return openS3(t, prefix), openS3(t, prefix)
+			},
 		},
 		{
 			name:     "S3WithMultipartCopy",
@@ -84,12 +93,16 @@ func TestBlobStore_Conformance(t *testing.T) {
 				prefix := prefixFor(t)
 				return openS3MultipartCopy(t, prefix), func() storage.BlobStore { return openS3MultipartCopy(t, prefix) }
 			},
+			peers: func(t *testing.T) (storage.BlobStore, storage.BlobStore) {
+				prefix := prefixFor(t)
+				return openS3MultipartCopy(t, prefix), openS3MultipartCopy(t, prefix)
+			},
 		},
 	}
 
 	for _, backend := range backends {
 		t.Run(backend.name, func(t *testing.T) {
-			storagetest.RunSuite(t, backend.newStore, storagetest.WithReopen(backend.reopen))
+			storagetest.RunSuite(t, backend.newStore, storagetest.WithReopen(backend.reopen), storagetest.WithPeers(backend.peers))
 		})
 	}
 }
@@ -133,10 +146,10 @@ func TestS3Store_PurgeAbortsAnAbandonedMultipartCopy(t *testing.T) {
 	if open() != 1 {
 		t.Fatal("the orphan was not created")
 	}
-	if n, err := s.PurgeUploads(t.Context(), time.Now().Add(-time.Hour)); err != nil || n != 0 || open() != 1 {
+	if n, err := s.PurgeUploads(t.Context(), time.Now().Add(-time.Hour), nil); err != nil || n != 0 || open() != 1 {
 		t.Fatalf("a recent orphan was purged: %d, %v", n, err)
 	}
-	if _, err := s.PurgeUploads(t.Context(), time.Now().Add(time.Hour)); err != nil {
+	if _, err := s.PurgeUploads(t.Context(), time.Now().Add(time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	if open() != 0 {
