@@ -178,3 +178,46 @@ func TestArtifactPage_ShowsDeliveriesToAdministratorsOnly(t *testing.T) {
 		}
 	}
 }
+
+func (e *env) instance(id, host, version, hash string, seenAgo time.Duration, stopped bool) {
+	e.t.Helper()
+	_, err := e.pool.Exec(e.t.Context(), `
+INSERT INTO instances (id, host, mode, version, config_hash, started_at, last_seen_at, stopped_at)
+VALUES ($1, $2, 'both', $3, $4, now() - interval '1 hour', now() - $5::interval,
+        CASE WHEN $6 THEN now() ELSE NULL END)`,
+		id, host, version, hash, fmt.Sprintf("%d seconds", int(seenAgo.Seconds())), stopped)
+	if err != nil {
+		e.t.Fatalf("seeding instance: %v", err)
+	}
+}
+
+func TestSystem_InstancesFromTheDatabase(t *testing.T) {
+	e := newEnv(t)
+	e.instance("node-a/1/aaaaaaaa", "node-a", "1.12.0", "hashhashhash1", 5*time.Second, false)
+	e.instance("node-b/1/bbbbbbbb", "node-b", "1.12.1", "hashhashhash2", 5*time.Second, false)
+	e.instance("node-c/1/cccccccc", "node-c", "1.11.0", "hashhashhash3", 10*time.Minute, false)
+	e.instance("node-d/1/dddddddd", "node-d", "1.11.0", "hashhashhash3", 10*time.Minute, true)
+	if _, err := e.pool.Exec(e.t.Context(), `
+INSERT INTO jobs (kind, state, created_by, lease_owner, started_at)
+VALUES ('gc', 'running', 'test', 'node-b/1/bbbbbbbb-scan', now())`); err != nil {
+		t.Fatal(err)
+	}
+	r := e.get("admin", "/ui/system")
+	if r.status != http.StatusOK {
+		t.Fatalf("status %d", r.status)
+	}
+	for _, want := range []string{"Mixed versions: 1.12.0, 1.12.1", "Config drift", "node-c/1/cccccccc", "stale", "stopped", "Running job"} {
+		if !strings.Contains(r.body, want) {
+			t.Errorf("the System page lacks %q", want)
+		}
+	}
+	// The job sits under node-b's row, not node-a's.
+	if a, b, j := strings.Index(r.body, "node-a/1/"), strings.Index(r.body, "node-b/1/"), strings.Index(r.body, "Running job"); !(b < j && (a > j || a < b)) || strings.Index(r.body[b:], "node-c/1/") < strings.Index(r.body[b:], "Running job") {
+		t.Errorf("the running job is not under node-b (a=%d b=%d job=%d)", a, b, j)
+	}
+	for _, user := range []string{"alice", "bob", ""} {
+		if r := e.get(user, "/ui/system"); r.status != http.StatusNotFound {
+			t.Errorf("/ui/system as %q: %d, want 404", user, r.status)
+		}
+	}
+}
