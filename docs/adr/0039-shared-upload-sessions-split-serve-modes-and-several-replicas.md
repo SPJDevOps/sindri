@@ -61,7 +61,9 @@ safe on a cluster.
   fingerprint is an HMAC-SHA256 keyed by a random per-deployment key in the
   database (`fingerprint_key`, written once with `ON CONFLICT DO NOTHING` and read
   back), so a hash an admin page shows cannot be used to guess a weak secret offline.
-  It covers what a reload applied, not the file: restart-only sections keep their
+  It covers only what the process loads from its own `sindri.yaml` (manifests
+  applied with `sindri apply` live in Postgres, shared by all replicas; `sindri diff`
+  compares those). It covers what a reload applied, not the file: restart-only sections keep their
   booted values until a restart.
 
 ## Rejected

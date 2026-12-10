@@ -269,6 +269,14 @@ be used to guess a weak secret offline. A relative `storage.path` is hashed as w
 mounting the file at another directory is not drift. The `purge_uploads` job deletes rows
 not seen for 7 days.
 
+The hash covers only what each process loads from its own `sindri.yaml`: the server
+sections, plus `repos:` and `lifecycle:` when they are declared there, hashed as the
+expanded long form so the short and long spellings hash equal. Manifests applied with
+`sindri apply` are reconciled once into Postgres and shared by every replica, so they
+cannot drift between replicas and are not part of the hash; in such setups it covers the
+server sections only. To compare manifests against the server, use `sindri diff`, which
+exits 1 on drift.
+
 The hash describes what is applied, not what the file says. A SIGHUP reload applies
 credentials, notifications, `auth.admins` and the repository and lifecycle declarations,
 and recomputes the hash. Every other section (`listen`, `publicUrl`, `storage`,
