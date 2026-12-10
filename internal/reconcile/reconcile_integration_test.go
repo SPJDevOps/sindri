@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -434,5 +435,92 @@ func TestReconcile_PruneIsOptIn(t *testing.T) {
 	}
 	if _, err := env.reg.GetRepository(t.Context(), "b"); !errors.Is(err, registry.ErrNotFound) {
 		t.Fatalf("pruned repository still exists: %v", err)
+	}
+}
+
+// Two replicas, or serve --config beside sindri apply, can reconcile at once.
+// Each plans from a snapshot and then writes, so without a lock they plan
+// against rows the other is about to change. The lock is the first statement:
+// a reconcile that cannot take it has read nothing.
+func TestReconcile_ConcurrentReconcilesSerialise(t *testing.T) {
+	env := newRecEnv(t, fixtureCredentials, fixtureHFCredentials)
+	ctx := t.Context()
+
+	// A holder standing in for a reconcile in progress on another replica.
+	holder, err := env.database.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(ctx) }()
+	if _, err := holder.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('sindri.reconcile'))"); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := env.rec.Reconcile(ctx, loadShort(t), reconcile.Options{Source: model.SourceFile, Scope: reconcile.Scope{Global: true}})
+		done <- err
+	}()
+
+	// The reconcile must be queued on the advisory lock, not running.
+	waitFor(t, "a reconcile waiting for the advisory lock", func() bool {
+		var waiting int
+		if err := env.database.Pool().QueryRow(ctx,
+			"SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted").Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		return waiting == 1
+	})
+	select {
+	case err := <-done:
+		t.Fatalf("Reconcile finished while another held the lock: %v", err)
+	default:
+	}
+	var repos int
+	if err := env.database.Pool().QueryRow(ctx, "SELECT count(*) FROM repositories").Scan(&repos); err != nil {
+		t.Fatal(err)
+	}
+	if repos != 0 {
+		t.Fatalf("a reconcile wrote %d repositories while the lock was held elsewhere", repos)
+	}
+
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Reconcile after the lock was released: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Reconcile did not finish after the lock was released")
+	}
+}
+
+func TestReconcile_ReconcilesRunningTogetherAllSucceed(t *testing.T) {
+	env := newRecEnv(t, fixtureCredentials, fixtureHFCredentials)
+	const n = 4
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, err := env.rec.Reconcile(t.Context(), loadShort(t), reconcile.Options{Source: model.SourceFile, Scope: reconcile.Scope{Global: true}})
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatalf("a concurrent Reconcile failed: %v", err)
+		}
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

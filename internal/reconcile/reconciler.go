@@ -99,6 +99,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, m *config.Manifests, opts Op
 		return res, fmt.Errorf("beginning reconcile: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// One reconcile at a time across every replica and both triggers. Each one
+	// computes its plan from a snapshot and then writes, so two running together
+	// can each plan against rows the other is about to change. The lock is
+	// transaction scoped: it is released by the commit or rollback, including
+	// when the process dies, and is the first statement so that the snapshot is
+	// read after it is held.
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('sindri.reconcile'))"); err != nil {
+		return res, fmt.Errorf("taking the reconcile lock: %w", err)
+	}
 	q := r.db.Queries().WithTx(tx)
 
 	snap, err := r.reg.Snapshot(ctx, q)
