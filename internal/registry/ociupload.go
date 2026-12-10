@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -147,17 +148,31 @@ func (r *Registry) AppendBlobUpload(ctx context.Context, repoName, actor string,
 			return row.Size, r.leaseCause(lctx, fmt.Errorf("appending to upload %s: %w", id, err))
 		}
 	}
-	state, err := up.Suspend(lctx)
+	// The body is in. Stop renewing before the save: a tick that found the
+	// lease gone after the work succeeded would cancel the request and turn a
+	// good save into a 416. Fencing by the token still catches a lost lease.
+	stop()
+	if errors.Is(context.Cause(lctx), ErrUploadBusy) {
+		r.discardUpload(ctx, up, id, tok)
+		return row.Size, ErrUploadBusy
+	}
+	// What follows must not be undone by the client hanging up after sending
+	// its body: its chunk would be lost and its retry would find the session
+	// leased until the lease ran out.
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	state, err := up.Suspend(cctx)
 	if err != nil {
 		r.releaseUpload(ctx, id, tok)
-		return row.Size, r.leaseCause(lctx, err)
+		return row.Size, err
 	}
-	saved, err := r.q.SaveUploadSession(lctx, db.SaveUploadSessionParams{
+	saved, err := r.q.SaveUploadSession(cctx, db.SaveUploadSessionParams{
 		ID: string(id), LeaseToken: tok,
 		Size: state.Size, HashState: state.Hash, BackendState: state.Backend,
 	})
 	if err != nil {
-		return row.Size, r.leaseCause(lctx, fmt.Errorf("saving upload %s: %w", id, err))
+		r.releaseUpload(ctx, id, tok)
+		return row.Size, fmt.Errorf("saving upload %s: %w", id, err)
 	}
 	if saved == 0 {
 		// The lease was lost while the request ran: another replica owns the
@@ -337,9 +352,12 @@ func (r *Registry) holdUploadLease(ctx context.Context, id storage.UploadID, tok
 			}
 		}
 	}()
+	var once sync.Once
 	return lctx, func() {
-		close(done)
-		cancel(nil)
+		once.Do(func() {
+			close(done)
+			cancel(nil)
+		})
 	}
 }
 
@@ -362,6 +380,11 @@ func (r *Registry) resumeUpload(ctx context.Context, id storage.UploadID, tok pg
 	if errors.Is(err, storage.ErrUploadNotFound) {
 		r.endSession(ctx, id, tok)
 		return nil, err
+	}
+	if errors.Is(err, storage.ErrUploadCorrupt) {
+		// It can never be resumed: end it, and tell the client it is unknown.
+		r.endSession(ctx, id, tok)
+		return nil, fmt.Errorf("%w: %w", storage.ErrUploadNotFound, err)
 	}
 	r.releaseUpload(ctx, id, tok)
 	return nil, err
@@ -395,8 +418,10 @@ func (r *Registry) abortSession(ctx context.Context, row db.UploadSession, tok p
 	id := storage.UploadID(row.ID)
 	up, err := r.cas.Resume(ctx, id, sessionState(row))
 	switch {
-	case errors.Is(err, storage.ErrUploadNotFound):
-		// Nothing is staged any more; only the row is left.
+	case errors.Is(err, storage.ErrUploadNotFound), errors.Is(err, storage.ErrUploadCorrupt):
+		// Nothing usable is staged any more; only the row is left. For a
+		// corrupt state, whatever the store still holds is no longer live once
+		// the row is gone, and the purge reclaims it after its age floor.
 	case err != nil:
 		if !keepLeaseOnFailure {
 			r.releaseUpload(ctx, id, tok)

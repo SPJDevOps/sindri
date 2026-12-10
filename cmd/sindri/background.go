@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -69,37 +70,50 @@ func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 			// it is read, and what is purged is judged against the table as it
 			// stands, so nothing a session still owns is touched.
 			cutoff := time.Now().Add(-cfg.Retention.UploadMaxIdle.Duration())
+			// One step failing must not stop the others: the purge, the jobs'
+			// retention and the HF staging would otherwise never run again
+			// behind one session that cannot be expired. The errors are joined
+			// and returned at the end, so the job still reports them.
+			var failures []error
 			sessions, err := a.reg.ExpireUploadSessions(ctx, cutoff)
 			if err != nil {
-				return nil, fmt.Errorf("expiring idle upload sessions: %w", err)
+				a.logger.ErrorContext(ctx, "expiring idle upload sessions", "error", err, "expired", sessions)
+				failures = append(failures, fmt.Errorf("expiring idle upload sessions: %w", err))
 			}
+			var uploads int
 			live, err := a.reg.LiveUploadIDs(ctx)
 			if err != nil {
-				return nil, err
-			}
-			// A backing store dates an upload by when it began, so a session
-			// opened between the snapshot above and the purge looks old only if
-			// it is old: the purge never goes closer than a day.
-			uploads, err := a.blobs.PurgeUploads(ctx, earlier(cutoff, time.Now().Add(-orphanStagingFloor)), live)
-			if err != nil {
-				return nil, fmt.Errorf("purging staged uploads: %w", err)
+				// Without the live set nothing staged can be judged.
+				failures = append(failures, err)
+			} else {
+				// A backing store dates an upload by when it began, so a session
+				// opened between the snapshot above and the purge looks old only if
+				// it is old: the purge never goes closer than a day.
+				uploads, err = a.blobs.PurgeUploads(ctx, earlier(cutoff, time.Now().Add(-orphanStagingFloor)), live)
+				if err != nil {
+					failures = append(failures, fmt.Errorf("purging staged uploads: %w", err))
+				}
 			}
 			// Before the jobs go: a delivery whose job ended without
 			// recording an outcome would otherwise read pending forever.
 			deliveries, err := notify.SweepOrphaned(ctx, a.db.Queries())
 			if err != nil {
-				return nil, err
+				return nil, errors.Join(append(failures, err)...)
 			}
 			jobs, err := a.queue.DeleteFinished(ctx, finishedJobRetention)
 			if err != nil {
-				return nil, err
+				return nil, errors.Join(append(failures, err)...)
 			}
 			// Rows only; the collector reclaims what no other root reaches.
 			staging, err := a.reg.PurgeExpiredHFStaging(ctx)
 			if err != nil {
+				return nil, errors.Join(append(failures, err)...)
+			}
+			res, err := json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging})
+			if err != nil {
 				return nil, err
 			}
-			return json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging})
+			return res, errors.Join(failures...)
 		},
 		jobRotateHFKey: func(ctx context.Context, _ queue.Job) (json.RawMessage, error) {
 			rot, err := a.reg.RotateHFSigningKey(ctx, false, registry.HFKeyRotateAfter)
