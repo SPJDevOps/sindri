@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spj/sindri/internal/db"
@@ -76,10 +77,11 @@ const (
 	DefaultDecisionBuffer     = 4096
 	DefaultDecisionBatch      = 200
 	DefaultDecisionFlushEvery = time.Second
-	// decisionWriteTimeout bounds one batch insert, including the last one on
-	// shutdown, which runs after the process was told to stop.
-	decisionWriteTimeout = 10 * time.Second
 )
+
+// decisionWriteTimeout bounds one batch insert while running, and the whole
+// drain on shutdown. A variable so a test can shorten it.
+var decisionWriteTimeout = 10 * time.Second
 
 // DecisionLogOptions tunes a DecisionLog. Zero values take the defaults.
 type DecisionLogOptions struct {
@@ -108,8 +110,11 @@ type DecisionLog struct {
 
 	mu     sync.RWMutex
 	closed bool
-	ch     chan DecisionRecord
-	done   chan struct{}
+	// draining is set by Close before the channel closes, so the writer
+	// knows the process is stopping and bounds the rest of its work.
+	draining atomic.Bool
+	ch       chan DecisionRecord
+	done     chan struct{}
 	// writeCtx carries ctx's values but not its cancellation, so the final
 	// flush survives the shutdown that triggered it.
 	writeCtx context.Context
@@ -169,6 +174,7 @@ func (l *DecisionLog) Close() {
 	l.mu.Lock()
 	if !l.closed {
 		l.closed = true
+		l.draining.Store(true)
 		close(l.ch)
 	}
 	l.mu.Unlock()
@@ -180,17 +186,42 @@ func (l *DecisionLog) run() {
 	t := time.NewTicker(l.every)
 	defer t.Stop()
 	pending := make([]DecisionRecord, 0, l.batch)
+	// Once Close has been called, every remaining write shares one deadline,
+	// and after the first failure the rest is counted as dropped unwritten:
+	// a database that is down must not hold shutdown for one timeout per batch.
+	var drainCtx context.Context
+	var drainCancel context.CancelFunc
+	defer func() {
+		if drainCancel != nil {
+			drainCancel()
+		}
+	}()
+	var drainFailed bool
 	flush := func() {
 		if len(pending) == 0 {
 			return
 		}
-		ctx, cancel := context.WithTimeout(l.writeCtx, decisionWriteTimeout)
-		defer cancel()
+		defer func() { pending = pending[:0] }()
+		var ctx context.Context
+		if l.draining.Load() {
+			if drainFailed {
+				l.onDrop(len(pending))
+				return
+			}
+			if drainCtx == nil {
+				drainCtx, drainCancel = context.WithTimeout(l.writeCtx, decisionWriteTimeout) //nolint:gosec // G118: drainCancel is deferred in run, so it outlives every flush of the drain
+			}
+			ctx = drainCtx
+		} else {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(l.writeCtx, decisionWriteTimeout)
+			defer cancel()
+		}
 		if err := l.sink.InsertDecisions(ctx, pending); err != nil {
 			l.logger.WarnContext(ctx, "recording admission decisions failed; the batch is dropped", "records", len(pending), "error", err)
 			l.onDrop(len(pending))
+			drainFailed = l.draining.Load()
 		}
-		pending = pending[:0]
 	}
 	for {
 		select {

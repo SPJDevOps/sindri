@@ -372,17 +372,44 @@ func TestDecisions_EveryAnswerIsRecordedWithItsCaller(t *testing.T) {
 func TestDecisions_RejectsMalformedContext(t *testing.T) {
 	env := newIdentityEnv(t)
 	d := "sha256:" + strings.Repeat("0", 64)
-	for name, q := range map[string]string{
-		"ClusterWithSpace":  "cluster=a%20b",
-		"NamespaceWithHTML": "namespace=%3Cb%3E",
-		"WorkloadTooLong":   "workload=" + strings.Repeat("a", 254),
+	for name, tc := range map[string]struct {
+		query string
+		want  int
+	}{
+		"ClusterWithSpace":       {"cluster=a%20b", http.StatusBadRequest},
+		"NamespaceWithHTML":      {"namespace=%3Cb%3E", http.StatusBadRequest},
+		"WorkloadTooLong":        {"workload=" + strings.Repeat("a", 254), http.StatusBadRequest},
+		"WorkloadAtTheLongestOK": {"workload=" + strings.Repeat("a", 253), http.StatusOK},
 	} {
 		t.Run(name, func(t *testing.T) {
-			res := env.do(t, http.MethodGet, "/api/v1/decisions?digest="+d+"&environment=prod&"+q, "")
-			if res.StatusCode != http.StatusBadRequest || !strings.Contains(res.Body, "INVALID_ARGUMENT") {
-				t.Fatalf("%d %s, want 400 INVALID_ARGUMENT", res.StatusCode, res.Body)
+			res := env.do(t, http.MethodGet, "/api/v1/decisions?digest="+d+"&environment=prod&"+tc.query, "")
+			if res.StatusCode != tc.want {
+				t.Fatalf("%d %s, want %d", res.StatusCode, res.Body, tc.want)
+			}
+			if tc.want == http.StatusBadRequest && !strings.Contains(res.Body, "INVALID_ARGUMENT") {
+				t.Fatalf("body %s, want INVALID_ARGUMENT", res.Body)
 			}
 		})
+	}
+	// Only the accepted call may have left a record. Wait past the writer's
+	// flush interval so a wrongly recorded rejection would have landed.
+	deadline := time.Now().Add(10 * time.Second)
+	var n int
+	for time.Now().Before(deadline) {
+		if err := env.database.Pool().QueryRow(t.Context(), `SELECT count(*) FROM admission_decisions`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := env.database.Pool().QueryRow(t.Context(), `SELECT count(*) FROM admission_decisions`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("recorded %d decisions, want 1 (only the accepted call)", n)
 	}
 }
 

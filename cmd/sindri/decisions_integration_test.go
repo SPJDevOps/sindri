@@ -63,3 +63,27 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 	}
 	t.Fatalf("timed out waiting for %s", what)
 }
+
+func TestPurge_OldDecisionsAreDeletedInBatchesUntilNoneRemain(t *testing.T) {
+	database := testsupport.MigratedDB(t)
+	a := &app{db: database}
+	const old = decisionDeleteBatch*2 + 17
+	if _, err := database.Pool().Exec(t.Context(),
+		`INSERT INTO admission_decisions (at, digest, environment, decision, reason, subject)
+		 SELECT now() - interval '40 days', 'sha256:00', 'prod', 'denied', 'not_approved', 'old' FROM generate_series(1, $1)`, old); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+	if _, err := database.Pool().Exec(t.Context(),
+		`INSERT INTO admission_decisions (at, digest, environment, decision, reason, subject)
+		 VALUES (now(), 'sha256:00', 'prod', 'denied', 'not_approved', 'fresh')`); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+	n, err := a.deleteOldDecisions(t.Context(), time.Now().Add(-30*24*time.Hour))
+	if err != nil || n != old {
+		t.Fatalf("deleteOldDecisions = %d, %v; want %d", n, err, old)
+	}
+	var left int
+	if err := database.Pool().QueryRow(t.Context(), `SELECT count(*) FROM admission_decisions WHERE subject = 'fresh'`).Scan(&left); err != nil || left != 1 {
+		t.Fatalf("fresh rows left = %d, %v; want 1", left, err)
+	}
+}

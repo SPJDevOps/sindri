@@ -26,9 +26,12 @@ type fakeSink struct {
 
 func newFakeSink() *fakeSink { return &fakeSink{wrote: make(chan struct{}, 100)} }
 
-func (f *fakeSink) InsertDecisions(_ context.Context, batch []DecisionRecord) error {
+func (f *fakeSink) InsertDecisions(ctx context.Context, batch []DecisionRecord) error {
 	if f.gate != nil {
 		<-f.gate
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	f.mu.Lock()
 	f.batches = append(f.batches, append([]DecisionRecord(nil), batch...))
@@ -140,6 +143,43 @@ func TestDecisionLog_DropsWhenTheBufferIsFullAndCountsIt(t *testing.T) {
 	}
 	if total != 3 {
 		t.Fatalf("written = %d, want 3 (1 in flight + 2 buffered)", total)
+	}
+}
+
+// stuckSink blocks every write until its context is done, like a database
+// that accepts connections and never answers.
+type stuckSink struct{ calls atomic.Int64 }
+
+func (s *stuckSink) InsertDecisions(ctx context.Context, _ []DecisionRecord) error {
+	s.calls.Add(1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestDecisionLog_CloseInAnOutageIsBoundedByOneDeadline(t *testing.T) {
+	old := decisionWriteTimeout
+	decisionWriteTimeout = 200 * time.Millisecond
+	defer func() { decisionWriteTimeout = old }()
+
+	sink := &stuckSink{}
+	var dropped atomic.Int64
+	const records = 40
+	l := NewDecisionLog(t.Context(), sink, DecisionLogOptions{
+		Buffer: records, Batch: 2, FlushEvery: time.Hour, Logger: quiet(),
+		OnDrop: func(n int) { dropped.Add(int64(n)) },
+	})
+	// Hold the writer in its first (stuck) write while the buffer fills, so
+	// the drain has ~19 further batches to get through.
+	for i := range records {
+		l.Record(rec(i))
+	}
+	start := time.Now()
+	l.Close()
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("Close took %s with a stuck database; want about one deadline (%s), not one per batch", took, decisionWriteTimeout)
+	}
+	if got := dropped.Load(); got != records {
+		t.Fatalf("dropped = %d, want %d: every record is written or counted", got, records)
 	}
 }
 

@@ -13,11 +13,24 @@ import (
 )
 
 const deleteAdmissionDecisionsBefore = `-- name: DeleteAdmissionDecisionsBefore :execrows
-DELETE FROM admission_decisions WHERE at < $1
+DELETE FROM admission_decisions
+WHERE id IN (
+    SELECT d.id FROM admission_decisions d
+    WHERE d.at < $1
+    ORDER BY d.at
+    LIMIT $2
+)
 `
 
-func (q *Queries) DeleteAdmissionDecisionsBefore(ctx context.Context, cutoff time.Time) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteAdmissionDecisionsBefore, cutoff)
+type DeleteAdmissionDecisionsBeforeParams struct {
+	Cutoff  time.Time `json:"cutoff"`
+	MaxRows int32     `json:"max_rows"`
+}
+
+// At most @max_rows per call, oldest first, so a large backlog is removed in
+// bounded transactions; the caller repeats until fewer were deleted.
+func (q *Queries) DeleteAdmissionDecisionsBefore(ctx context.Context, arg DeleteAdmissionDecisionsBeforeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteAdmissionDecisionsBefore, arg.Cutoff, arg.MaxRows)
 	if err != nil {
 		return 0, err
 	}
