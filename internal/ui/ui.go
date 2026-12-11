@@ -166,12 +166,13 @@ func parsePages() (map[string]*template.Template, error) {
 }
 
 var funcs = template.FuncMap{
-	"asset": func(name string) string { return Prefix + "/static/" + web.Version + "/" + name },
-	"short": shortDigest,
-	"bytes": humanBytes,
-	"ago":   func(t time.Time) template.HTML { return timeTag(t, ago(t)) },
-	"stage": func(name string, revoked bool) stageView { return stageView{Name: name, Revoked: revoked} },
-	"when":  func(t time.Time) template.HTML { return timeTag(t, t.UTC().Format(time.RFC3339)) },
+	"asset":     func(name string) string { return Prefix + "/static/" + web.Version + "/" + name },
+	"short":     shortDigest,
+	"bytes":     humanBytes,
+	"ago":       func(t time.Time) template.HTML { return timeTag(t, ago(t)) },
+	"stage":     func(name string, revoked bool) stageView { return stageView{Name: name, Revoked: revoked} },
+	"signature": func(state, signer string) signatureView { return signatureView{State: state, Signer: signer} },
+	"when":      func(t time.Time) template.HTML { return timeTag(t, t.UTC().Format(time.RFC3339)) },
 }
 
 // securityHeaders goes on every response, pages and assets alike.

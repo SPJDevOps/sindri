@@ -306,6 +306,8 @@ a.stat:hover { background: var(--surface-2); color: var(--text); text-decoration
 .row:first-child { border-top: 0; }
 .row .primary { min-width: 0; overflow-wrap: anywhere; }
 .row .secondary { flex: none; color: var(--text-faint); font-size: var(--text-sm); }
+.row.fetch { display: block; padding-top: var(--space-1); }
+.row.fetch .hint { margin-bottom: var(--space-1); }
 .row.empty { color: var(--text-faint); justify-content: center; }
 
 /* Pagination and "load more". The pager is plain links; load more is the

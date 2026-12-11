@@ -2,14 +2,17 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/spj/sindri/internal/auth"
@@ -17,6 +20,7 @@ import (
 	"github.com/spj/sindri/internal/lifecycle"
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
+	"github.com/spj/sindri/internal/sigverify"
 )
 
 // maxDocument bounds the blob the artifact page reads to show a manifest. A
@@ -676,6 +680,43 @@ type sectionLink struct {
 type evidenceRow struct {
 	evidence.Evidence
 	Scan *scanSummary
+	// SBOM is set only on an SBOM Sindri's own worker produced, for the same
+	// reason as Scan.
+	SBOM *sbomSummary
+	// Path is the API route that returns the document, and Curl fetches it.
+	// Documents are never served by the UI (ADR 21), so the page shows how to
+	// ask the API, which authorizes the read.
+	Path string
+	Curl string
+}
+
+// sbomSummary is what the page shows about a Sindri SBOM: its format, from the
+// media type, and how many components the worker counted. Components is a dash
+// for an SBOM that predates the count.
+type sbomSummary struct {
+	Format     string
+	Components string
+}
+
+// sbomMetadata is what the worker writes on its SBOM evidence that the page
+// reads (internal/scan evidenceMetadata).
+type sbomMetadata struct {
+	Producer       string `json:"producer"`
+	ComponentCount *int   `json:"component_count"`
+}
+
+// sbomFormat names an SBOM format from its media type; an unknown one is shown
+// as it is.
+func sbomFormat(mediaType string) string {
+	base, _, _ := strings.Cut(mediaType, ";")
+	switch strings.ToLower(strings.TrimSpace(base)) {
+	case "application/vnd.cyclonedx+json", "application/vnd.cyclonedx+xml":
+		return "CycloneDX"
+	case "application/spdx+json", "text/spdx":
+		return "SPDX"
+	default:
+		return mediaType
+	}
 }
 
 // scanSummary is what a Sindri scan found, read from the metadata the worker
@@ -697,11 +738,27 @@ type severityCount struct {
 // with Trivy's UNKNOWN last.
 var summarySeverities = []string{"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}
 
-// newEvidenceRow summarises a Sindri scan's findings. Metadata it cannot
+// newEvidenceRow summarises a Sindri scan's findings or a Sindri SBOM, and
+// says how to fetch the document from the API at base. Metadata it cannot
 // read leaves the row without a summary rather than failing the page: the
 // gate, not the page, decides what a scan means.
-func newEvidenceRow(ev evidence.Evidence) evidenceRow {
+func newEvidenceRow(ev evidence.Evidence, base string) evidenceRow {
 	row := evidenceRow{Evidence: ev}
+	if ev.ID != "" {
+		row.Path = "/api/v1/subjects/" + ev.Subject.String() + "/evidence/" + ev.ID
+		row.Curl = `curl -fsS -H "Authorization: Bearer $SINDRI_TOKEN" ` + shellSingleQuote(base+row.Path)
+	}
+	if ev.Type == model.EvidenceSBOM && len(ev.Metadata) > 0 {
+		var meta sbomMetadata
+		if err := json.Unmarshal(ev.Metadata, &meta); err == nil && meta.Producer == "sindri" {
+			s := &sbomSummary{Format: sbomFormat(ev.MediaType), Components: "-"}
+			if meta.ComponentCount != nil {
+				s.Components = strconv.Itoa(*meta.ComponentCount)
+			}
+			row.SBOM = s
+		}
+		return row
+	}
 	if ev.Type != model.EvidenceScan || len(ev.Metadata) == 0 {
 		return row
 	}
@@ -746,11 +803,26 @@ type artifactPage struct {
 	StateRepos  []string
 	Stages      []stageRow
 	Evidence    []evidenceRow
-	Vulns       []vulnPanel
-	IsIndex     bool
-	Layers      []layerRow
-	Platforms   []platformRow
-	Document    string
+	// Referrers are the manifests that name this digest as their subject, in a
+	// hosted OCI repository. ShowReferrers draws the section; it is never
+	// evidence (ADR 32), so the two stay apart.
+	Referrers     []referrerRow
+	ReferrersMore bool
+	ShowReferrers bool
+	hasBundle     bool
+	// hasSubject is set when this page's own manifest names a subject, so the
+	// page is itself a referrer.
+	hasSubject bool
+	// EvidenceFallback is set when publicUrl is not configured and the fetch
+	// commands use the address the page was loaded from.
+	EvidenceFallback bool
+	ociHosted        bool
+	repoID           uuid.UUID
+	Vulns            []vulnPanel
+	IsIndex          bool
+	Layers           []layerRow
+	Platforms        []platformRow
+	Document         string
 	// Deliveries are the webhook deliveries about this digest, for administrators.
 	Deliveries []deliveryRow
 	// Use is the pull or install section. Manage holds the management API
@@ -759,6 +831,24 @@ type artifactPage struct {
 	Use       *usePanel
 	Manage    []cmdStep
 	TokenDocs string
+}
+
+// repoUUID is the repository's id as the evidence rows carry it, or uuid.Nil
+// when it does not parse, which never matches a verification.
+func repoUUID(repo model.Repository) uuid.UUID {
+	id, err := uuid.Parse(repo.ID)
+	if err != nil {
+		return uuid.Nil
+	}
+	return id
+}
+
+// referrerRow is one manifest that refers to the page's digest.
+type referrerRow struct {
+	ArtifactType string
+	Digest       string
+	Href         string
+	Size         int64
 }
 
 // artifactPage shows one digest as placed in one repository: its identity,
@@ -779,6 +869,8 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 
 	image := r.URL.Query().Get("image")
 	data := artifactPage{
+		repoID:    repoUUID(repo),
+		ociHosted: repo.Type == model.RepoTypeHosted && repo.Protocol == model.ProtocolOCI,
 		chrome: h.chrome(r, shortDigest(digest.String()),
 			crumb{"repositories", Prefix + "/"}, crumb{repo.Name, repoHref(repo.Name)}, crumb{shortDigest(digest.String()), ""}),
 		Repo:     repo.Name,
@@ -808,6 +900,16 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 	if err := h.names(r, &data, repo, image, digest, all, visible); err != nil {
 		h.fail(w, r, err)
 		return
+	}
+
+	// Referrers are read per repository, after placement, so only manifests
+	// placed here are listed (I2). A proxy repository has none: it holds no
+	// referrers of its own to show, and the page must not borrow a hosted one's.
+	if data.ociHosted {
+		if err := h.referrers(ctx, &data, repo, image, digest); err != nil {
+			h.registryError(w, r, err)
+			return
+		}
 	}
 
 	// Proxy content has no identity. A subject, its owners, evidence, scans,
@@ -841,9 +943,51 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 			return
 		}
 	}
+	if data.hasSubject && data.Verdict != nil {
+		// A referrer is not itself signed or unsigned; the state belongs to
+		// its subject's page.
+		data.Verdict.Signature = signatureView{}
+	}
+	data.ShowReferrers = data.ociHosted && (len(data.Referrers) > 0 || data.HasIdentity)
 	h.commands(r, &data, repo, image, digest)
 	data.Sections = sectionsOf(&data)
 	h.render(w, r, "artifact", "", http.StatusOK, data)
+}
+
+// referrerLimit bounds how many referrers the Referrers section lists, as
+// alsoPlacedLimit bounds "Also placed in".
+// It is a variable so a test can lower it.
+var referrerLimit int32 = 50
+
+// referrers lists the manifests of repo that name digest as their subject,
+// capped at referrerLimit, and notes whether any of them is a Sigstore
+// bundle. Past the cap it asks for a bundle by type, so the cap cannot hide one.
+func (h *handler) referrers(ctx context.Context, data *artifactPage, repo model.Repository, image string, digest model.Digest) error {
+	page, err := h.opts.Registry.ListReferrers(ctx, repo.Name, digest, "", "", referrerLimit)
+	if err != nil {
+		return err
+	}
+	for _, ref := range page.Items {
+		data.Referrers = append(data.Referrers, referrerRow{
+			ArtifactType: ref.ArtifactType, Digest: ref.Digest.String(), Href: artifactHref(repo.Name, image, ref.Digest), Size: ref.Size,
+		})
+	}
+	data.ReferrersMore = page.NextCursor != ""
+	for _, ref := range page.Items {
+		if ref.ArtifactType == sigverify.BundleArtifactType {
+			data.hasBundle = true
+		}
+	}
+	if data.hasBundle || !data.ReferrersMore {
+		return nil
+	}
+	// The list was capped before a bundle showed up, so ask for one by type.
+	bundles, err := h.opts.Registry.ListReferrers(ctx, repo.Name, digest, sigverify.BundleArtifactType, "", 1)
+	if err != nil {
+		return err
+	}
+	data.hasBundle = len(bundles.Items) > 0
+	return nil
 }
 
 // alsoPlacedLimit bounds how many other repositories "Also placed in" names.
@@ -945,6 +1089,9 @@ func sectionsOf(data *artifactPage) []sectionLink {
 		s = append(s, sectionLink{"lifecycle", "Lifecycle"}, sectionLink{"vulnerabilities", "Vulnerabilities"},
 			sectionLink{"evidence", "Evidence"}, sectionLink{"provenance", "Provenance"})
 	}
+	if data.ShowReferrers {
+		s = append(s, sectionLink{"referrers", "Referrers"})
+	}
 	if len(data.Layers) > 0 || len(data.Platforms) > 0 {
 		s = append(s, sectionLink{"contents", "Contents"})
 	}
@@ -1010,12 +1157,17 @@ func (h *handler) identity(r *http.Request, data *artifactPage, s lifecycle.Subj
 	if err != nil {
 		return err
 	}
+	base, fallback := h.origin(r)
+	data.EvidenceFallback = fallback
 	for _, e := range ev {
-		data.Evidence = append(data.Evidence, newEvidenceRow(e))
+		data.Evidence = append(data.Evidence, newEvidenceRow(e, base))
 	}
 	data.Vulns = newVulnPanels(ev)
 	if !data.Upstream {
 		v := newVerdict(s.States, data.Repo, position, ev)
+		if data.ociHosted {
+			v.Signature = signatureOf(ev, data.repoID, data.hasBundle)
+		}
 		data.Verdict = &v
 	}
 	return nil
@@ -1042,6 +1194,7 @@ func (h *handler) manifest(r *http.Request, data *artifactPage, repo model.Repos
 			return nil //nolint:nilerr // not an index after all: the page shows the digest alone
 		}
 		data.IsIndex = true
+		data.hasSubject = idx.Subject != nil
 		if err := h.platforms(r, data, repo, image, idx.Manifests); err != nil {
 			return err
 		}
@@ -1050,6 +1203,7 @@ func (h *handler) manifest(r *http.Request, data *artifactPage, repo model.Repos
 		if json.Unmarshal(man.Body, &m) != nil {
 			return nil //nolint:nilerr // not a manifest after all: the page shows the digest alone
 		}
+		data.hasSubject = m.Subject != nil
 		h.layers(r, data, repo, image, m)
 	default:
 		return nil

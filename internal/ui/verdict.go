@@ -31,6 +31,9 @@ type verdictView struct {
 	// NewFindings is set when the newest scan came after the approval and found
 	// worse than the scan before it.
 	NewFindings bool
+	// Signature is the signature pill. Its State is empty where the strip
+	// draws none.
+	Signature signatureView
 }
 
 // verdictStage reads one repository's lifecycle state. The highest stage the
