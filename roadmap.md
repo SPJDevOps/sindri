@@ -844,6 +844,9 @@ publish is scanned, and promotion is refused above a severity.
 | 17, Dec 3–6 (closed early) | M15 Hugging Face ✅ | SIN-129, 47, 130, 131, 132, 111, 137; 139, 142 | v1.10.0, v1.10.1 ✅ |
 | 18, Dec 8 (closed early) | M15 Xet upload ✅ | SIN-136; 143 follow-up | v1.11.0 ✅ |
 | 19, Dec 10–27 | M13 high availability ✅ | SIN-71, 133, 134, 113 (UI for replicas); SIN-148 split out | v1.12.0 |
+| 20, Dec 11–20 | M14 admission webhook | SIN-40, 148, 110 | v1.13.0 |
+| 21, Dec 21–27 | Release hardening | SIN-146, 145, 147, 143, 58 | v1.14.0 |
+| 22, Dec 28–Jan 3 | UI views | SIN-102, 101, 104, 95 | v1.15.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
 week. Sprint 7 closed early on Nov 6, so Sprint 8 started on Nov 9 and Sprints 9 and 10
@@ -899,7 +902,18 @@ half). SIN-40's split serve modes moved to SIN-133 in M13. The air-gapped import
 (SIN-123, ADR 35, proposed) is not scheduled. If hosted Hugging Face upload (SIN-130) runs
 long, it takes its own sprint and HA moves back a week.
 
-Not scheduled: SIN-58 (the npm tarball parser on Windows) from the hardening epic. SIN-118, an optional `format: slack` on a webhook so a notification can post
+Planned on 2026-12-11, the day after v1.12.0. Sprint 20 started the same day and finishes
+M14: the admission webhook (SIN-40), the decisions view it feeds (SIN-148), and referrers
+and signature state on the artifact page (SIN-110), so that a refused deployment can be
+explained from the UI. Sprint 21 hardens Sindri's own releases: a registry that sells
+supply-chain security signs and attests what it ships (SIN-146, with a Windows client
+build), and SIN-145 shows how to drive Sindri from CI and ArgoCD. SIN-147 is the CRD
+decision only, written beside that guide, and SIN-58 runs on Windows once SIN-146 builds
+there; SIN-143 is filler. Sprint 22 takes four views from the UI epic that answer the first
+questions people bring: home (SIN-102), search (SIN-101), environments (SIN-104), and the
+lifecycle timeline with what blocks the next stage (SIN-95).
+
+Not scheduled: SIN-118, an optional `format: slack` on a webhook so a notification can post
 straight to a Slack incoming webhook, waits for what adopters ask for in that window; it
 needs its own ADR, because ADR 34 left Slack formatting out. SIN-80 shipped in Sprint 10, SIN-83 and SIN-86 (the gate scripts' leaked
 Docker volumes) in Sprint 12, and SIN-73, 75, 81, 82, 84, 85 and 116 shipped in Sprint 13 as v1.5.1.
