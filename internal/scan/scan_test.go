@@ -655,7 +655,13 @@ func TestRun_ImageAttachesSbomAndScanWithProducerMetadata(t *testing.T) {
 			if _, ok := meta["vulnerabilities"]; ok {
 				t.Errorf("sbom metadata carries vulnerabilities: %v", meta)
 			}
+			if meta["component_count"] != float64(1) {
+				t.Errorf("sbom component_count = %v, want the fixture's 1 component", meta["component_count"])
+			}
 			continue
+		}
+		if _, ok := meta["component_count"]; ok {
+			t.Errorf("scan metadata carries component_count: %v", meta)
 		}
 		vulns, ok := meta["vulnerabilities"].([]any)
 		if !ok || len(vulns) != 2 {
@@ -1495,5 +1501,35 @@ func TestRun_ChildDescribedAsManifestButAnIndexFailsPermanentlyWithNoEvidence(t 
 	res, err := f.scanner(Options{Trivy: "/nonexistent"}).Handle(t.Context(), f.job(idx, "oci-index"))
 	if !errors.Is(err, worker.ErrPermanent) || !strings.Contains(fmt.Sprint(err), liar.String()) || len(f.ev.attached) != 0 {
 		t.Fatalf("result = %s, err = %v (attached %d), want a permanent error naming %s", res, err, len(f.ev.attached), liar)
+	}
+}
+
+func TestCountComponents(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		body    string
+		want    int
+		wantErr bool
+	}{
+		{name: "two components", body: `{"bomFormat":"CycloneDX","metadata":{"components":[1,2,3]},"components":[{"name":"a"},{"name":"b","components":[{"name":"nested"}]}]}`, want: 2},
+		{name: "no components key is unknown, not zero", body: `{"bomFormat":"CycloneDX"}`, wantErr: true},
+		{name: "empty list is a real zero", body: `{"bomFormat":"CycloneDX","components":[]}`, want: 0},
+		{name: "not cyclonedx", body: `{"bomFormat":"SPDX","components":[{}]}`, wantErr: true},
+		{name: "components after other large values", body: `{"bomFormat":"CycloneDX","dependencies":[{"ref":"a","dependsOn":["b"]}],"components":[{},{}]}`, want: 2},
+		{name: "components is not a list", body: `{"bomFormat":"CycloneDX","components":{}}`, wantErr: true},
+		{name: "not json", body: `nope`, wantErr: true},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, fmt.Sprintf("sbom-%d.json", i))
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := countComponents(path)
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Errorf("countComponents = %d, %v; want %d, error %v", got, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }

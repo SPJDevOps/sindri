@@ -318,7 +318,8 @@ func TestTemplates_Golden(t *testing.T) {
 		"artifact": {"artifact", artifactPage{chrome: base, Repo: "team/app", RepoHref: "/ui/r/team/app",
 			Name: "web:1.0",
 			Verdict: &verdictView{Stage: "prod", ScannedAt: long, NewFindings: true,
-				Severity: severityView{Scanned: true, Counts: []severityCount{{Severity: "critical", Class: "sev-critical", N: 1}}}},
+				Signature: signatureView{State: signatureVerified, Signer: "alice@example.com via https://issuer.example"},
+				Severity:  severityView{Scanned: true, Counts: []severityCount{{Severity: "critical", Class: "sev-critical", N: 1}}}},
 			Names:  []nameView{{Label: "web:1.0", Href: "/ui/r/team/app/-/package?name=web"}, {Label: "web:latest", Href: "/ui/r/team/app/-/package?name=web"}},
 			AlsoIn: []link{{Name: "team/mirror", Type: "hosted", Href: "/ui/r/team/mirror"}},
 			Digest: digest, Size: 1234, MediaType: "application/vnd.oci.image.manifest.v1+json", Kind: "oci-manifest",
@@ -329,13 +330,23 @@ func TestTemplates_Golden(t *testing.T) {
 				{Name: "dev", Cells: []stateCell{{Action: "approve", Actor: "user:alice", At: long}}},
 				{Name: "prod", Cells: []stateCell{{}}},
 			},
+			ShowReferrers: true,
+			Referrers: []referrerRow{
+				{ArtifactType: "application/vnd.dev.sigstore.bundle.v0.3+json", Digest: digest[:len(digest)-1] + "2", Href: "/ui/r/team/app/-/artifact?digest=" + digest[:len(digest)-1] + "2", Size: 2310},
+				{ArtifactType: "application/vnd.in-toto+json", Digest: digest[:len(digest)-1] + "3", Href: "/ui/r/team/app/-/artifact?digest=" + digest[:len(digest)-1] + "3", Size: 5120},
+				{Digest: digest[:len(digest)-1] + "4", Href: "/ui/r/team/app/-/artifact?digest=" + digest[:len(digest)-1] + "4", Size: 400},
+			},
 			Evidence: []evidenceRow{
-				newEvidenceRow(evidence.Evidence{Type: model.EvidenceSBOM, MediaType: "application/spdx+json", Size: 512, CreatedBy: "token:ci", CreatedAt: long}),
+				newEvidenceRow(evidence.Evidence{ID: "ev-0", Subject: mustDigest(digest), Type: model.EvidenceSBOM, MediaType: "application/spdx+json", Size: 512, CreatedBy: "token:ci", CreatedAt: long}, "https://sindri.example"),
+				newEvidenceRow(evidence.Evidence{ID: "ev-sbom", Subject: mustDigest(digest), Type: model.EvidenceSBOM, MediaType: "application/vnd.cyclonedx+json", Size: 40960, CreatedBy: "system:scanner", CreatedAt: long,
+					Metadata: json.RawMessage(`{"producer":"sindri","component_count":212}`)}, "https://sindri.example"),
+				newEvidenceRow(evidence.Evidence{ID: "ev-old-sbom", Subject: mustDigest(digest), Type: model.EvidenceSBOM, MediaType: "application/vnd.cyclonedx+json", Size: 30720, CreatedBy: "system:scanner", CreatedAt: long,
+					Metadata: json.RawMessage(`{"producer":"sindri"}`)}, "https://sindri.example"),
 				newEvidenceRow(evidence.Evidence{Type: model.EvidenceScan, MediaType: "application/vnd.aquasec.trivy.report+json", Size: 2048, CreatedBy: "system:scanner", CreatedAt: long,
-					Metadata: json.RawMessage(`{"producer":"sindri","platform":"linux/amd64","severity_counts":{"CRITICAL":1,"HIGH":3,"MEDIUM":0,"LOW":7,"UNKNOWN":0}}`)}),
+					Metadata: json.RawMessage(`{"producer":"sindri","platform":"linux/amd64","severity_counts":{"CRITICAL":1,"HIGH":3,"MEDIUM":0,"LOW":7,"UNKNOWN":0}}`)}, "https://sindri.example"),
 				newEvidenceRow(evidence.Evidence{Type: model.EvidenceScan, MediaType: "application/vnd.aquasec.trivy.report+json", Size: 1024, CreatedBy: "system:scanner", CreatedAt: long,
-					Metadata: json.RawMessage(`{"producer":"sindri","severity_counts":{"CRITICAL":0,"HIGH":0,"MEDIUM":0,"LOW":0,"UNKNOWN":0}}`)}),
-				newEvidenceRow(evidence.Evidence{Type: model.EvidenceScan, MediaType: "application/json", Size: 64, CreatedBy: "token:ci", CreatedAt: long, Metadata: json.RawMessage(`{}`)}),
+					Metadata: json.RawMessage(`{"producer":"sindri","severity_counts":{"CRITICAL":0,"HIGH":0,"MEDIUM":0,"LOW":0,"UNKNOWN":0}}`)}, "https://sindri.example"),
+				newEvidenceRow(evidence.Evidence{Type: model.EvidenceScan, MediaType: "application/json", Size: 64, CreatedBy: "token:ci", CreatedAt: long, Metadata: json.RawMessage(`{}`)}, "https://sindri.example"),
 			},
 			Vulns: newVulnPanels([]evidence.Evidence{
 				{ID: "ev-1", Type: model.EvidenceScan, CreatedAt: long, Metadata: json.RawMessage(`{"producer":"sindri","platform":"linux/amd64","db_updated_at":"2020-03-14T06:00:00Z","severity_counts":{"CRITICAL":1,"HIGH":0,"MEDIUM":0,"LOW":1,"UNKNOWN":0},"vulnerabilities":[{"id":"CVE-2020-0002","severity":"LOW","package":"zlib","installed":"1.2.8"},{"id":"CVE-2020-0001","severity":"CRITICAL","package":"openssl","installed":"1.1.1","fixed":"1.1.1k"}],"new_vulnerabilities":["CVE-2020-0001"]}`)},
@@ -350,6 +361,22 @@ func TestTemplates_Golden(t *testing.T) {
 			Document: "{\n  \"schemaVersion\": 2\n}",
 			Use:      panelFor("Pull", "/ui/r/team/app/-/artifact", pullIn, PullCommands(pullIn), nil),
 			Manage:   manage, TokenDocs: "https://docs.example.test/sindri/quickstart.html"}},
+		"artifact-signature-present": {"artifact", artifactPage{chrome: base, Repo: "team/app", RepoHref: "/ui/r/team/app",
+			Name:    "web:2.0",
+			Verdict: &verdictView{Stage: "dev", Signature: signatureView{State: signaturePresent}},
+			Digest:  digest, Size: 480, MediaType: "application/vnd.oci.image.manifest.v1+json", Kind: "oci-manifest",
+			HasIdentity: true, Owners: []string{"repository:team/app"}, CreatedAt: long,
+			StateRepos: []string{"team/app"}, Stages: []stageRow{{Name: "dev", Cells: []stateCell{{Action: "approve", Actor: "user:alice", At: long}}}},
+			ShowReferrers: true,
+			Referrers: []referrerRow{{ArtifactType: "application/vnd.dev.sigstore.bundle.v0.3+json", Digest: digest[:len(digest)-1] + "2",
+				Href: "/ui/r/team/app/-/artifact?digest=" + digest[:len(digest)-1] + "2", Size: 2310}}}},
+		"artifact-signature-unsigned": {"artifact", artifactPage{chrome: base, Repo: "team/app", RepoHref: "/ui/r/team/app",
+			Name:    "web:3.0",
+			Verdict: &verdictView{Signature: signatureView{State: signatureUnsigned}},
+			Digest:  digest, Size: 480, MediaType: "application/vnd.oci.image.manifest.v1+json", Kind: "oci-manifest",
+			HasIdentity: true, Owners: []string{"repository:team/app"}, CreatedAt: long,
+			StateRepos: []string{"team/app"}, Stages: []stageRow{{Name: "dev", Cells: []stateCell{{}}}},
+			ShowReferrers: true}},
 		"artifact-index": {"artifact", artifactPage{chrome: base, Repo: "team/app", RepoHref: "/ui/r/team/app",
 			Name: "web:2.0", Verdict: &verdictView{Stage: "dev", Revoked: true, Severity: severityView{}},
 			Names:  []nameView{{Label: "web:2.0", Href: "/ui/r/team/app/-/package?name=web"}},
@@ -596,4 +623,12 @@ func goldenJobs(at time.Time) []db.ListRunningJobOwnersRow {
 		{ID: 41, Kind: "scan", LeaseOwner: pgtype.Text{String: "node-a/1/deadbeef-scan", Valid: true}, StartedAt: pgtype.Timestamptz{Time: at, Valid: true}},
 		{ID: 42, Kind: "gc", LeaseOwner: pgtype.Text{String: "node-b/1/0badc0de", Valid: true}, StartedAt: pgtype.Timestamptz{Time: at, Valid: true}},
 	}
+}
+
+func mustDigest(s string) model.Digest {
+	d, err := model.ParseDigest(s)
+	if err != nil {
+		panic(err)
+	}
+	return d
 }

@@ -4,16 +4,20 @@ package ui
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
+	godigest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/spj/sindri/internal/lifecycle"
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/notify"
 	"github.com/spj/sindri/internal/registry"
+	"github.com/spj/sindri/internal/sigverify"
 )
 
 func (e *env) createRepo(t *testing.T, name string, read ...string) {
@@ -377,6 +381,7 @@ func cacheHostedBytesInProxy(t *testing.T, e *env) (model.Digest, string) {
 var identityMarkers = []string{
 	`verdict`, "not promoted", `pill approve`, "2 high", `id="lifecycle"`, `id="vulnerabilities"`,
 	`id="evidence"`, `id="provenance"`, "repository:team-b", "oci-push",
+	`id="referrers"`, "unsigned", "signature", sigverify.BundleArtifactType,
 }
 
 // A digest cached through a proxy and also published to a hosted repository
@@ -385,7 +390,9 @@ var identityMarkers = []string{
 // (I2, security rules 1 and 8).
 func TestUI_ProxyArtifactPageTakesNothingFromAHostedSubjectOfTheSameDigest(t *testing.T) {
 	e := newEnv(t)
-	_, path := cacheHostedBytesInProxy(t, e)
+	d, path := cacheHostedBytesInProxy(t, e)
+	e.pushReferrer("team-b", d, sigverify.BundleArtifactType, "hosted-bundle")
+	e.verifiedSignature(d, "team-b")
 	if r := e.get("alice", "/ui/r/team-b"); r.status != http.StatusNotFound {
 		t.Fatalf("alice must not read team-b: %d", r.status)
 	}
@@ -432,5 +439,245 @@ func TestUI_ProxyArtifactPageShowsNoIdentityEvenToAReaderOfTheHostedRepository(t
 	}
 	if hosted := e.get("admin", artifactPath("team-b", "secret", d, "")).body; !strings.Contains(hosted, `pill approve`) || !strings.Contains(hosted, "Notification to") {
 		t.Errorf("the hosted page lost its own identity or deliveries:\n%s", hosted)
+	}
+}
+
+// referrerBody builds a manifest whose subject is subject, uploading the blobs
+// it names to repo. With an artifactType it is an artifact manifest; with none
+// it is an image manifest that happens to carry a subject, which gets an
+// identity of its own.
+func (e *env) referrerBody(repo string, subject model.Digest, artifactType, seed string) []byte {
+	e.t.Helper()
+	ctx := e.t.Context()
+	subj := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: digestOf(subject)}
+	if info, err := e.reg.StatBlob(ctx, repo, subject); err == nil {
+		subj.Size = info.Size
+	}
+	man := ocispec.Manifest{MediaType: ocispec.MediaTypeImageManifest, ArtifactType: artifactType, Subject: &subj}
+	man.SchemaVersion = 2
+	if artifactType == "" {
+		cfg, err := e.reg.CommitBlobUpload(ctx, repo, e.upload([]byte("config "+seed)), model.Digest{})
+		if err != nil {
+			e.t.Fatalf("CommitBlobUpload: %v", err)
+		}
+		man.Config = ocispec.Descriptor{MediaType: ocispec.MediaTypeImageConfig, Digest: digestOf(cfg.Digest), Size: cfg.Size}
+	} else {
+		empty, err := e.reg.CommitBlobUpload(ctx, repo, e.upload([]byte("{}")), model.Digest{})
+		if err != nil {
+			e.t.Fatalf("CommitBlobUpload: %v", err)
+		}
+		payload, err := e.reg.CommitBlobUpload(ctx, repo, e.upload([]byte("payload "+seed)), model.Digest{})
+		if err != nil {
+			e.t.Fatalf("CommitBlobUpload: %v", err)
+		}
+		man.Config = ocispec.Descriptor{MediaType: ocispec.MediaTypeEmptyJSON, Digest: digestOf(empty.Digest), Size: empty.Size}
+		man.Layers = []ocispec.Descriptor{{MediaType: artifactType, Digest: digestOf(payload.Digest), Size: payload.Size}}
+	}
+	body, err := json.Marshal(man)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return body
+}
+
+// pushReferrer places a manifest in repo whose subject is subject, with the
+// given artifactType, and returns its digest.
+func (e *env) pushReferrer(repo string, subject model.Digest, artifactType, seed string) model.Digest {
+	e.t.Helper()
+	return e.putReferrer(repo, e.referrerBody(repo, subject, artifactType, seed))
+}
+
+func (e *env) putReferrer(repo string, body []byte) model.Digest {
+	e.t.Helper()
+	placed, err := e.reg.PutManifest(e.t.Context(), repo, "refs", godigest.FromBytes(body).String(), ocispec.MediaTypeImageManifest, body, model.Provenance{SourceType: "oci-push"})
+	if err != nil {
+		e.t.Fatalf("PutManifest referrer: %v", err)
+	}
+	return placed.Digest
+}
+
+// verifiedSignature records what a promotion that verified a bundle writes
+// (lifecycle.recordSignature): signature evidence made in repo, with Sindri as
+// producer. The row goes in directly because only the gate may write it.
+func (e *env) verifiedSignature(d model.Digest, repo string) {
+	e.t.Helper()
+	if _, err := e.pool.Exec(e.t.Context(), `
+		INSERT INTO evidence (subject_digest, type, media_type, blob_digest, metadata, created_by, repo_id)
+		VALUES ($1, 'signature', $2, $1,
+		  '{"producer":"sindri","verified":"true","issuer":"https://issuer.example","subject":"alice@example.com"}'::jsonb,
+		  'system:gate', (SELECT id FROM repositories WHERE name = $3))`,
+		d.String(), sigverify.BundleArtifactType, repo); err != nil {
+		e.t.Fatalf("recording a verified signature of %s: %v", d, err)
+	}
+}
+
+// Referrers are listed on a hosted OCI artifact page apart from Evidence, and a
+// Sigstore bundle among them reads "present, not verified" until Sindri's own
+// verification says otherwise. Evidence a client attached never counts.
+func TestUI_ArtifactShowsReferrersAndSignatureState(t *testing.T) {
+	e := newEnv(t)
+	d := e.push("team-a", "app", "1.0", "signed")
+	path := artifactPath("team-a", "app", d, "")
+	page := func() string {
+		t.Helper()
+		r := e.get("alice", path)
+		if r.status != http.StatusOK {
+			t.Fatalf("GET: %d\n%s", r.status, r.body)
+		}
+		return r.body
+	}
+	strip := func(body string) string {
+		start := strings.Index(body, `<div class="pills verdict"`)
+		if start < 0 {
+			t.Fatalf("no verdict strip:\n%s", body)
+		}
+		return body[start : start+strings.Index(body[start:], "</div>")]
+	}
+	referrers := func(body string) string {
+		start := strings.Index(body, `id="referrers"`)
+		if start < 0 {
+			return ""
+		}
+		return body[start : start+strings.Index(body[start:], "</section>")]
+	}
+
+	body := page()
+	if s := strip(body); !strings.Contains(s, `class="pill none">unsigned`) {
+		t.Errorf("no referrer and no evidence must read unsigned: %s", s)
+	}
+	if !strings.Contains(referrers(body), "No referrers") || !strings.Contains(body, `href="#referrers"`) {
+		t.Errorf("a hosted OCI artifact page shows an empty Referrers section:\n%s", referrers(body))
+	}
+
+	bundle := e.pushReferrer("team-a", d, sigverify.BundleArtifactType, "bundle")
+	other := e.pushReferrer("team-a", d, "application/vnd.example.sbom", "other")
+	body = page()
+	sec := referrers(body)
+	for _, want := range []string{sigverify.BundleArtifactType, "application/vnd.example.sbom", bundle.String()[:19], other.String()[:19],
+		"digest=" + url.QueryEscape(bundle.String())} {
+		if !strings.Contains(sec, want) {
+			t.Errorf("the Referrers section lacks %q:\n%s", want, sec)
+		}
+	}
+	if ev := body[strings.Index(body, `id="evidence"`):strings.Index(body, `id="provenance"`)]; strings.Contains(ev, sigverify.BundleArtifactType) {
+		t.Errorf("a referrer shows up as evidence: %s", ev)
+	}
+	if s := strip(body); !strings.Contains(s, `class="pill none">signature present, not verified`) || strings.Contains(s, "signature verified") || strings.Contains(s, "approve\">signature") {
+		t.Errorf("a bundle referrer alone is present, not verified: %s", s)
+	}
+
+	// A client can attach signature evidence; it carries no producer.
+	if _, err := e.pool.Exec(t.Context(), `
+		INSERT INTO evidence (subject_digest, type, media_type, blob_digest, metadata, created_by)
+		VALUES ($1, 'signature', $2, $1, '{}'::jsonb, 'token:ci')`, d.String(), sigverify.BundleArtifactType); err != nil {
+		t.Fatal(err)
+	}
+	if s := strip(page()); strings.Contains(s, "signature verified") {
+		t.Errorf("client-attached signature evidence counts as verified: %s", s)
+	}
+
+	// Verified in another repository says nothing here.
+	e.verifiedSignature(d, "team-b")
+	if s := strip(page()); strings.Contains(s, "signature verified") {
+		t.Errorf("a verification made in team-b shows on team-a's page: %s", s)
+	}
+
+	e.verifiedSignature(d, "team-a")
+	if s := strip(page()); !strings.Contains(s, `class="pill approve">signature verified: alice@example.com via https://issuer.example`) {
+		t.Errorf("a verified signature must show its signer: %s", s)
+	}
+}
+
+// A proxy repository's page shows neither referrers nor signature state, even
+// when the same digest has a hosted referrer and a verified signature.
+func TestUI_ProxyArtifactPageShowsNoReferrersOrSignature(t *testing.T) {
+	e := newEnv(t)
+	d, path := cacheHostedBytesInProxy(t, e)
+	e.pushReferrer("team-b", d, sigverify.BundleArtifactType, "hosted-bundle")
+	e.verifiedSignature(d, "team-b")
+	r := e.get("admin", path)
+	if r.status != http.StatusOK {
+		t.Fatalf("GET: %d\n%s", r.status, r.body)
+	}
+	for _, banned := range []string{"Referrers", `id="referrers"`, "signature", "unsigned", sigverify.BundleArtifactType} {
+		if strings.Contains(r.body, banned) {
+			t.Errorf("the proxy artifact page shows %q", banned)
+		}
+	}
+}
+
+// Past the cap the page still reads a Sigstore bundle as present, even when the
+// bundle sorts after every listed referrer, and says more exist.
+func TestUI_ArtifactReferrersCapDoesNotHideABundle(t *testing.T) {
+	old := referrerLimit
+	referrerLimit = 2
+	t.Cleanup(func() { referrerLimit = old })
+	e := newEnv(t)
+	d := e.push("team-a", "app", "1.0", "capped")
+	var top godigest.Digest
+	for _, seed := range []string{"one", "two"} {
+		if got := digestOf(e.pushReferrer("team-a", d, "application/vnd.example."+seed, seed)); got > top {
+			top = got
+		}
+	}
+	var body []byte
+	for i := 0; ; i++ {
+		body = e.referrerBody("team-a", d, sigverify.BundleArtifactType, fmt.Sprintf("bundle-%d", i))
+		if godigest.FromBytes(body) > top {
+			break
+		}
+	}
+	e.putReferrer("team-a", body)
+
+	r := e.get("alice", artifactPath("team-a", "app", d, ""))
+	if r.status != http.StatusOK {
+		t.Fatalf("GET: %d", r.status)
+	}
+	if !strings.Contains(r.body, "More referrers exist than are listed") {
+		t.Error("the page does not say more referrers exist")
+	}
+	if strings.Contains(r.body, sigverify.BundleArtifactType+"</span> <a") {
+		t.Error("the bundle was listed; it should sort past the cap")
+	}
+	if !strings.Contains(r.body, "signature present, not verified") {
+		t.Errorf("a bundle past the cap must still read present, not verified")
+	}
+}
+
+// A manifest that itself names a subject is a referrer: it is not signed or
+// unsigned, so its page draws no signature pill.
+func TestUI_ReferrerPageShowsNoSignatureState(t *testing.T) {
+	e := newEnv(t)
+	d := e.push("team-a", "app", "1.0", "subject")
+	ref := e.pushReferrer("team-a", d, "", "image-referrer")
+	r := e.get("alice", artifactPath("team-a", "refs", ref, ""))
+	if r.status != http.StatusOK {
+		t.Fatalf("GET: %d", r.status)
+	}
+	if !strings.Contains(r.body, `<div class="pills verdict"`) {
+		t.Fatalf("the referrer has no verdict strip, so the test proves nothing:\n%s", r.body)
+	}
+	if strings.Contains(r.body, "unsigned") || strings.Contains(r.body, "signature present") || strings.Contains(r.body, "signature verified") {
+		t.Error("a referrer's own page shows a signature state")
+	}
+}
+
+// Evidence fetch commands name the address the page was loaded from when
+// publicUrl is not set, and say so.
+func TestUI_EvidenceFetchCommandSaysWhenPublicURLIsNotSet(t *testing.T) {
+	e := newEnv(t)
+	d := e.push("team-a", "app", "1.0", "fetch")
+	e.sindriScan(d, "", map[string]int{"LOW": 1})
+	path := artifactPath("team-a", "app", d, "")
+	body := e.get("alice", path).body
+	ev := body[strings.Index(body, `id="evidence"`):strings.Index(body, `id="provenance"`)]
+	if !strings.Contains(ev, "publicUrl is not set") || !strings.Contains(ev, "curl -fsS") {
+		t.Errorf("the Evidence section lacks the curl or the publicUrl hint:\n%s", ev)
+	}
+	e.h.opts.PublicURL = "https://sindri.example.com"
+	body = e.get("alice", path).body
+	ev = body[strings.Index(body, `id="evidence"`):strings.Index(body, `id="provenance"`)]
+	if strings.Contains(ev, "publicUrl is not set") || !strings.Contains(ev, "https://sindri.example.com/api/v1/subjects/") {
+		t.Errorf("with publicUrl set the hint must go and the command use it:\n%s", ev)
 	}
 }

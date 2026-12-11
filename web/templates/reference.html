@@ -130,10 +130,14 @@
 
 <section class="section">
   <h2 class="section-title">Artifact header</h2>
-  <p class="hint">The title leads with the name and puts the short digest second (<code>.sub</code>). The verdict strip (<code>.pills.verdict</code>) is at most four pills: stage or "revoked from", worst severity, scan age, and "new findings since approval" (<code>.pill.new</code>). Upstream content has no strip. The section navigation (<code>.section-nav</code>) sticks below the strip; under 720px the links give way to a native <code>&lt;details class="sections-menu"&gt;</code>. Both are always in the markup.</p>
+  <p class="hint">The title leads with the name and puts the short digest second (<code>.sub</code>). The verdict strip (<code>.pills.verdict</code>) is at most five pills: stage or "revoked from", signature state (<code>signature-pill</code>), worst severity, scan age, and "new findings since approval" (<code>.pill.new</code>). The signature pill is <code>.approve</code> only for a signature Sindri verified; a Sigstore bundle that is merely present, or no signature, is neutral <code>.none</code>. Upstream content has no strip. The section navigation (<code>.section-nav</code>) sticks below the strip; under 720px the links give way to a native <code>&lt;details class="sections-menu"&gt;</code>. Both are always in the markup.</p>
   <div class="pills verdict" role="group" aria-label="Verdict">{{template "stage-pill" (stage "prod" true)}}{{template "severity-pills" .Findings}}<span class="pill">scanned 3 days ago</span><span class="pill new">new findings since approval</span></div>
   <div class="pills verdict" role="group" aria-label="Verdict">{{template "stage-pill" (stage "prod" false)}}{{template "severity-pills" .Clean}}<span class="pill">scanned 2 hours ago</span></div>
   <div class="pills verdict" role="group" aria-label="Verdict">{{template "stage-pill" (stage "" false)}}{{template "severity-pills" .Unscanned}}</div>
+  <p class="hint">Signature pill: verified (names the signer), present but not verified, and unsigned.</p>
+  <div class="pills verdict" role="group" aria-label="Verdict, signature verified">{{template "stage-pill" (stage "prod" false)}}{{template "signature-pill" (signature "verified" "alice@example.com via https://issuer.example")}}{{template "severity-pills" .Clean}}<span class="pill">scanned 2 hours ago</span></div>
+  <div class="pills verdict" role="group" aria-label="Verdict, signature present">{{template "stage-pill" (stage "dev" false)}}{{template "signature-pill" (signature "present" "")}}{{template "severity-pills" .Clean}}</div>
+  <div class="pills verdict" role="group" aria-label="Verdict, unsigned">{{template "stage-pill" (stage "dev" false)}}{{template "signature-pill" (signature "unsigned" "")}}{{template "severity-pills" .Unscanned}}</div>
   <div class="section-nav">
     <nav class="sections" aria-label="Sections example"><a href="#reference">Overview</a><a href="#reference">Lifecycle</a><a href="#reference">Vulnerabilities</a><a href="#reference">Evidence</a></nav>
     <details class="sections-menu">
@@ -163,6 +167,14 @@
     <div class="row"><span class="primary"><a class="mono" href="#reference">sha256:222222222222</a></span><span class="secondary">32 MiB<span class="bar-track" aria-hidden="true"><span class="bar" data-w="8"></span></span></span></div>
     <div class="row"><span class="primary"><a class="mono" href="#reference">sha256:333333333333</a></span><span class="secondary">36 MiB<span class="bar-track" aria-hidden="true"><span class="bar" data-w="9"></span></span></span></div>
     <div class="row"><span class="primary"><a class="mono" href="#reference">sha256:444444444444</a></span><span class="secondary">40 MiB<span class="bar-track" aria-hidden="true"><span class="bar" data-w="10"></span></span></span></div>
+  </div>
+  <h3 class="sub-title">Referrers and fetchable evidence</h3>
+  <p class="hint">A referrer row is a layer row with its artifact type in front. An evidence row is followed by a <code>.row.fetch</code> row holding the API path and a <code>curl</code> command in a <code>.cmd</code>, because documents stay behind the API.</p>
+  <div class="rows">
+    <div class="row"><span class="primary"><span class="mono">application/vnd.dev.sigstore.bundle.v0.3+json</span> <a class="mono" href="#reference">sha256:aaaaaaaaaaaa</a></span><span class="secondary">2.3 KiB</span></div>
+    <div class="row"><span class="primary"><span class="pill">sbom</span> <span class="mono">application/vnd.cyclonedx+json</span><span class="findings"><span class="pill">CycloneDX</span><span class="hint">components 212</span></span></span><span class="secondary">40 KiB · system:scanner · 2 days ago</span></div>
+    <div class="row fetch"><p class="hint">Fetch the document: <span class="mono">GET /api/v1/subjects/sha256:aaaa/evidence/ev-1</span></p>
+      <div class="cmd"><pre><code>curl -fsS -H "Authorization: Bearer $SINDRI_TOKEN" 'https://sindri.example/api/v1/subjects/sha256:aaaa/evidence/ev-1'</code></pre><button class="copy" type="button" data-copy="curl" aria-label="Copy command">Copy</button></div></div>
   </div>
   <details class="raw">
     <summary>Raw manifest</summary>

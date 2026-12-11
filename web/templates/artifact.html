@@ -1,7 +1,7 @@
 {{define "content"}}
 <h1 class="page-title{{if not .Name}} mono{{end}}" title="{{.Digest}}">{{if .Name}}{{.Name}} <span class="sub mono">{{short .Digest}}</span>{{else}}{{short .Digest}}{{end}}</h1>
 <div class="pills">{{if .Kind}}<span class="pill">{{.Kind}}</span>{{end}}{{if .Upstream}}<span class="pill upstream">upstream content</span>{{end}}</div>{{with .Verdict}}
-<div class="pills verdict" role="group" aria-label="Verdict">{{template "stage-pill" (stage .Stage .Revoked)}}{{template "severity-pills" .Severity}}{{if not .ScannedAt.IsZero}}<span class="pill">scanned {{ago .ScannedAt}}</span>{{end}}{{if .NewFindings}}<span class="pill new">new findings since approval</span>{{end}}</div>{{end}}
+<div class="pills verdict" role="group" aria-label="Verdict">{{template "stage-pill" (stage .Stage .Revoked)}}{{template "signature-pill" .Signature}}{{template "severity-pills" .Severity}}{{if not .ScannedAt.IsZero}}<span class="pill">scanned {{ago .ScannedAt}}</span>{{end}}{{if .NewFindings}}<span class="pill new">new findings since approval</span>{{end}}</div>{{end}}
 
 {{if gt (len .Sections) 1}}<div class="section-nav">
   <nav class="sections" aria-label="Sections">{{template "section-links" .Sections}}</nav>
@@ -92,11 +92,14 @@
   <h2 class="section-title">Evidence</h2>
   <div class="rows">
   {{range .Evidence}}
-    <div class="row"><span class="primary"><span class="pill">{{.Type}}</span> <span class="mono">{{.MediaType}}</span>{{with .Scan}}<span class="findings">{{if .Clean}}<span class="pill sev-none">no findings</span>{{else}}{{range .Counts}}<span class="pill {{.Class}}">{{.N}} {{.Severity}}</span>{{end}}{{end}}{{with .Platform}}<span class="mono hint">{{.}}</span>{{end}}</span>{{end}}</span><span class="secondary">{{bytes .Size}} · {{.CreatedBy}} · {{ago .CreatedAt}}</span></div>
+    <div class="row"><span class="primary"><span class="pill">{{.Type}}</span> <span class="mono">{{.MediaType}}</span>{{with .SBOM}}<span class="findings"><span class="pill">{{.Format}}</span><span class="hint">components {{.Components}}</span></span>{{end}}{{with .Scan}}<span class="findings">{{if .Clean}}<span class="pill sev-none">no findings</span>{{else}}{{range .Counts}}<span class="pill {{.Class}}">{{.N}} {{.Severity}}</span>{{end}}{{end}}{{with .Platform}}<span class="mono hint">{{.}}</span>{{end}}</span>{{end}}</span><span class="secondary">{{bytes .Size}} · {{.CreatedBy}} · {{ago .CreatedAt}}</span></div>
+    {{if .Path}}<div class="row fetch"><p class="hint">Fetch the document: <span class="mono">GET {{.Path}}</span></p>
+      <div class="cmd"><pre><code>{{.Curl}}</code></pre><button class="copy" type="button" data-copy="{{.Curl}}" aria-label="Copy command">Copy</button></div></div>{{end}}
   {{else}}
     <div class="row empty">No evidence attached.</div>
   {{end}}
   </div>
+  {{if and .Evidence .EvidenceFallback}}<p class="hint">publicUrl is not set; commands use the address this page was loaded from.</p>{{end}}
 </section>
 
 <section class="section" id="provenance">
@@ -109,6 +112,21 @@
   {{end}}
   </div>
   <p class="hint">Provenance is what the publisher claimed at push time. Sindri records it; it does not verify it.</p>
+</section>
+{{end}}
+
+{{if .ShowReferrers}}
+<section class="section" id="referrers">
+  <h2 class="section-title">Referrers</h2>
+  <div class="rows">
+  {{range .Referrers}}
+    <div class="row"><span class="primary">{{if .ArtifactType}}<span class="mono">{{.ArtifactType}}</span>{{else}}<span class="hint">no artifact type</span>{{end}} <a class="mono" href="{{.Href}}" title="{{.Digest}}">{{short .Digest}}</a></span><span class="secondary">{{bytes .Size}}</span></div>
+  {{else}}
+    <div class="row empty">No referrers.</div>
+  {{end}}
+  </div>
+  {{if .ReferrersMore}}<p class="hint">More referrers exist than are listed; the Referrers API lists them all.</p>{{end}}
+  <p class="hint">Referrers are manifests that name this digest as their subject, such as signatures and attestations. A referrer is not evidence: it counts for nothing until something Sindri verified says so.</p>
 </section>
 {{end}}
 

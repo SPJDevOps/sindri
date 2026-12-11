@@ -39,13 +39,13 @@
     
 <h1 class="page-title" title="sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe">web:1.0 <span class="sub mono">sha256:4b825dc642cb</span></h1>
 <div class="pills"><span class="pill">oci-manifest</span></div>
-<div class="pills verdict" role="group" aria-label="Verdict"><span class="pill approve">prod</span><span class="pill sev-critical">1 critical</span><span class="pill">scanned <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span><span class="pill new">new findings since approval</span></div>
+<div class="pills verdict" role="group" aria-label="Verdict"><span class="pill approve">prod</span><span class="pill approve">signature verified: alice@example.com via https://issuer.example</span><span class="pill sev-critical">1 critical</span><span class="pill">scanned <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span><span class="pill new">new findings since approval</span></div>
 
 <div class="section-nav">
-  <nav class="sections" aria-label="Sections"><a href="#overview">Overview</a><a href="#lifecycle">Lifecycle</a><a href="#vulnerabilities">Vulnerabilities</a><a href="#evidence">Evidence</a><a href="#provenance">Provenance</a><a href="#contents">Contents</a><a href="#raw">Raw</a></nav>
+  <nav class="sections" aria-label="Sections"><a href="#overview">Overview</a><a href="#lifecycle">Lifecycle</a><a href="#vulnerabilities">Vulnerabilities</a><a href="#evidence">Evidence</a><a href="#provenance">Provenance</a><a href="#referrers">Referrers</a><a href="#contents">Contents</a><a href="#raw">Raw</a></nav>
   <details class="sections-menu">
     <summary>Sections</summary>
-    <nav class="sections-panel" aria-label="Sections menu"><a href="#overview">Overview</a><a href="#lifecycle">Lifecycle</a><a href="#vulnerabilities">Vulnerabilities</a><a href="#evidence">Evidence</a><a href="#provenance">Provenance</a><a href="#contents">Contents</a><a href="#raw">Raw</a></nav>
+    <nav class="sections-panel" aria-label="Sections menu"><a href="#overview">Overview</a><a href="#lifecycle">Lifecycle</a><a href="#vulnerabilities">Vulnerabilities</a><a href="#evidence">Evidence</a><a href="#provenance">Provenance</a><a href="#referrers">Referrers</a><a href="#contents">Contents</a><a href="#raw">Raw</a></nav>
   </details>
 </div>
 
@@ -156,14 +156,28 @@
   <div class="rows">
   
     <div class="row"><span class="primary"><span class="pill">sbom</span> <span class="mono">application/spdx&#43;json</span></span><span class="secondary">512 B · token:ci · <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span></div>
+    <div class="row fetch"><p class="hint">Fetch the document: <span class="mono">GET /api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-0</span></p>
+      <div class="cmd"><pre><code>curl -fsS -H &#34;Authorization: Bearer $SINDRI_TOKEN&#34; &#39;https://sindri.example/api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-0&#39;</code></pre><button class="copy" type="button" data-copy="curl -fsS -H &#34;Authorization: Bearer $SINDRI_TOKEN&#34; &#39;https://sindri.example/api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-0&#39;" aria-label="Copy command">Copy</button></div></div>
+  
+    <div class="row"><span class="primary"><span class="pill">sbom</span> <span class="mono">application/vnd.cyclonedx&#43;json</span><span class="findings"><span class="pill">CycloneDX</span><span class="hint">components 212</span></span></span><span class="secondary">40.0 KiB · system:scanner · <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span></div>
+    <div class="row fetch"><p class="hint">Fetch the document: <span class="mono">GET /api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-sbom</span></p>
+      <div class="cmd"><pre><code>curl -fsS -H &#34;Authorization: Bearer $SINDRI_TOKEN&#34; &#39;https://sindri.example/api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-sbom&#39;</code></pre><button class="copy" type="button" data-copy="curl -fsS -H &#34;Authorization: Bearer $SINDRI_TOKEN&#34; &#39;https://sindri.example/api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-sbom&#39;" aria-label="Copy command">Copy</button></div></div>
+  
+    <div class="row"><span class="primary"><span class="pill">sbom</span> <span class="mono">application/vnd.cyclonedx&#43;json</span><span class="findings"><span class="pill">CycloneDX</span><span class="hint">components -</span></span></span><span class="secondary">30.0 KiB · system:scanner · <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span></div>
+    <div class="row fetch"><p class="hint">Fetch the document: <span class="mono">GET /api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-old-sbom</span></p>
+      <div class="cmd"><pre><code>curl -fsS -H &#34;Authorization: Bearer $SINDRI_TOKEN&#34; &#39;https://sindri.example/api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-old-sbom&#39;</code></pre><button class="copy" type="button" data-copy="curl -fsS -H &#34;Authorization: Bearer $SINDRI_TOKEN&#34; &#39;https://sindri.example/api/v1/subjects/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe/evidence/ev-old-sbom&#39;" aria-label="Copy command">Copy</button></div></div>
   
     <div class="row"><span class="primary"><span class="pill">scan</span> <span class="mono">application/vnd.aquasec.trivy.report&#43;json</span><span class="findings"><span class="pill sev-critical">1 critical</span><span class="pill sev-high">3 high</span><span class="pill sev-low">7 low</span><span class="mono hint">linux/amd64</span></span></span><span class="secondary">2.0 KiB · system:scanner · <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span></div>
+    
   
     <div class="row"><span class="primary"><span class="pill">scan</span> <span class="mono">application/vnd.aquasec.trivy.report&#43;json</span><span class="findings"><span class="pill sev-none">no findings</span></span></span><span class="secondary">1.0 KiB · system:scanner · <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span></div>
+    
   
     <div class="row"><span class="primary"><span class="pill">scan</span> <span class="mono">application/json</span></span><span class="secondary">64 B · token:ci · <time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span></div>
+    
   
   </div>
+  
 </section>
 
 <section class="section" id="provenance">
@@ -174,6 +188,23 @@
   
   </div>
   <p class="hint">Provenance is what the publisher claimed at push time. Sindri records it; it does not verify it.</p>
+</section>
+
+
+
+<section class="section" id="referrers">
+  <h2 class="section-title">Referrers</h2>
+  <div class="rows">
+  
+    <div class="row"><span class="primary"><span class="mono">application/vnd.dev.sigstore.bundle.v0.3&#43;json</span> <a class="mono" href="/ui/r/team/app/-/artifact?digest=sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebab2" title="sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebab2">sha256:4b825dc642cb</a></span><span class="secondary">2.3 KiB</span></div>
+  
+    <div class="row"><span class="primary"><span class="mono">application/vnd.in-toto&#43;json</span> <a class="mono" href="/ui/r/team/app/-/artifact?digest=sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebab3" title="sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebab3">sha256:4b825dc642cb</a></span><span class="secondary">5.0 KiB</span></div>
+  
+    <div class="row"><span class="primary"><span class="hint">no artifact type</span> <a class="mono" href="/ui/r/team/app/-/artifact?digest=sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebab4" title="sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebab4">sha256:4b825dc642cb</a></span><span class="secondary">400 B</span></div>
+  
+  </div>
+  
+  <p class="hint">Referrers are manifests that name this digest as their subject, such as signatures and attestations. A referrer is not evidence: it counts for nothing until something Sindri verified says so.</p>
 </section>
 
 

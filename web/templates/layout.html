@@ -77,4 +77,6 @@
 {{end}}{{end}}
 {{define "stage-pill"}}{{if .Name}}{{if .Revoked}}<span class="pill revoke">revoked from {{.Name}}</span>{{else}}<span class="pill approve">{{.Name}}</span>{{end}}{{else}}<span class="pill none">not promoted</span>{{end}}{{end}}
 
+{{define "signature-pill"}}{{if eq .State "verified"}}<span class="pill approve">signature verified{{with .Signer}}: {{.}}{{end}}</span>{{else if eq .State "present"}}<span class="pill none">signature present, not verified</span>{{else if eq .State "unsigned"}}<span class="pill none">unsigned</span>{{end}}{{end}}
+
 {{define "severity-pills"}}{{if .Counts}}{{range .Counts}}<span class="pill {{.Class}}">{{.N}} {{.Severity}}</span>{{end}}{{else if .Scanned}}<span class="pill sev-none">no findings</span>{{else}}<span class="pill none">not scanned</span>{{end}}{{end}}

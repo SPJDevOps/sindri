@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,6 +48,11 @@ type evidenceMetadata struct {
 	// children only. The gate requires a newest scan for each (ADR 30), so
 	// a job that attached only some platforms cannot pass.
 	Platforms []string `json:"platforms,omitempty"`
+	// ComponentCount is the number of components in the CycloneDX document,
+	// for the sbom row only. A pointer, so zero components is written and a
+	// document that could not be counted is omitted; the UI shows a dash for
+	// an SBOM without it.
+	ComponentCount *int `json:"component_count,omitempty"`
 }
 
 type targetResult struct {
@@ -223,7 +229,13 @@ func (s *Scanner) handleScan(ctx, scanCtx context.Context, job queue.Job, attach
 			SeverityCounts: d.counts, Coverage: d.t.coverage, Platform: d.t.platform,
 			Platforms: platforms,
 		}
-		sbomMeta, err := json.Marshal(base)
+		sbomBase := base
+		if n, err := countComponents(d.sbom); err != nil {
+			s.logger.WarnContext(ctx, "could not count sbom components", "subject", digest.String(), "error", err)
+		} else {
+			sbomBase.ComponentCount = &n
+		}
+		sbomMeta, err := json.Marshal(sbomBase)
 		if err != nil {
 			return nil, fmt.Errorf("encoding evidence metadata: %w", err)
 		}
@@ -368,6 +380,108 @@ func readCounts(path string) (map[string]int, []vulnerability, error) {
 	}
 	defer func() { _ = f.Close() }()
 	return countSeverities(f)
+}
+
+// countComponents counts the top-level components of the CycloneDX document at
+// path, which is a file this process wrote inside its staging directory. It
+// streams the document, so an SBOM of tens of megabytes is never held in
+// memory. A document that is not CycloneDX, or has no components key, is an
+// error: only an explicit empty list is a count of zero.
+func countComponents(path string) (int, error) {
+	// #nosec G304 -- path is a file this process created inside its own staging directory.
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("opening sbom: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	dec := json.NewDecoder(bufio.NewReader(f))
+	if err := expectDelim(dec, '{'); err != nil {
+		return 0, fmt.Errorf("sbom is not a JSON object: %w", err)
+	}
+	var (
+		count      = 0
+		haveList   bool
+		isCycloneD bool
+	)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return 0, fmt.Errorf("reading sbom: %w", err)
+		}
+		key, _ := keyTok.(string)
+		switch key {
+		case "bomFormat":
+			var v string
+			if err := dec.Decode(&v); err != nil {
+				return 0, fmt.Errorf("reading sbom bomFormat: %w", err)
+			}
+			isCycloneD = v == "CycloneDX"
+		case "components":
+			if err := expectDelim(dec, '['); err != nil {
+				return 0, fmt.Errorf("sbom components is not a list: %w", err)
+			}
+			for dec.More() {
+				if err := skipValue(dec); err != nil {
+					return 0, fmt.Errorf("reading sbom components: %w", err)
+				}
+				count++
+			}
+			if _, err := dec.Token(); err != nil {
+				return 0, fmt.Errorf("reading sbom components: %w", err)
+			}
+			haveList = true
+		default:
+			if err := skipValue(dec); err != nil {
+				return 0, fmt.Errorf("reading sbom: %w", err)
+			}
+		}
+	}
+	if !isCycloneD {
+		return 0, errors.New("sbom is not a CycloneDX document")
+	}
+	if !haveList {
+		return 0, errors.New("sbom has no components list")
+	}
+	return count, nil
+}
+
+// expectDelim consumes the next token and requires it to be want.
+func expectDelim(dec *json.Decoder, want json.Delim) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != want {
+		return fmt.Errorf("found %v, want %v", tok, want)
+	}
+	return nil
+}
+
+// skipValue consumes one JSON value from dec without retaining it.
+func skipValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok || (d != '{' && d != '[') {
+		return nil
+	}
+	for depth := 1; depth > 0; {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			default:
+				depth--
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Scanner) attachFile(ctx context.Context, subject model.Digest, typ model.EvidenceType, mediaType, path string, meta json.RawMessage, inTx func(context.Context, *db.Queries, evidence.Evidence) error) (evidence.Evidence, error) {
