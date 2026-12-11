@@ -224,6 +224,11 @@ func TestParse_Rejects(t *testing.T) {
 			want:  "worker.retention.uploadMaxIdle",
 		},
 		{
+			name:  "WorkerDecisionsRetentionTooShort",
+			input: "worker:\n  retention:\n    decisions: 5m\n",
+			want:  "worker.retention.decisions",
+		},
+		{
 			name:  "SectionGivenAList",
 			input: "storage:\n  - ./data\n",
 			want:  "expected a mapping",

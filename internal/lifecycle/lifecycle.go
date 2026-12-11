@@ -154,7 +154,13 @@ type Service struct {
 	notifier *notify.Notifier
 	// verifier is optional; nil makes every verifying signature rule refuse.
 	verifier SignatureVerifier
+	// decisions is optional; nil records no decision (ADR 40).
+	decisions DecisionRecorder
 }
+
+// SetDecisionRecorder makes every answered decision leave a record. Call it
+// before the service takes requests. A nil recorder records nothing.
+func (s *Service) SetDecisionRecorder(r DecisionRecorder) { s.decisions = r }
 
 // SetSignatureVerifier lets a stage's `signature` rules verify (ADR 36). Call
 // it before the service takes requests. Without one, a verifying rule refuses
@@ -582,9 +588,46 @@ const (
 	ReasonUnknownEnvironment = "unknown_environment"
 )
 
-// Decide reads the current-state view. An unknown environment is denied, not
+// RefusalMessage is the one sentence that says what a decision means: the
+// webhook's refusal, the UI and the docs all use it.
+func RefusalMessage(d Decision) string {
+	switch d.Reason {
+	case ReasonApproved:
+		return fmt.Sprintf("%s is approved for %s", d.Digest, d.Environment)
+	case ReasonUnknownEnvironment:
+		return fmt.Sprintf("%s is not approved for %s: there is no such environment", d.Digest, d.Environment)
+	default:
+		return fmt.Sprintf("%s is not approved for %s", d.Digest, d.Environment)
+	}
+}
+
+// Decide answers the question and, when a recorder is set, records the answer
+// with who asked (ADR 40). An answer that is an error is not recorded.
+func (s *Service) Decide(ctx context.Context, digest model.Digest, environment string, caller DecisionCaller) (Decision, error) {
+	d, err := s.decide(ctx, digest, environment)
+	if err != nil {
+		return Decision{}, err
+	}
+	if s.decisions != nil {
+		verdict := "denied"
+		if d.Approved {
+			verdict = "approved"
+		}
+		s.decisions.Record(DecisionRecord{
+			At:          time.Now(),
+			Digest:      d.Digest.String(),
+			Environment: d.Environment,
+			Decision:    verdict,
+			Reason:      d.Reason,
+			Caller:      caller,
+		})
+	}
+	return d, nil
+}
+
+// decide reads the current-state view. An unknown environment is denied, not
 // an error: an admission controller with a typo must fail closed.
-func (s *Service) Decide(ctx context.Context, digest model.Digest, environment string) (Decision, error) {
+func (s *Service) decide(ctx context.Context, digest model.Digest, environment string) (Decision, error) {
 	if !digest.Valid() {
 		return Decision{}, fmt.Errorf("%w: digest is required", ErrInvalidInput)
 	}

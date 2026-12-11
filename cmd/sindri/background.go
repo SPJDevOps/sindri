@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/spj/sindri/internal/config"
+	"github.com/spj/sindri/internal/db"
 	"github.com/spj/sindri/internal/gc"
 	"github.com/spj/sindri/internal/notify"
 	"github.com/spj/sindri/internal/queue"
@@ -49,6 +50,30 @@ func earlier(a, b time.Time) time.Time {
 		return a
 	}
 	return b
+}
+
+// decisionDeleteBatch bounds one delete of old admission decisions, so a
+// backlog (a long outage of the purge, a busy webhook) is removed in short
+// transactions instead of one that locks and bloats the table.
+const decisionDeleteBatch = 10000
+
+// deleteOldDecisions deletes recorded decisions older than cutoff in batches
+// and returns how many it deleted, including those before a failure.
+func (a *app) deleteOldDecisions(ctx context.Context, cutoff time.Time) (int64, error) {
+	var total int64
+	for {
+		n, err := a.db.Queries().DeleteAdmissionDecisionsBefore(ctx, db.DeleteAdmissionDecisionsBeforeParams{
+			Cutoff:  cutoff,
+			MaxRows: decisionDeleteBatch,
+		})
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n < decisionDeleteBatch {
+			return total, nil
+		}
+	}
 }
 
 // handlers are the jobs this binary knows how to run.
@@ -113,12 +138,18 @@ func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 			if err != nil {
 				failures = append(failures, fmt.Errorf("deleting stale instances: %w", err))
 			}
+			// Recorded admission decisions are observation, kept for a
+			// configured time (ADR 40).
+			decisions, err := a.deleteOldDecisions(ctx, time.Now().Add(-cfg.Retention.Decisions.Duration()))
+			if err != nil {
+				failures = append(failures, fmt.Errorf("deleting old admission decisions: %w", err))
+			}
 			// Rows only; the collector reclaims what no other root reaches.
 			staging, err := a.reg.PurgeExpiredHFStaging(ctx)
 			if err != nil {
 				return nil, errors.Join(append(failures, err)...)
 			}
-			res, err := json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging, "instances": instances})
+			res, err := json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging, "instances": instances, "decisions": decisions})
 			if err != nil {
 				return nil, err
 			}

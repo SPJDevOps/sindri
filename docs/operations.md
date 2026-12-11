@@ -58,7 +58,11 @@ The worker runs inside `serve` and does two different jobs, configured under
 
 **Retention** is on by default and runs hourly. It discards abandoned uploads after
 `retention.uploadMaxIdle` and evicts stale proxy cache entries after
-`retention.proxyStaleAfter`.
+`retention.proxyStaleAfter`. It also deletes recorded admission decisions (every answer
+of `GET /api/v1/decisions`, with the caller and the optional `cluster`, `namespace` and
+`workload` query parameters) after `retention.decisions`, 30 days by default. They are
+written in batches and lost on a crash; `sindri_decision_records_dropped_total` counts
+the records lost to a full buffer or a failed write ([ADR 40](adr/0040-admission-decisions-are-recorded.md)).
 
 **Garbage collection deletes blobs nothing refers to, and is off until you schedule it.**
 "Untagged and unpromoted is garbage" is a policy to adopt on purpose, so try it first:
@@ -179,6 +183,7 @@ internet. Sindri's own series:
 | `sindri_scan_duration_seconds` | Duration of scan job attempts, in seconds |
 | `sindri_webhook_deliveries_total` | Webhook delivery attempts by `result`: `delivered`, `retried` (it will be tried again), or `failed` (no attempts left, or the receiver refused it for good). Always present |
 | `sindri_webhook_delivery_duration_seconds` | Duration of webhook delivery attempts, in seconds |
+| `sindri_decision_records_dropped_total` | Admission decision records lost before they were stored: the buffer was full or a write failed. The decisions themselves were answered |
 | `sindri_approved_findings` | Approved subjects whose newest Sindri scan lists at least one finding of a `severity` (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `UNKNOWN`, all always present). Present only when scanning is enabled |
 | `sindri_instances` | Live serve processes by `mode` (`both`, `api`, `worker`) and `version`, read from the `instances` table. Live means a heartbeat in the last 45 seconds and no clean stop |
 | `sindri_instances_mismatched` | 1 when the live instances disagree on version or configuration hash, else 0. A rollout sets it to 1 until the last old pod is gone |
