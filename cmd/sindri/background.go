@@ -113,12 +113,18 @@ func (a *app) handlers(cfg config.Worker) map[string]worker.Handler {
 			if err != nil {
 				failures = append(failures, fmt.Errorf("deleting stale instances: %w", err))
 			}
+			// Recorded admission decisions are observation, kept for a
+			// configured time (ADR 40).
+			decisions, err := a.db.Queries().DeleteAdmissionDecisionsBefore(ctx, time.Now().Add(-cfg.Retention.Decisions.Duration()))
+			if err != nil {
+				failures = append(failures, fmt.Errorf("deleting old admission decisions: %w", err))
+			}
 			// Rows only; the collector reclaims what no other root reaches.
 			staging, err := a.reg.PurgeExpiredHFStaging(ctx)
 			if err != nil {
 				return nil, errors.Join(append(failures, err)...)
 			}
-			res, err := json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging, "instances": instances})
+			res, err := json.Marshal(map[string]int64{"sessions": int64(sessions), "uploads": int64(uploads), "jobs": jobs, "deliveries": deliveries, "hf_staging": staging, "instances": instances, "decisions": decisions})
 			if err != nil {
 				return nil, err
 			}

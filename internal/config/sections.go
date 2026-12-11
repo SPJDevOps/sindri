@@ -613,6 +613,9 @@ type WorkerRetention struct {
 	// upstream outage, before retention evicts it. Also how long a cached
 	// file that upstream no longer lists is kept before its row is removed.
 	ProxyStaleAfter Duration `yaml:"proxyStaleAfter"`
+	// How long a recorded admission decision is kept before retention
+	// removes it (ADR 40). At least `1h`.
+	Decisions Duration `yaml:"decisions"`
 }
 
 func defaultWorker() Worker {
@@ -623,6 +626,7 @@ func defaultWorker() Worker {
 			Interval:        Duration(time.Hour),
 			UploadMaxIdle:   Duration(24 * time.Hour),
 			ProxyStaleAfter: Duration(7 * 24 * time.Hour),
+			Decisions:       Duration(30 * 24 * time.Hour),
 		},
 	}
 }
@@ -677,12 +681,19 @@ func (w *Worker) applyDefaults() {
 	if w.Retention.ProxyStaleAfter == 0 {
 		w.Retention.ProxyStaleAfter = d.Retention.ProxyStaleAfter
 	}
+	if w.Retention.Decisions == 0 {
+		w.Retention.Decisions = d.Retention.Decisions
+	}
 }
 
 func (w *Worker) validate() error {
 	if w.Retention.UploadMaxIdle.Duration() < time.Minute {
 		return fmt.Errorf("worker.retention.uploadMaxIdle: %s would discard uploads clients are still sending; use at least 1m",
 			w.Retention.UploadMaxIdle)
+	}
+	if w.Retention.Decisions.Duration() < time.Hour {
+		return fmt.Errorf("worker.retention.decisions: %s would delete decisions before anyone could read them; use at least 1h",
+			w.Retention.Decisions)
 	}
 	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
@@ -317,6 +318,74 @@ func TestDecisions_UnknownEnvironmentIsDenied(t *testing.T) {
 	}
 }
 
+func TestDecisions_EveryAnswerIsRecordedWithItsCaller(t *testing.T) {
+	env := newIdentityEnv(t)
+	createRepo(t, env.h, "demo", "oci")
+	img := pushTestImage(t, env.h, "demo", "1.0", "rec", nil, nil)
+
+	env.mustStatus(t, http.MethodGet,
+		"/api/v1/decisions?digest="+img+"&environment=prdo&cluster=prod-eu&namespace=shop&workload=Deployment/web", "", http.StatusOK)
+	env.mustStatus(t, http.MethodGet, "/api/v1/decisions?digest="+img+"&environment=prdo", "", http.StatusOK)
+
+	type row struct {
+		Digest, Environment, Decision, Reason, Subject string
+		Cluster, Namespace, Workload                   *string
+	}
+	var rows []row
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && len(rows) < 2 {
+		rows = rows[:0]
+		res, err := env.database.Pool().Query(t.Context(),
+			`SELECT digest, environment, decision, reason, subject, cluster, namespace, workload
+			   FROM admission_decisions ORDER BY id`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		for res.Next() {
+			var r row
+			if err := res.Scan(&r.Digest, &r.Environment, &r.Decision, &r.Reason, &r.Subject, &r.Cluster, &r.Namespace, &r.Workload); err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, r)
+		}
+		res.Close()
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("recorded %d decisions, want 2", len(rows))
+	}
+	first, second := rows[0], rows[1]
+	if first.Digest != img || first.Environment != "prdo" || first.Decision != "denied" || first.Reason != "unknown_environment" {
+		t.Fatalf("first row = %+v", first)
+	}
+	if first.Subject == "" || first.Subject == "unknown" {
+		t.Fatalf("subject = %q, want the caller", first.Subject)
+	}
+	if first.Cluster == nil || *first.Cluster != "prod-eu" || *first.Namespace != "shop" || *first.Workload != "Deployment/web" {
+		t.Fatalf("context = %v %v %v, want prod-eu shop Deployment/web", first.Cluster, first.Namespace, first.Workload)
+	}
+	if second.Cluster != nil || second.Namespace != nil || second.Workload != nil {
+		t.Fatalf("a caller that named no context recorded one: %+v", second)
+	}
+}
+
+func TestDecisions_RejectsMalformedContext(t *testing.T) {
+	env := newIdentityEnv(t)
+	d := "sha256:" + strings.Repeat("0", 64)
+	for name, q := range map[string]string{
+		"ClusterWithSpace":  "cluster=a%20b",
+		"NamespaceWithHTML": "namespace=%3Cb%3E",
+		"WorkloadTooLong":   "workload=" + strings.Repeat("a", 254),
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := env.do(t, http.MethodGet, "/api/v1/decisions?digest="+d+"&environment=prod&"+q, "")
+			if res.StatusCode != http.StatusBadRequest || !strings.Contains(res.Body, "INVALID_ARGUMENT") {
+				t.Fatalf("%d %s, want 400 INVALID_ARGUMENT", res.StatusCode, res.Body)
+			}
+		})
+	}
+}
+
 // TestDecisions_UsesIndex: the decision query is on the hot path of every
 // deployment, so it must be answerable from lifecycle_events_current_idx.
 // Sequential scans are disabled so a tiny test table cannot hide a plan that
@@ -453,13 +522,21 @@ func newIdentityEnv(t *testing.T) *identityEnv {
 	reg := registry.New(database, casStore, "memory")
 	resolver := resolve.New(reg, remote.New(remote.Options{Registry: reg}))
 
+	lifecycleSvc := lifecycle.New(database)
+	decisionLog := lifecycle.NewDecisionLog(t.Context(), lifecycle.NewDecisionSink(database), lifecycle.DecisionLogOptions{
+		FlushEvery: 20 * time.Millisecond,
+	})
+	lifecycleSvc.SetDecisionRecorder(decisionLog)
+	// Registered after the database's own cleanup, so it runs before it.
+	t.Cleanup(decisionLog.Close)
+
 	srv, err := server.New(server.Options{
 		Address:  "127.0.0.1:0",
 		Database: database,
 		Blobs:    blobs,
 		API: api.Handler(api.Options{
 			Registry:  reg,
-			Lifecycle: lifecycle.New(database),
+			Lifecycle: lifecycleSvc,
 			Evidence:  evidence.New(database, casStore, "memory"),
 			Auth:      auth.NewStaticBearer(testToken),
 			RequestID: server.RequestIDFromContext,

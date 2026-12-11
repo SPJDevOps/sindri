@@ -231,6 +231,7 @@ Short form: `worker: true` is the same as `worker: {enabled: true}`.
 | `retention.interval` | duration | How often the cleanup jobs run. | `1h` |
 | `retention.uploadMaxIdle` | duration | How long a staged upload may go unwritten before it is discarded. At least `1m`. | `24h` |
 | `retention.proxyStaleAfter` | duration | How long past its TTL a proxy cache entry is kept to serve through an upstream outage, before retention evicts it. Also how long a cached file that upstream no longer lists is kept before its row is removed. | `168h` |
+| `retention.decisions` | duration | How long a recorded admission decision is kept before retention removes it (ADR 40). At least `1h`. | `720h` |
 <!-- END GENERATED: worker -->
 
 ### `scanning`

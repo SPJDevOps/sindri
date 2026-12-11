@@ -449,6 +449,10 @@ type approvalResponse struct {
 // always answers 200 with approved or denied for a well-formed question, so
 // an admission controller never has to interpret a 404 as a policy decision.
 //
+// Every answer is recorded with the caller's subject (ADR 40). The optional
+// cluster, namespace and workload query parameters say where the question
+// came from and are recorded with it; they never change the answer.
+//
 // The answer is for any authenticated caller, since an admission controller
 // asks with whatever credential it holds. The approvals behind it are not:
 // each names a repository, an actor, and a reason, so only those from
@@ -465,7 +469,20 @@ func (a *api) decide(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "environment is required")
 		return
 	}
-	d, err := a.lifecycle.Decide(r.Context(), digest, environment)
+	caller := lifecycle.DecisionCaller{Subject: actor(r)}
+	for _, f := range []struct {
+		param string
+		dst   *string
+	}{{"cluster", &caller.Cluster}, {"namespace", &caller.Namespace}, {"workload", &caller.Workload}} {
+		v := query.Get(f.param)
+		if !validContext(v) {
+			a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT",
+				f.param+" must be at most 253 characters of letters, digits, '-', '_', '.', ':' or '/'")
+			return
+		}
+		*f.dst = v
+	}
+	d, err := a.lifecycle.Decide(r.Context(), digest, environment, caller)
 	if err != nil {
 		a.writeLifecycleError(w, r, err)
 		return
@@ -497,6 +514,28 @@ func (a *api) decide(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	a.writeJSON(w, r, http.StatusOK, resp)
+}
+
+// maxContextLen is the longest cluster, namespace or workload a caller may
+// name: a Kubernetes DNS subdomain.
+const maxContextLen = 253
+
+// validContext accepts the empty string (the parameter is optional) and
+// Kubernetes-name-like values. They are stored and shown, so the charset is
+// narrow rather than whatever a URL can carry.
+func validContext(v string) bool {
+	if len(v) > maxContextLen {
+		return false
+	}
+	for _, c := range v {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '-', c == '_', c == '.', c == ':', c == '/':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (a *api) writeLifecycleError(w http.ResponseWriter, r *http.Request, err error) {

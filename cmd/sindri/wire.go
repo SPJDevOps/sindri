@@ -231,6 +231,22 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 
 	lifecycleSvc := lifecycle.New(database)
 	lifecycleSvc.SetNotifier(notifier)
+	// Every serve mode that can answer a decision records it; the worker-only
+	// mode serves no API, so its recorder simply stays idle. Closed in the
+	// cleanup below, before the pool.
+	droppedDecisions := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "sindri_decision_records_dropped_total",
+		Help: "Admission decision records lost before they were stored: the buffer was full, or a write failed. The decisions themselves were answered.",
+	})
+	if err := metricsReg.Register(droppedDecisions); err != nil {
+		database.Close()
+		return nil, nil, fmt.Errorf("registering decision log metrics: %w", err)
+	}
+	decisionLog := lifecycle.NewDecisionLog(ctx, lifecycle.NewDecisionSink(database), lifecycle.DecisionLogOptions{
+		Logger: logger,
+		OnDrop: func(n int) { droppedDecisions.Add(float64(n)) },
+	})
+	lifecycleSvc.SetDecisionRecorder(decisionLog)
 	if path := cfg.Signatures.TrustedRoot; path != "" {
 		// Not fatal: key-signed bundles verify without a root. A keyless
 		// promotion will refuse with this cause.
@@ -259,6 +275,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		ScanEnabled: cfg.Scanning.Enabled,
 	})
 	if err != nil {
+		decisionLog.Close()
 		database.Close()
 		return nil, nil, err
 	}
@@ -337,17 +354,20 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 	}
 	srv, err := server.New(serverOpts)
 	if err != nil {
+		decisionLog.Close()
 		database.Close()
 		return nil, nil, err
 	}
 
 	fpKey, err := loadFingerprintKey(ctx, database)
 	if err != nil {
+		decisionLog.Close()
 		database.Close()
 		return nil, nil, err
 	}
 	fingerprint, err := config.Fingerprint(cfg, fpKey)
 	if err != nil {
+		decisionLog.Close()
 		database.Close()
 		return nil, nil, fmt.Errorf("fingerprinting the configuration: %w", err)
 	}
@@ -381,6 +401,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		// After the server stopped (serve returned) and before the pool closes:
 		// the last upstream failure records are written through it.
 		remoteClient.Shutdown()
+		decisionLog.Close()
 		database.Close()
 	}, nil
 }
