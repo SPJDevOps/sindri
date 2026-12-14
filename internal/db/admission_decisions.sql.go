@@ -14,35 +14,33 @@ import (
 )
 
 const admissionDecisionSummaryAdmitted = `-- name: AdmissionDecisionSummaryAdmitted :many
-SELECT l.cluster, l.environment, l.subject, l.at,
-       coalesce((SELECT bool_or(d2.placed_in IS NULL OR cardinality(d2.placed_in) = 0) FROM admission_decisions d2
-                 WHERE d2.digest = $1::text
-        AND coalesce(d2.cluster, '') = coalesce(l.cluster, '')
-        AND d2.environment = l.environment
-        AND (CASE WHEN d2.cluster IS NULL THEN d2.subject END)
-            IS NOT DISTINCT FROM (CASE WHEN l.cluster IS NULL THEN l.subject END)), false)::bool AS placed_unknown,
-       ARRAY(SELECT DISTINCT u FROM admission_decisions d2 CROSS JOIN LATERAL unnest(d2.placed_in) AS u
-             WHERE d2.digest = $1::text
-        AND coalesce(d2.cluster, '') = coalesce(l.cluster, '')
-        AND d2.environment = l.environment
-        AND (CASE WHEN d2.cluster IS NULL THEN d2.subject END)
-            IS NOT DISTINCT FROM (CASE WHEN l.cluster IS NULL THEN l.subject END))::uuid[] AS placed_ids
-FROM (
-    SELECT DISTINCT ON (coalesce(d.cluster, ''), d.environment,
-                        CASE WHEN d.cluster IS NULL THEN d.subject END)
-           d.cluster, d.environment, d.subject, d.decision, d.at
+WITH w AS (
+    SELECT d.cluster, d.environment, d.subject, d.decision, d.placed_in, d.at, d.id
     FROM admission_decisions d
     WHERE d.digest = $1::text
-    ORDER BY coalesce(d.cluster, ''), d.environment,
-             CASE WHEN d.cluster IS NULL THEN d.subject END,
-             d.at DESC, d.id DESC
-) l
-WHERE l.decision = 'approved'
-ORDER BY l.at DESC, l.environment, l.cluster NULLS LAST, l.subject
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT 5000
+)
+SELECT coalesce((array_agg(w.cluster ORDER BY w.at DESC, w.id DESC))[1], '')::text AS cluster,
+       ((array_agg(w.cluster ORDER BY w.at DESC, w.id DESC))[1] IS NOT NULL)::bool AS has_cluster,
+       w.environment::text AS environment,
+       (array_agg(w.subject ORDER BY w.at DESC, w.id DESC))[1]::text AS subject,
+       max(w.at)::timestamptz AS at,
+       bool_or(w.placed_in IS NULL OR cardinality(w.placed_in) = 0)::bool AS placed_unknown,
+       coalesce(array_agg(DISTINCT u) FILTER (WHERE u IS NOT NULL), '{}')::uuid[] AS placed_ids
+FROM w
+LEFT JOIN LATERAL unnest(w.placed_in) AS u ON true
+GROUP BY coalesce(w.cluster, ''), w.environment,
+         CASE WHEN w.cluster IS NULL THEN w.subject END
+HAVING (array_agg(w.decision ORDER BY w.at DESC, w.id DESC))[1] = 'approved'
+ORDER BY max(w.at) DESC, w.environment,
+         (array_agg(w.cluster ORDER BY w.at DESC, w.id DESC))[1] NULLS LAST,
+         (array_agg(w.subject ORDER BY w.at DESC, w.id DESC))[1]
 `
 
 type AdmissionDecisionSummaryAdmittedRow struct {
-	Cluster       pgtype.Text `json:"cluster"`
+	Cluster       string      `json:"cluster"`
+	HasCluster    bool        `json:"has_cluster"`
 	Environment   string      `json:"environment"`
 	Subject       string      `json:"subject"`
 	At            time.Time   `json:"at"`
@@ -54,6 +52,12 @@ type AdmissionDecisionSummaryAdmittedRow struct {
 // named no cluster) and environment, kept when it is an approval. With each
 // group, whether any of its rows has no recorded placement, and the union of
 // the recorded placements, so the reader's scope can decide who is shown.
+//
+// One grouped pass over the digest's newest 5000 decisions, served by the
+// (digest, at DESC) index. A busy digest (a DaemonSet base image asked on
+// every pod create) has millions of rows, so the page may not read them all.
+// The cost: a caller group absent from the digest's last 5000 decisions drops
+// out of "admitted to", and the hiding rule is computed over that window.
 func (q *Queries) AdmissionDecisionSummaryAdmitted(ctx context.Context, digest string) ([]AdmissionDecisionSummaryAdmittedRow, error) {
 	rows, err := q.db.Query(ctx, admissionDecisionSummaryAdmitted, digest)
 	if err != nil {
@@ -65,6 +69,7 @@ func (q *Queries) AdmissionDecisionSummaryAdmitted(ctx context.Context, digest s
 		var i AdmissionDecisionSummaryAdmittedRow
 		if err := rows.Scan(
 			&i.Cluster,
+			&i.HasCluster,
 			&i.Environment,
 			&i.Subject,
 			&i.At,

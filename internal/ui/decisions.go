@@ -192,9 +192,7 @@ func (h *handler) decisions(w http.ResponseWriter, r *http.Request) {
 	cursor, hasCursor := parseDecisionCursor(query.Get("before"))
 
 	data := decisionsPage{chrome: h.chrome(r, "Decisions", crumb{"decisions", ""})}
-	if h.opts.DocsURL != "" {
-		data.DocsAdmission = strings.TrimRight(h.opts.DocsURL, "/") + "/kubernetes-admission.html"
-	}
+	data.DocsAdmission = h.docsPage("kubernetes-admission.html")
 	filter := lifecycle.DecisionFilter{Decision: decision, Environment: environment, Limit: pageSize}
 	if hasCursor {
 		filter.Before = &cursor

@@ -295,6 +295,11 @@ func (r Refused) Message(d model.Digest) string {
 // an administrator and may not read every repository that places d (repoIDs
 // are the ones they may read) gets approvals without who asked, grouped by
 // environment and caller kind. Refusals name no caller and are unchanged.
+//
+// Approvals are read from the digest's newest 5000 decisions only, so a
+// digest asked about on every pod create costs a bounded read. A caller group
+// that does not appear in those 5000 drops out of "admitted to", and who is
+// shown is decided over the rows in that window.
 func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since time.Time, admin bool, repoIDs []string) (admitted []Admitted, refused []Refused, err error) {
 	ids, err := parseRepoIDs(repoIDs)
 	if err != nil {
@@ -317,7 +322,7 @@ func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since tim
 	merged := map[group]int{}
 	for _, r := range arows {
 		if callerHidden(admin, readable, current, r.PlacedIds, r.PlacedUnknown) {
-			g := group{r.Environment, callerKind(r.Cluster.String)}
+			g := group{r.Environment, callerKind(r.Cluster)}
 			if i, ok := merged[g]; ok {
 				if r.At.After(admitted[i].LastAt) {
 					admitted[i].LastAt = r.At
@@ -328,8 +333,8 @@ func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since tim
 			admitted = append(admitted, Admitted{Environment: r.Environment, LastAt: r.At, CallerHidden: true, CallerKind: g.kind})
 			continue
 		}
-		a := Admitted{Cluster: r.Cluster.String, Environment: r.Environment, LastAt: r.At}
-		if !r.Cluster.Valid {
+		a := Admitted{Cluster: r.Cluster, Environment: r.Environment, LastAt: r.At}
+		if !r.HasCluster {
 			a.Subject = r.Subject
 		}
 		admitted = append(admitted, a)

@@ -361,7 +361,7 @@ func TestArtifact_DeploymentsExplainsARefusalOfADigestWithNoLifecycleSubject(t *
 	// identity: no subject names it.
 	var raw string
 	if err := e.pool.QueryRow(t.Context(), `SELECT rb.digest FROM repository_blobs rb
-		WHERE NOT EXISTS (SELECT 1 FROM subjects s WHERE s.digest = rb.digest) LIMIT 1`).Scan(&raw); err != nil {
+		WHERE NOT EXISTS (SELECT 1 FROM subjects s WHERE s.digest = rb.digest) ORDER BY rb.digest LIMIT 1`).Scan(&raw); err != nil {
 		t.Fatalf("finding a blob without a subject: %v", err)
 	}
 	a, err := model.ParseDigest(raw)

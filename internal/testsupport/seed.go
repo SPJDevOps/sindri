@@ -89,6 +89,12 @@ const (
 	seedRestrictedEveryNth = 5
 	seedDecisions          = 50000
 	seedDecisionMaxRun     = 20
+	// seedHotDecisions is the history of the OCI artifact the scale pages
+	// load: a base image asked about on every pod create, across
+	// seedHotClusters clusters and two environments. It is more than the
+	// artifact page reads (the newest 5000), as a busy digest's is.
+	seedHotDecisions = 20000
+	seedHotClusters  = 3
 )
 
 // seedProtocols lists, per protocol, how many proxy and virtual repositories
@@ -366,6 +372,30 @@ func (s *seeder) genDecisions() {
 			at = at.Add(-time.Second)
 			s.decisions = append(s.decisions, []any{at, digest, env, decision, reason, subject, cluster, namespace, workload})
 		}
+	}
+	s.genHotDecisions(envs)
+}
+
+// genHotDecisions gives the seeded OCI artifact a realistic admission history:
+// seedHotDecisions rows from seedHotClusters clusters in two environments,
+// about one in ten denied, all within the last day. Each cluster and
+// environment ends on an approval, so the artifact page lists them as admitted.
+func (s *seeder) genHotDecisions(envs []string) {
+	if s.info.OCIDigest == "" || len(envs) == 0 {
+		return
+	}
+	if len(envs) > 2 {
+		envs = envs[:2]
+	}
+	for i := 0; i < seedHotDecisions; i++ {
+		decision, reason := "approved", "approved"
+		if i%10 == 9 {
+			decision, reason = "denied", "not_approved"
+		}
+		c := i % seedHotClusters
+		at := s.now.Add(-time.Duration(i+1) * time.Second)
+		s.decisions = append(s.decisions, []any{at, s.info.OCIDigest, envs[(i/seedHotClusters)%len(envs)], decision, reason,
+			fmt.Sprintf("svc-%d", c), fmt.Sprintf("cluster-%d", c), "kube-system", "node-agent"})
 	}
 }
 

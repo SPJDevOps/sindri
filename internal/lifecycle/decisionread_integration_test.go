@@ -425,6 +425,25 @@ func TestDecisionSummary_AdmittedOnlyWhereTheLatestDecisionApproves(t *testing.T
 	}
 }
 
+func TestDecisionSummary_ReadsOnlyTheNewestDecisions(t *testing.T) {
+	f := newDecisionFixture(t)
+	d := hexDigest("a")
+	f.log(logRow{d: d, cluster: "old", approved: true, offsetSec: 1})
+	f.bulkLog(d, 10, 5000, false) // 5000 newer rows push "old" out of the window
+	f.log(logRow{d: d, cluster: "recent", approved: true, offsetSec: 6000})
+	admitted, _, err := f.svc.DecisionSummary(context.Background(), d, f.base, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, a := range admitted {
+		got = append(got, a.Cluster)
+	}
+	if fmt.Sprint(got) != "[recent]" {
+		t.Fatalf("admitted clusters = %q, want only recent (old is beyond the newest 5000 decisions)", got)
+	}
+}
+
 func TestDecisionSummary_CountsRefusalsSinceTheCutoffOnly(t *testing.T) {
 	f := newDecisionFixture(t)
 	d := hexDigest("a")

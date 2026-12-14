@@ -219,8 +219,20 @@ func TestScale_SeededDecisionsExist(t *testing.T) {
 	if err := e.pool.QueryRow(t.Context(), `SELECT count(*) FROM admission_decisions`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != info.Decisions || n < 50000 {
-		t.Errorf("admission_decisions holds %d rows, seed reports %d, want 50000", n, info.Decisions)
+	if n != info.Decisions || n < 70000 {
+		t.Errorf("admission_decisions holds %d rows, seed reports %d, want at least 70000", n, info.Decisions)
+	}
+	// The artifact pages measure the Deployments section only over a history.
+	var hot, clusters int
+	if err := e.pool.QueryRow(t.Context(), `SELECT count(*), count(DISTINCT cluster) FROM admission_decisions
+		WHERE digest = $1 AND placed_in IS NOT NULL AND cardinality(placed_in) > 0`, info.OCIDigest).Scan(&hot, &clusters); err != nil {
+		t.Fatal(err)
+	}
+	if hot < 20000 || clusters < 3 {
+		t.Errorf("the seeded OCI artifact has %d placed decisions from %d clusters, want at least 20000 from 3", hot, clusters)
+	}
+	if r := e.get("admin", "/ui/r/"+info.HostedOCI+"/-/artifact?"+url.Values{"digest": {info.OCIDigest}, "image": {info.OCIImage}}.Encode()); !strings.Contains(r.body, "cluster-0") {
+		t.Error("the seeded OCI artifact page does not list its clusters under Deployments")
 	}
 	if r := e.get("alice", "/ui/decisions"); !strings.Contains(r.body, "<tr") {
 		t.Error("alice's decisions page lists no rows over the seeded log")
