@@ -48,11 +48,15 @@ func RefusalSentence(digest, environment, decision, reason string) string {
 // problems. A non-nil error means Sindri could not answer; allowed is then
 // false and message still says what failed.
 func (w *Webhook) Decide(ctx context.Context, pod *corev1.Pod, namespace, environment string) (bool, string, error) {
+	return w.decide(ctx, pod, namespace, environment, nil)
+}
+
+func (w *Webhook) decide(ctx context.Context, pod *corev1.Pod, namespace, environment string, skip imageSkips) (bool, string, error) {
 	workload := workloadOf(pod)
 	var refused []string
 	token := ""
 	seen := map[string]bool{}
-	for _, pi := range podImages(pod) {
+	for _, pi := range podImages(pod, skip) {
 		if seen[pi.image] {
 			continue
 		}

@@ -35,7 +35,7 @@ type verdict struct {
 	result  string
 }
 
-func (w *Webhook) review(name string, decide func(*http.Request, *admissionv1.AdmissionRequest, *corev1.Pod) verdict) http.HandlerFunc {
+func (w *Webhook) review(name string, decide func(*http.Request, *admissionv1.AdmissionRequest, *corev1.Pod, imageSkips) verdict) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		var in admissionv1.AdmissionReview
@@ -81,10 +81,11 @@ func (w *Webhook) review(name string, decide func(*http.Request, *admissionv1.Ad
 // decodeAndDecide turns the request object into a Pod, failing closed when it
 // is not one.
 func (w *Webhook) decodeAndDecide(r *http.Request, req *admissionv1.AdmissionRequest,
-	decide func(*http.Request, *admissionv1.AdmissionRequest, *corev1.Pod) verdict) verdict {
+	decide func(*http.Request, *admissionv1.AdmissionRequest, *corev1.Pod, imageSkips) verdict) verdict {
 	if req.Kind.Kind != "Pod" {
 		return verdict{message: fmt.Sprintf("this webhook reviews only pods, not %s", req.Kind.Kind), result: resultDenied}
 	}
+	var skip imageSkips
 	var pod corev1.Pod
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
 		return verdict{message: "the pod in the admission request could not be read", result: resultError}
@@ -93,8 +94,18 @@ func (w *Webhook) decodeAndDecide(r *http.Request, req *admissionv1.AdmissionReq
 		// Regular containers and volumes were decided when the pod was
 		// created; only what this update adds is in question.
 		pod.Spec.Containers, pod.Spec.InitContainers, pod.Spec.Volumes = nil, nil, nil
+	} else if req.SubResource == "" && req.Operation == admissionv1.Update {
+		// An update can swap an image on a running pod (`kubectl set image`),
+		// so every image that differs from the old pod's is in question. The
+		// others were decided when they were set and stay out of it, so an
+		// update to labels needs no call to Sindri.
+		var old corev1.Pod
+		if len(req.OldObject.Raw) == 0 || json.Unmarshal(req.OldObject.Raw, &old) != nil {
+			return verdict{message: "the previous version of the pod in the admission request could not be read", result: resultError}
+		}
+		skip = unchangedImages(&pod, &old)
 	}
-	return decide(r, req, &pod)
+	return decide(r, req, &pod, skip)
 }
 
 // failure maps an error from Pin or Decide to a verdict that denies.
@@ -113,15 +124,15 @@ func (w *Webhook) failure(r *http.Request, req *admissionv1.AdmissionRequest, er
 	return verdict{message: msg, result: resultError}
 }
 
-func (w *Webhook) mutate(r *http.Request, req *admissionv1.AdmissionRequest, pod *corev1.Pod) verdict {
-	patch, err := w.Pin(r.Context(), pod)
+func (w *Webhook) mutate(r *http.Request, req *admissionv1.AdmissionRequest, pod *corev1.Pod, skip imageSkips) verdict {
+	patch, err := w.pin(r.Context(), pod, skip)
 	if err != nil {
 		return w.failure(r, req, err)
 	}
 	return verdict{allowed: true, patch: patch, result: resultAllowed}
 }
 
-func (w *Webhook) validate(r *http.Request, req *admissionv1.AdmissionRequest, pod *corev1.Pod) verdict {
+func (w *Webhook) validate(r *http.Request, req *admissionv1.AdmissionRequest, pod *corev1.Pod, skip imageSkips) verdict {
 	namespace := req.Namespace
 	if namespace == "" {
 		namespace = pod.Namespace
@@ -136,7 +147,7 @@ func (w *Webhook) validate(r *http.Request, req *admissionv1.AdmissionRequest, p
 	if environment == "" {
 		return verdict{allowed: true, result: resultAllowed}
 	}
-	allowed, msg, err := w.Decide(r.Context(), pod, namespace, environment)
+	allowed, msg, err := w.decide(r.Context(), pod, namespace, environment, skip)
 	if err != nil {
 		v := w.failure(r, req, err)
 		v.message = msg
@@ -146,4 +157,23 @@ func (w *Webhook) validate(r *http.Request, req *admissionv1.AdmissionRequest, p
 		return verdict{message: msg, result: resultDenied}
 	}
 	return verdict{allowed: true, result: resultAllowed}
+}
+
+// imageSkips holds the JSON pointers of image fields that are not in question.
+type imageSkips map[string]bool
+
+// unchangedImages finds every image of pod that is the same as the one at the
+// same index and field of old.
+func unchangedImages(pod, old *corev1.Pod) imageSkips {
+	oldByPath := map[string]string{}
+	for _, pi := range podImages(old, nil) {
+		oldByPath[pi.path] = pi.image
+	}
+	skip := imageSkips{}
+	for _, pi := range podImages(pod, nil) {
+		if prev, ok := oldByPath[pi.path]; ok && prev == pi.image {
+			skip[pi.path] = true
+		}
+	}
+	return skip
 }

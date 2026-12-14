@@ -273,3 +273,93 @@ func TestHandler_EphemeralUpdateConsidersOnlyEphemeralContainers(t *testing.T) {
 		t.Errorf("regular containers must not be re-decided: %+v", out.Response.Result)
 	}
 }
+
+// updateReview is a pods UPDATE from old to updated.
+func updateReview(t *testing.T, updated, old *corev1.Pod, rawOld []byte) []byte {
+	t.Helper()
+	var ar admissionv1.AdmissionReview
+	if err := json.Unmarshal(review(t, "Pod", updated, "shop"), &ar); err != nil {
+		t.Fatal(err)
+	}
+	ar.Request.Operation = admissionv1.Update
+	if rawOld != nil {
+		ar.Request.OldObject = runtime.RawExtension{Raw: rawOld}
+	} else {
+		raw, err := json.Marshal(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ar.Request.OldObject = runtime.RawExtension{Raw: raw}
+	}
+	b, err := json.Marshal(ar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestHandler_UpdateDecidesOnlyImagesThatChanged(t *testing.T) {
+	approved := "registry.example.com/team/app@" + digestA
+	denied := "registry.example.com/team/app@" + digestB
+	t.Run("SwitchToAnUnapprovedImageIsDenied", func(t *testing.T) {
+		f := newFixture(t, nil)
+		_, out := post(t, f, "/validate", updateReview(t, pod(denied), pod(approved), nil))
+		if out.Response.Allowed {
+			t.Fatal("an image switched to an unapproved one was allowed")
+		}
+	})
+	t.Run("SwitchToATaggedSindriImageIsPinned", func(t *testing.T) {
+		f := newFixture(t, nil)
+		_, out := post(t, f, "/mutate", updateReview(t, pod("registry.example.com/team/app:v1"), pod(approved), nil))
+		var ops []JSONPatchOp
+		if err := json.Unmarshal(out.Response.Patch, &ops); err != nil || len(ops) != 1 ||
+			ops[0].Path != "/spec/containers/0/image" || ops[0].Value != "registry.example.com/team/app@"+digestA {
+			t.Errorf("patch = %s (%v)", out.Response.Patch, err)
+		}
+	})
+	t.Run("OnlyTheChangedContainerIsDecided", func(t *testing.T) {
+		f := newFixture(t, nil)
+		_, out := post(t, f, "/validate", updateReview(t, pod(approved, approved), pod(approved, denied), nil))
+		if !out.Response.Allowed {
+			t.Errorf("denied: %+v", out.Response.Result)
+		}
+		if len(f.sindri.queries) != 1 {
+			t.Errorf("%d decisions asked, want 1", len(f.sindri.queries))
+		}
+	})
+	t.Run("MetadataOnlyUpdateAsksNobodyWhileSindriIsDown", func(t *testing.T) {
+		f := newFixture(t, nil)
+		f.sindri.status = http.StatusServiceUnavailable
+		p := pod("registry.example.com/team/app:v1", denied)
+		for _, path := range []string{"/mutate", "/validate"} {
+			_, out := post(t, f, path, updateReview(t, p, p, nil))
+			if !out.Response.Allowed {
+				t.Errorf("%s denied a metadata-only update: %+v", path, out.Response.Result)
+			}
+		}
+		if len(f.sindri.auths) != 0 {
+			t.Errorf("%d calls to Sindri, want none", len(f.sindri.auths))
+		}
+	})
+	t.Run("UndecodableOldObjectIsDenied", func(t *testing.T) {
+		f := newFixture(t, nil)
+		for _, path := range []string{"/mutate", "/validate"} {
+			_, out := post(t, f, path, updateReview(t, pod(approved), nil, []byte(`"not a pod"`)))
+			if out.Response.Allowed {
+				t.Errorf("%s allowed an update whose old object could not be read", path)
+			}
+		}
+	})
+	t.Run("MissingOldObjectIsDenied", func(t *testing.T) {
+		f := newFixture(t, nil)
+		var ar admissionv1.AdmissionReview
+		if err := json.Unmarshal(updateReview(t, pod(approved), pod(approved), nil), &ar); err != nil {
+			t.Fatal(err)
+		}
+		ar.Request.OldObject = runtime.RawExtension{}
+		b, _ := json.Marshal(ar)
+		if _, out := post(t, f, "/validate", b); out.Response.Allowed {
+			t.Error("allowed an update with no old object")
+		}
+	})
+}

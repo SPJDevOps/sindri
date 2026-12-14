@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -29,7 +30,8 @@ type podImage struct {
 	image string
 }
 
-func podImages(pod *corev1.Pod) []podImage {
+// podImages lists the image fields of pod, leaving out the paths in skip.
+func podImages(pod *corev1.Pod, skip imageSkips) []podImage {
 	var out []podImage
 	for i, c := range pod.Spec.Containers {
 		out = append(out, podImage{"/spec/containers/" + strconv.Itoa(i) + "/image", c.Image})
@@ -45,7 +47,7 @@ func podImages(pod *corev1.Pod) []podImage {
 			out = append(out, podImage{"/spec/volumes/" + strconv.Itoa(i) + "/image/reference", v.Image.Reference})
 		}
 	}
-	return out
+	return slices.DeleteFunc(out, func(pi podImage) bool { return skip[pi.path] })
 }
 
 // Pin returns the patch that replaces each Sindri image's tag with the digest
@@ -53,10 +55,14 @@ func podImages(pod *corev1.Pod) []podImage {
 // alone; validation refuses the foreign ones. A tag Sindri does not have is a
 // *RefusalError; anything else that goes wrong is an error and no patch.
 func (w *Webhook) Pin(ctx context.Context, pod *corev1.Pod) ([]JSONPatchOp, error) {
+	return w.pin(ctx, pod, nil)
+}
+
+func (w *Webhook) pin(ctx context.Context, pod *corev1.Pod, skip imageSkips) ([]JSONPatchOp, error) {
 	var ops []JSONPatchOp
 	resolved := map[string]string{}
 	token := ""
-	for _, pi := range podImages(pod) {
+	for _, pi := range podImages(pod, skip) {
 		img := w.classify(pi.image)
 		if img.invalid {
 			return nil, invalidImage(pi.image)

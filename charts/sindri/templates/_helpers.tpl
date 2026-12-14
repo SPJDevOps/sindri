@@ -216,7 +216,8 @@ clientConfig:
 rules:
   - apiGroups: [""]
     apiVersions: ["v1"]
-    operations: ["CREATE"]
+    # UPDATE too: `kubectl set image` changes a running pod's images.
+    operations: ["CREATE", "UPDATE"]
     resources: ["pods"]
   - apiGroups: [""]
     apiVersions: ["v1"]

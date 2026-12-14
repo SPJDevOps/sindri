@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -43,8 +44,8 @@ func renderDocs(t *testing.T, out string) map[string]map[string]any {
 	}
 }
 
-// path reads a nested value from a generic document, or nil.
-func path(doc map[string]any, keys ...string) any {
+// field reads a nested value from a generic document, or nil.
+func field(doc map[string]any, keys ...string) any {
 	var cur any = doc
 	for _, k := range keys {
 		m, ok := cur.(map[string]any)
@@ -115,31 +116,56 @@ func TestChartAdmission_WebhooksFailClosedAndSkipTheirOwnNamespace(t *testing.T)
 				t.Fatalf("%d webhooks, want 1", len(hooks))
 			}
 			hook, _ := hooks[0].(map[string]any)
-			if got := path(hook, "name"); got != tc.hook {
+			if got := field(hook, "name"); got != tc.hook {
 				t.Errorf("webhook name %v, want %s", got, tc.hook)
 			}
-			if got := path(hook, "failurePolicy"); got != "Fail" {
+			if got := field(hook, "failurePolicy"); got != "Fail" {
 				t.Errorf("failurePolicy %v, want Fail", got)
 			}
-			if got := path(hook, "sideEffects"); got != "None" {
+			if got := field(hook, "sideEffects"); got != "None" {
 				t.Errorf("sideEffects %v, want None", got)
 			}
-			if got := path(hook, "clientConfig", "service", "path"); got != tc.path {
+			if got := field(hook, "clientConfig", "service", "path"); got != tc.path {
 				t.Errorf("path %v, want %s", got, tc.path)
 			}
-			if got, _ := path(hook, "clientConfig", "caBundle").(string); got == "" {
+			if got, _ := field(hook, "clientConfig", "caBundle").(string); got == "" {
 				t.Error("caBundle is empty: the API server could not verify the webhook")
 			}
-			exprs, _ := path(hook, "namespaceSelector", "matchExpressions").([]any)
+			if got := field(hook, "timeoutSeconds"); got != 10 {
+				t.Errorf("timeoutSeconds %v, want 10", got)
+			}
+			if got := field(hook, "matchPolicy"); got != "Equivalent" {
+				t.Errorf("matchPolicy %v, want Equivalent", got)
+			}
+			if got := field(hook, "admissionReviewVersions"); !reflect.DeepEqual(got, []any{"v1"}) {
+				t.Errorf("admissionReviewVersions %v, want [v1]", got)
+			}
+			wantReinvoke := any(nil)
+			if tc.path == "/mutate" {
+				wantReinvoke = "IfNeeded"
+			}
+			if got := field(hook, "reinvocationPolicy"); got != wantReinvoke {
+				t.Errorf("reinvocationPolicy %v, want %v", got, wantReinvoke)
+			}
+			wantRules := []any{
+				map[string]any{"apiGroups": []any{""}, "apiVersions": []any{"v1"},
+					"operations": []any{"CREATE", "UPDATE"}, "resources": []any{"pods"}},
+				map[string]any{"apiGroups": []any{""}, "apiVersions": []any{"v1"},
+					"operations": []any{"UPDATE"}, "resources": []any{"pods/ephemeralcontainers"}},
+			}
+			if got := field(hook, "rules"); !reflect.DeepEqual(got, wantRules) {
+				t.Errorf("rules %v, want %v: a pod's images can change by UPDATE", got, wantRules)
+			}
+			exprs, _ := field(hook, "namespaceSelector", "matchExpressions").([]any)
 			var haveExists, haveNotIn bool
 			for _, e := range exprs {
 				expr, _ := e.(map[string]any)
-				switch path(expr, "operator") {
+				switch field(expr, "operator") {
 				case "Exists":
-					haveExists = path(expr, "key") == "sindri.dev/environment"
+					haveExists = field(expr, "key") == "sindri.dev/environment"
 				case "NotIn":
-					vals, _ := path(expr, "values").([]any)
-					haveNotIn = path(expr, "key") == "kubernetes.io/metadata.name" &&
+					vals, _ := field(expr, "values").([]any)
+					haveNotIn = field(expr, "key") == "kubernetes.io/metadata.name" &&
 						len(vals) == 2 && vals[0] == "sindri" && vals[1] == "kube-system"
 				}
 			}
@@ -148,19 +174,19 @@ func TestChartAdmission_WebhooksFailClosedAndSkipTheirOwnNamespace(t *testing.T)
 			}
 		})
 	}
-	if got := path(docs["MutatingWebhookConfiguration/s-sindri-admission-sindri"], "webhooks"); got == nil {
+	if got := field(docs["MutatingWebhookConfiguration/s-sindri-admission-sindri"], "webhooks"); got == nil {
 		t.Fatal("no mutating webhook")
 	}
 	if _, ok := docs["PodDisruptionBudget/s-sindri-admission"]; !ok {
 		t.Error("no PodDisruptionBudget for the webhook")
 	}
-	if got := path(docs["PodDisruptionBudget/s-sindri-admission"], "spec", "minAvailable"); got != 1 {
+	if got := field(docs["PodDisruptionBudget/s-sindri-admission"], "spec", "minAvailable"); got != 1 {
 		t.Errorf("minAvailable %v, want 1", got)
 	}
-	if got := path(docs["Service/s-sindri-admission"], "spec", "ports"); got == nil {
+	if got := field(docs["Service/s-sindri-admission"], "spec", "ports"); got == nil {
 		t.Error("no webhook Service")
 	}
-	if got := path(docs["Deployment/s-sindri-admission"], "spec", "template", "spec", "automountServiceAccountToken"); got != true {
+	if got := field(docs["Deployment/s-sindri-admission"], "spec", "template", "spec", "automountServiceAccountToken"); got != true {
 		t.Errorf("automountServiceAccountToken %v, want true: the webhook reads namespaces through it", got)
 	}
 }
@@ -183,12 +209,12 @@ func TestChartAdmission_CertManagerInjectsTheCAInsteadOfEmbeddingOne(t *testing.
 		"ValidatingWebhookConfiguration/s-sindri-admission-sindri",
 	} {
 		doc := docs[key]
-		if got := path(doc, "metadata", "annotations", "cert-manager.io/inject-ca-from"); got != "sindri/s-sindri-admission" {
+		if got := field(doc, "metadata", "annotations", "cert-manager.io/inject-ca-from"); got != "sindri/s-sindri-admission" {
 			t.Errorf("%s: inject-ca-from %v, want sindri/s-sindri-admission", key, got)
 		}
 		hooks, _ := doc["webhooks"].([]any)
 		hook, _ := hooks[0].(map[string]any)
-		if got := path(hook, "clientConfig", "caBundle"); got != nil {
+		if got := field(hook, "clientConfig", "caBundle"); got != nil {
 			t.Errorf("%s: caBundle %v, want none: cainjector fills it", key, got)
 		}
 	}
@@ -202,7 +228,7 @@ func TestChartAdmission_ConfigMapHoldsOnlyTheAdmissionSection(t *testing.T) {
 		t.Fatalf("render: %v\n%s", err, out)
 	}
 	cm := renderDocs(t, out)["ConfigMap/s-sindri-admission"]
-	data, _ := path(cm, "data", "sindri.yaml").(string)
+	data, _ := field(cm, "data", "sindri.yaml").(string)
 	if data == "" {
 		t.Fatalf("no sindri.yaml in the admission ConfigMap:\n%s", out)
 	}
