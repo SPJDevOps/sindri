@@ -1,10 +1,11 @@
-# 40. Admission decisions are recorded, asynchronously and best effort
+# 40. Admission decisions are recorded, and the webhook that asks for them
 
-- **Status:** Accepted (decision log); the webhook half is added by the change that ships it
+- **Status:** Accepted (the decision log and the admission webhook)
 - **Date:** 2026-12-11
 - **Relates to:** [ADR 16](0016-lifecycle-gates-and-evidence-in-v1.md),
   [ADR 18](0018-authentication-and-rbac-in-v1.md),
   [ADR 20](0020-queue-table-and-background-worker.md),
+  [ADR 36](0036-signature-verification.md),
   [ADR 39](0039-shared-upload-sessions-split-serve-modes-and-several-replicas.md)
 
 ## Context
@@ -52,7 +53,78 @@ slower or less available.
   sentence the webhook, the UI and the docs show, so the three never word it
   differently.
 
+## Webhook
+
+SIN-40 ships the caller the log was built for: `sindri admission`, a Kubernetes
+admission webhook. It is the second half of this decision.
+
+- **A separate mode of the same binary.** `sindri admission` is a subcommand with its own
+  `admission:` configuration section (server-level, no manifest form), run as its own
+  Deployment by the chart's `admission.enabled`. It holds a read machine token, asks Sindri
+  over HTTP, and imports only `internal/model` from the rest of the module, so the
+  dependency still points inward.
+- **Two webhooks, mutate then validate.** Mutate pins: each image of a container, init
+  container, ephemeral container and image volume whose host is one of
+  `admission.registries` and whose reference has a tag but no digest is resolved with a
+  `HEAD` on the manifest and rewritten to `host/path@sha256:...`. Validate decides: every
+  image must come from Sindri, be pinned, and be approved for the namespace's environment
+  by `GET /api/v1/decisions`, sent with the cluster, namespace and workload so the log
+  says where the question came from. It refuses on the first refused image, naming all of
+  them, in the words of `lifecycle.RefusalMessage`.
+- **Mutate to pin.** The decision is about a digest, and the kubelet pulls what the pod
+  says. If the pod said a tag, the tag could move between the check and the pull.
+- **The environment is the namespace's label**, `sindri.dev/environment` by default,
+  read from the Kubernetes API on every request. A namespace without it is not governed:
+  the webhooks' `namespaceSelector` keeps it away, and the handler allows it without
+  asking Sindri if it arrives anyway. The release's own namespace and `kube-system` are
+  never selected, so the webhook's pods can start when it is down.
+- **Foreign registries are refused** in a governed namespace. An image from another host
+  has no decision to ask about, so allowing it would make the approval meaningless.
+- **Which operations.** `pods` CREATE and UPDATE, and `pods/ephemeralcontainers`
+  UPDATE. On a pod UPDATE only images that are new or changed against the old pod are
+  pinned and decided, so a metadata-only update passes even when Sindri is down. On an
+  ephemeral-containers update only the ephemeral containers are decided.
+- **`failurePolicy: Fail`**, as ADR 16 requires of anything that gates a deployment: with
+  no admission pod answering, a pod cannot be created in a governed namespace. Any error
+  reaching Sindri or the Kubernetes API is a refusal that says what failed, never an
+  allow. The chart runs two replicas and a PodDisruptionBudget for that reason.
+- **`sideEffects: None`.** The decision log is observation held by Sindri, not cluster
+  state, and a dry run is decided and recorded like any other request. The API server may
+  therefore send dry runs to the webhook.
+- **The Kubernetes types are `k8s.io/api`.** `admission/v1` and `core/v1` carry the
+  AdmissionReview and the pod, so no JSON of theirs is hand-written. `client-go` is not
+  imported.
+
+## Known limit
+
+The webhook's TLS listener does not authenticate its caller: it asks for no client
+certificate. Anyone in the cluster who can reach the admission Service can send it
+AdmissionReviews. That lets them learn the digest behind a tag, within the read
+token's scope, and write misleading cluster, namespace and workload values into the
+decision log. It cannot change any decision the API server makes, because the API server
+alone acts on the answer. The remedies are a namespace-scoped read token where the
+images live in one namespace, and a NetworkPolicy that limits ingress to the admission
+pods; the guide recommends both.
+
 ## Rejected
+
+- **A route on `serve` for the API server to call.** It would be a route with no
+  Sindri credential, since the API server sends none, which security rule 7 forbids.
+  A separate process holds a machine token and takes no part in the registry's own
+  authorization.
+- **Denying an unpinned image instead of pinning it.** Every Deployment written with a
+  tag would be refused, which makes the webhook unusable.
+- **Resolving the tag without rewriting it.** The tag can move between the check and
+  the kubelet's pull, so the digest approved would not be the digest run.
+- **`failurePolicy: Ignore`.** An outage would become a way around the gate.
+- **An informer or `client-go` for namespace labels.** More weight than one `GET` per
+  review, and a cache that delays a relabel: moving a namespace to `prod` must take
+  effect at once.
+- **Mutual TLS from the API server, for now.** It needs an admission kubeconfig that
+  most managed clusters do not let you write. An optional `admission.tls.clientCAFile`
+  is a follow-up.
+- **Hand-rolled AdmissionReview JSON.** The types exist, and a mistake in this
+  JSON is a hole in the gate.
 
 - **A synchronous insert on the hot path.** Puts a write, and a failure mode, in
   front of every deployment, and a slow Postgres would slow admission. The point
