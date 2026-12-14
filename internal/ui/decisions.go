@@ -126,15 +126,11 @@ type deploymentsPanel struct {
 // say. A caller sees who asked only when they may read every repository that
 // places the digest; lifecycle enforces that from the scope passed here, which
 // is every repository the caller may read, not just this page's.
-func (h *handler) deployments(r *http.Request, d model.Digest) (*deploymentsPanel, error) {
+func (h *handler) deployments(r *http.Request, d model.Digest, all []model.Repository) (*deploymentsPanel, error) {
 	ctx := r.Context()
 	p := principal(r)
 	var repoIDs []string
 	if !p.Admin {
-		all, err := h.opts.Registry.AllRepositories(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("listing repositories: %w", err)
-		}
 		for _, repo := range all {
 			if readable(r, repo) {
 				repoIDs = append(repoIDs, repo.ID)

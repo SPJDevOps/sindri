@@ -353,3 +353,31 @@ func TestArtifact_DeploymentsHidesACallerFromAReaderOfOnlyOneSide(t *testing.T) 
 		t.Errorf("admin does not see the caller:\n%s", got)
 	}
 }
+
+func TestArtifact_DeploymentsExplainsARefusalOfADigestWithNoLifecycleSubject(t *testing.T) {
+	e := newEnv(t)
+	e.push("team-a", "app", "1.0", "dep-nosubject")
+	// The manifest's config blob is placed in team-a but carries no lifecycle
+	// identity: no subject names it.
+	var raw string
+	if err := e.pool.QueryRow(t.Context(), `SELECT rb.digest FROM repository_blobs rb
+		WHERE NOT EXISTS (SELECT 1 FROM subjects s WHERE s.digest = rb.digest) LIMIT 1`).Scan(&raw); err != nil {
+		t.Fatalf("finding a blob without a subject: %v", err)
+	}
+	a, err := model.ParseDigest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.logDecisions(decisionSeed{d: a, n: 2})
+	r := e.get("alice", artifactHref("team-a", "", a))
+	if r.status != http.StatusOK {
+		t.Fatalf("status %d", r.status)
+	}
+	got := text(r.body)
+	if strings.Contains(got, "Lifecycle state of this artifact") {
+		t.Fatalf("setup: the page still has identity")
+	}
+	if !strings.Contains(got, "refused 2 times today for prod") || !strings.Contains(got, refusal(a, "prod")) {
+		t.Errorf("no refusal explanation in:\n%s", got)
+	}
+}

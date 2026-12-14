@@ -60,7 +60,7 @@
   {{end}}
   </div>{{end}}
 </section>
-
+{{end}}
 {{with .Deployments}}<section class="section" id="deployments">
   <h2 class="section-title">Deployments</h2>
   <div class="rows">
@@ -73,7 +73,8 @@
   </div>
   <p class="hint"><a href="{{.HistoryHref}}">All decisions about this digest</a></p>
 </section>
-{{end}}<section class="section" id="vulnerabilities">
+{{end}}
+{{if .HasIdentity}}<section class="section" id="vulnerabilities">
   <h2 class="section-title">Vulnerabilities</h2>
   {{range .Vulns}}
   <div class="vuln-panel">

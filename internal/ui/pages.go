@@ -937,7 +937,7 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 			h.fail(w, r, err)
 			return
 		}
-		if data.Deployments, err = h.deployments(r, digest); err != nil {
+		if data.Deployments, err = h.deployments(r, digest, all); err != nil {
 			h.fail(w, r, err)
 			return
 		}
@@ -1093,9 +1093,11 @@ func sectionsOf(data *artifactPage) []sectionLink {
 	s := []sectionLink{{"overview", "Overview"}}
 	if data.HasIdentity {
 		s = append(s, sectionLink{"lifecycle", "Lifecycle"})
-		if data.Deployments != nil {
-			s = append(s, sectionLink{"deployments", "Deployments"})
-		}
+	}
+	if data.Deployments != nil {
+		s = append(s, sectionLink{"deployments", "Deployments"})
+	}
+	if data.HasIdentity {
 		s = append(s, sectionLink{"vulnerabilities", "Vulnerabilities"},
 			sectionLink{"evidence", "Evidence"}, sectionLink{"provenance", "Provenance"})
 	}
