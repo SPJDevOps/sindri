@@ -1,0 +1,225 @@
+//go:build integration
+
+package ui
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/spj/sindri/internal/auth"
+	"github.com/spj/sindri/internal/db"
+	"github.com/spj/sindri/internal/lifecycle"
+	"github.com/spj/sindri/internal/model"
+)
+
+// decisionSeed is n identical decisions, newest at base.
+type decisionSeed struct {
+	d        model.Digest
+	env      string
+	approved bool
+	subject  string
+	cluster  string
+	n        int
+	base     time.Time
+}
+
+func (e *env) logDecisions(seeds ...decisionSeed) {
+	e.t.Helper()
+	var rows []db.InsertAdmissionDecisionsParams
+	for _, s := range seeds {
+		decision, reason := "denied", lifecycle.ReasonNotApproved
+		if s.approved {
+			decision, reason = "approved", lifecycle.ReasonApproved
+		}
+		if s.env == "" {
+			s.env = "prod"
+		}
+		if s.subject == "" {
+			s.subject = "svc"
+		}
+		if s.base.IsZero() {
+			s.base = time.Now().Add(-time.Hour)
+		}
+		for i := range s.n {
+			p := db.InsertAdmissionDecisionsParams{
+				At: s.base.Add(-time.Duration(i) * time.Second), Digest: s.d.String(), Environment: s.env,
+				Decision: decision, Reason: reason, Subject: s.subject,
+			}
+			if s.cluster != "" {
+				p.Cluster = pgtype.Text{String: s.cluster, Valid: true}
+			}
+			rows = append(rows, p)
+		}
+	}
+	if _, err := db.New(e.pool).InsertAdmissionDecisions(e.t.Context(), rows); err != nil {
+		e.t.Fatalf("InsertAdmissionDecisions: %v", err)
+	}
+}
+
+func refusal(d model.Digest, env string) string {
+	return lifecycle.RefusalMessage(lifecycle.Decision{Digest: d, Environment: env, Reason: lifecycle.ReasonNotApproved})
+}
+
+func TestDecisions_ReaderSeesOnlyDecisionsAboutDigestsTheyMayRead(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dec-a")
+	b := e.push("team-b", "app", "1.0", "dec-b")
+	e.logDecisions(decisionSeed{d: a, n: 1}, decisionSeed{d: b, n: 1})
+
+	r := e.get("alice", "/ui/decisions")
+	if r.status != http.StatusOK {
+		t.Fatalf("status %d", r.status)
+	}
+	if !strings.Contains(r.body, refusal(a, "prod")) {
+		t.Errorf("alice does not see the team-a refusal:\n%s", r.body)
+	}
+	if strings.Contains(r.body, b.String()) || strings.Contains(r.body, short12(b)) {
+		t.Errorf("alice sees the team-b digest")
+	}
+	r = e.get("alice", "/ui/decisions?digest="+url.QueryEscape(b.String()))
+	if r.status != http.StatusOK || !strings.Contains(r.body, "No decisions") || strings.Contains(r.body, "<tr") {
+		t.Errorf("the digest filter on an unreadable digest: %d\n%s", r.status, r.body)
+	}
+}
+
+func short12(d model.Digest) string { return shortDigest(d.String()) }
+
+func TestDecisions_AUserWhoCanReadNothingSeesTheEmptyState(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dec-none")
+	e.logDecisions(decisionSeed{d: a, n: 2})
+	// "nobody" is signed in but belongs to no group that reads anything.
+	who["nobody"] = auth.Principal{Subject: "user:nobody", Kind: auth.KindUser, Groups: []string{"team:none"}}
+	t.Cleanup(func() { delete(who, "nobody") })
+
+	r := e.get("nobody", "/ui/decisions")
+	if r.status != http.StatusOK {
+		t.Fatalf("status %d", r.status)
+	}
+	if !strings.Contains(r.body, "No decisions recorded yet") || strings.Contains(r.body, short12(a)) {
+		t.Errorf("a user who reads nothing must see the empty state:\n%s", r.body)
+	}
+}
+
+func TestDecisions_AdminSeesADigestPlacedNowhere(t *testing.T) {
+	e := newEnv(t)
+	d := digestFrom("f")
+	e.logDecisions(decisionSeed{d: d, n: 1})
+	r := e.get("admin", "/ui/decisions")
+	if !strings.Contains(r.body, refusal(d, "prod")) {
+		t.Errorf("admin does not see a decision about an unplaced digest:\n%s", r.body)
+	}
+	if strings.Contains(r.body, `/-/artifact?`) {
+		t.Errorf("an unplaced digest must not be linked")
+	}
+	if r := e.get("alice", "/ui/decisions"); strings.Contains(r.body, short12(d)) {
+		t.Errorf("alice sees an unplaced digest")
+	}
+}
+
+func digestFrom(c string) model.Digest {
+	d, err := model.ParseDigest("sha256:" + strings.Repeat(c, 64))
+	if err != nil {
+		panic(err)
+	}
+	return d
+}
+
+func TestDecisions_ADenialShowsTheRefusalSentenceAndACount(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dec-count")
+	e.logDecisions(decisionSeed{d: a, n: 4})
+	r := e.get("alice", "/ui/decisions")
+	if got := strings.Count(r.body, refusal(a, "prod")); got != 1 {
+		t.Errorf("the sentence appears %d times, want 1:\n%s", got, r.body)
+	}
+	if !strings.Contains(r.body, "×4") {
+		t.Errorf("no ×4 in:\n%s", r.body)
+	}
+	if !strings.Contains(r.body, `/ui/r/team-a/-/artifact?`) {
+		t.Errorf("the digest does not link to its artifact page")
+	}
+}
+
+func TestDecisions_MalformedFiltersFallBackSafely(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dec-bad")
+	e.logDecisions(decisionSeed{d: a, n: 1})
+	tests := []struct {
+		name, query string
+		wantRow     bool
+		wantEmpty   bool
+	}{
+		{"unknown decision shows all", "?decision=bogus", true, false},
+		{"malformed digest shows the empty state", "?digest=nope", false, true},
+		{"unknown environment shows an empty list", "?env=nowhere", false, false},
+		{"unparsable cursor is ignored", "?before=garbage", true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := e.get("alice", "/ui/decisions"+tc.query)
+			if r.status != http.StatusOK {
+				t.Fatalf("status %d", r.status)
+			}
+			if got := strings.Contains(r.body, refusal(a, "prod")); got != tc.wantRow {
+				t.Errorf("row shown = %v, want %v", got, tc.wantRow)
+			}
+			if got := strings.Contains(r.body, "No decisions"); got != (tc.wantEmpty || !tc.wantRow) {
+				t.Errorf("empty state shown = %v", got)
+			}
+		})
+	}
+}
+
+var moreHref = regexp.MustCompile(`hx-get="([^"]+)"`)
+
+func TestDecisions_LoadMoreContinuesAfterTheLastRun(t *testing.T) {
+	e := newEnv(t)
+	// 60 runs: alternating environments break each run, one row each.
+	var seeds []decisionSeed
+	base := time.Now().Add(-2 * time.Hour)
+	for i := range 60 {
+		d := e.push("team-a", "app", fmt.Sprintf("v%d", i), fmt.Sprintf("more-%d", i))
+		seeds = append(seeds, decisionSeed{d: d, n: 1, base: base.Add(-time.Duration(i) * time.Minute)})
+	}
+	e.logDecisions(seeds...)
+
+	first := e.get("alice", "/ui/decisions")
+	if got := strings.Count(first.body, "<tr class=\"denied\">"); got != pageSize {
+		t.Fatalf("first page has %d rows, want %d", got, pageSize)
+	}
+	m := moreHref.FindStringSubmatch(first.body)
+	if m == nil {
+		t.Fatalf("no load-more link on the first page")
+	}
+	part := e.get("alice", m[1], "HX-Request", "true")
+	if part.status != http.StatusOK {
+		t.Fatalf("partial status %d", part.status)
+	}
+	if got := strings.Count(part.body, "<tr class=\"denied\">"); got != 10 {
+		t.Errorf("the partial has %d rows, want 10", got)
+	}
+	if strings.Contains(part.body, "<html") || strings.Contains(part.body, "hx-get") {
+		t.Errorf("the partial is a whole page or offers more:\n%s", part.body)
+	}
+}
+
+func TestDecisions_ApprovalShowsCallerAndIsNotRed(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dec-ok")
+	e.logDecisions(decisionSeed{d: a, n: 1, approved: true, cluster: "kind-a"})
+	r := e.get("alice", "/ui/decisions?decision=approved")
+	if !strings.Contains(r.body, "kind-a") || strings.Contains(r.body, `<tr class="denied">`) {
+		t.Errorf("approval row wrong:\n%s", r.body)
+	}
+	if r := e.get("alice", "/ui/decisions?decision=denied"); strings.Contains(r.body, "kind-a") {
+		t.Errorf("the denied filter shows an approval")
+	}
+}

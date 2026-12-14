@@ -33,6 +33,7 @@ type SeedInfo struct {
 	Subjects     int
 	Evidence     int
 	Events       int
+	Decisions    int
 
 	// Repositories by type, for the OCI protocol.
 	HostedOCI  string
@@ -86,6 +87,8 @@ const (
 	seedSubjectEveryNth    = 4
 	seedRevokeEveryNth     = 7
 	seedRestrictedEveryNth = 5
+	seedDecisions          = 50000
+	seedDecisionMaxRun     = 20
 )
 
 // seedProtocols lists, per protocol, how many proxy and virtual repositories
@@ -188,6 +191,7 @@ type seeder struct {
 	provenance [][]any
 	evidence   [][]any
 	events     [][]any
+	decisions  [][]any
 	stageRows  [][]any
 
 	blobSeen map[string]bool
@@ -326,6 +330,40 @@ func (s *seeder) generate() {
 	s.info.Subjects = len(s.subjects)
 	s.info.Evidence = len(s.evidence)
 	s.info.Events = len(s.events)
+	s.genDecisions()
+	s.info.Decisions = len(s.decisions)
+}
+
+// genDecisions writes the admission decision log: seedDecisions rows over the
+// seeded digests, newest first in time, in runs of 1 to seedDecisionMaxRun
+// identical answers (a webhook re-asking on every pod). About one run in five
+// is a denial, and half carry a cluster, namespace, and workload.
+func (s *seeder) genDecisions() {
+	if len(s.subjects) == 0 {
+		return
+	}
+	envs := make([]string, 0, len(s.stages))
+	for _, st := range s.stages {
+		envs = append(envs, st.name)
+	}
+	at := s.now
+	for run := 0; len(s.decisions) < seedDecisions; run++ {
+		digest := s.subjects[(run*7919)%len(s.subjects)][0].(string)
+		env := envs[run%len(envs)]
+		decision, reason := "approved", "approved"
+		if run%5 == 0 {
+			decision, reason = "denied", "not_approved"
+		}
+		subject := fmt.Sprintf("svc-%d", run%13)
+		var cluster, namespace, workload any
+		if run%2 == 0 {
+			cluster, namespace, workload = fmt.Sprintf("cluster-%d", run%4), fmt.Sprintf("ns-%d", run%9), fmt.Sprintf("deploy-%d", run%17)
+		}
+		for i := 0; i < 1+run%seedDecisionMaxRun && len(s.decisions) < seedDecisions; i++ {
+			at = at.Add(-time.Second)
+			s.decisions = append(s.decisions, []any{at, digest, env, decision, reason, subject, cluster, namespace, workload})
+		}
+	}
 }
 
 func (s *seeder) blob(digest string, size int64) {
@@ -554,6 +592,7 @@ func (s *seeder) copyAll(ctx context.Context, tx pgx.Tx) error {
 		{"provenance", []string{"digest", "source_type", "source_ref", "build_ref"}, s.provenance},
 		{"evidence", []string{"id", "subject_digest", "type", "media_type", "blob_digest", "metadata", "created_at", "created_by"}, s.evidence},
 		{"lifecycle_events", []string{"subject_digest", "repo_id", "stage_id", "action", "actor", "reason", "at"}, s.events},
+		{"admission_decisions", []string{"at", "digest", "environment", "decision", "reason", "subject", "cluster", "namespace", "workload"}, s.decisions},
 	}
 	for _, st := range steps {
 		if len(st.rows) == 0 {

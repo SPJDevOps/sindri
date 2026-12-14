@@ -439,6 +439,17 @@ func TestTemplates_Golden(t *testing.T) {
 					Status: "502", Attempts: 1, At: long, NextRetry: long.Add(time.Minute), Error: "receiver chat answered 502"},
 			}}},
 		"deliveries-empty": {"deliveries", deliveriesPage{chrome: adminBase, Limit: 100}},
+		"decisions": {"decisions", decisionsPage{chrome: base, DocsAdmission: "https://docs.example.test/sindri/kubernetes-admission.html",
+			DecisionFilters: []stateFilter{{"all", "/ui/decisions", true}, {"denied", "/ui/decisions?decision=denied", false}, {"approved", "/ui/decisions?decision=approved", false}},
+			EnvFilters:      []stateFilter{{"all", "/ui/decisions", true}, {"dev", "/ui/decisions?env=dev", false}, {"prod", "/ui/decisions?env=prod", false}},
+			Rows: []decisionRow{
+				{At: long, Caller: "kind-a / shop / checkout", Digest: digest, Href: "/ui/r/team/app/-/artifact?digest=" + digest, Environment: "prod", Answer: digest + " is approved for prod", Count: 1},
+				{At: long, Caller: "ci-bot", Digest: digest, Href: "/ui/r/team/app/-/artifact?digest=" + digest, Environment: "dev", Answer: digest + " is approved for dev", Count: 1},
+				{At: long, Caller: "kind-a / shop / cart", Digest: digest, Href: "/ui/r/team/app/-/artifact?digest=" + digest, Environment: "prod", Denied: true, Answer: digest + " is not approved for prod", Count: 12},
+				{At: long, Caller: "kind-b", Digest: digest[:7] + strings.Repeat("a", 64), Environment: "prod", Denied: true, Answer: "refused", Count: 1},
+			}, More: "/ui/decisions?before=1584198566000000000.42"}},
+		"decisions-empty": {"decisions", decisionsPage{chrome: base, DocsAdmission: "https://docs.example.test/sindri/kubernetes-admission.html",
+			DecisionFilters: []stateFilter{{"all", "/ui/decisions", true}}, EnvFilters: []stateFilter{{"all", "/ui/decisions", true}}}},
 	}
 
 	for name, tc := range cases {

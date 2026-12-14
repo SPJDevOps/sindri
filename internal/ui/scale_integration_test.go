@@ -90,6 +90,8 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 24},
 		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 24},
 		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20},
+		{"decisions", "admin", "/ui/decisions", 4},
+		{"decisions, as a reader", "alice", "/ui/decisions", 5},
 		{"system", "admin", "/ui/system", 3},
 		{"notifications", "admin", "/ui/system/notifications", 3},
 	}
@@ -206,5 +208,21 @@ func TestScale_SeededScansAreOnesTheGateAccepts(t *testing.T) {
 	}
 	if scans == 0 || refused != 0 {
 		t.Errorf("%d seeded Sindri scans, %d of them ones the gate refuses", scans, refused)
+	}
+}
+
+// The decisions rows measure a page over a populated log only if the seed
+// wrote one.
+func TestScale_SeededDecisionsExist(t *testing.T) {
+	e, _, info := seededEnv(t)
+	var n int
+	if err := e.pool.QueryRow(t.Context(), `SELECT count(*) FROM admission_decisions`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != info.Decisions || n < 50000 {
+		t.Errorf("admission_decisions holds %d rows, seed reports %d, want 50000", n, info.Decisions)
+	}
+	if r := e.get("alice", "/ui/decisions"); !strings.Contains(r.body, "<tr") {
+		t.Error("alice's decisions page lists no rows over the seeded log")
 	}
 }

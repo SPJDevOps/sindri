@@ -125,6 +125,7 @@ func newHandler(opts Options) (*handler, error) {
 	r.Use(middleware.GetHead, securityHeaders)
 	r.Get("/", h.repositories)
 	r.Get("/r/*", h.repository)
+	r.Get("/decisions", h.decisions)
 	r.Get("/system", h.system)
 	r.Get("/system/notifications", h.notificationLog)
 	r.Get("/static/{version}/*", h.asset)
@@ -137,7 +138,7 @@ func newHandler(opts Options) (*handler, error) {
 	return h, nil
 }
 
-var pageFiles = []string{"repos", "repo", "package", "artifact", "system", "deliveries", "notfound", "error"}
+var pageFiles = []string{"repos", "repo", "package", "artifact", "system", "deliveries", "decisions", "notfound", "error"}
 
 func parsePages() (map[string]*template.Template, error) {
 	pages := make(map[string]*template.Template, len(pageFiles))
@@ -229,8 +230,9 @@ type chrome struct {
 	Admin bool
 	// NavRepos and NavSystem are the aria-current value of that header
 	// link: "page" on the page itself, "true" below it, empty elsewhere.
-	NavRepos  string
-	NavSystem string
+	NavRepos     string
+	NavDecisions string
+	NavSystem    string
 }
 
 type crumb struct {
@@ -258,6 +260,8 @@ func (c chrome) nav(path string) chrome {
 		c.NavRepos = "page"
 	case strings.HasPrefix(path, Prefix+"/r/"):
 		c.NavRepos = "true"
+	case path == decisionsHref:
+		c.NavDecisions = "page"
 	case path == Prefix+"/system":
 		c.NavSystem = "page"
 	case strings.HasPrefix(path, Prefix+"/system/"):
@@ -293,7 +297,7 @@ func (h *handler) notFound(w http.ResponseWriter, r *http.Request) {
 	// The page must not depend on the path, or its bytes would tell a missing
 	// repository from one the caller may not read: no header link is current.
 	c := h.chrome(r, "Not found")
-	c.NavRepos, c.NavSystem = "", ""
+	c.NavRepos, c.NavDecisions, c.NavSystem = "", "", ""
 	h.render(w, r, "notfound", "", http.StatusNotFound, c)
 }
 
