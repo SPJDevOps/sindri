@@ -1,0 +1,167 @@
+{{- if .Values.admission.enabled }}
+{{- include "sindri.admissionValidate" . -}}
+{{- $name := include "sindri.admissionName" . }}
+{{- $clusterName := include "sindri.admissionClusterName" . }}
+{{- $selector := include "sindri.admissionSelectorLabels" . }}
+{{- $a := .Values.admission }}
+{{- $tag := $a.image.tag | default .Values.image.tag | default .Chart.AppVersion }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+data:
+  sindri.yaml: |
+    {{- include "sindri.admissionConfig" . | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+---
+# The webhook reads one namespace's labels to learn its environment.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $clusterName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+spec:
+  replicas: {{ int $a.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $selector | nindent 8 }}
+        app.kubernetes.io/component: admission
+      annotations:
+        # A changed configuration restarts the pods. A rotated certificate or
+        # token needs no restart: both files are read again.
+        checksum/config: {{ include "sindri.admissionConfig" . | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      # The webhook asks the Kubernetes API for a namespace's labels, so it
+      # needs the service-account token that the main pods do without.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: admission
+          image: "{{ .Values.image.repository }}:{{ $tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["admission", "--config", "/etc/sindri-admission/sindri.yaml"]
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            periodSeconds: 20
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with $a.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/sindri-admission
+              readOnly: true
+            - name: token
+              mountPath: /var/run/sindri-admission/token
+              readOnly: true
+            - name: tls
+              mountPath: /var/run/sindri-admission/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+        - name: token
+          secret:
+            secretName: {{ $a.tokenSecret.name }}
+        - name: tls
+          secret:
+            secretName: {{ include "sindri.admissionTLSSecret" . }}
+      {{- with $a.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+      {{- if $a.affinity }}
+        {{- toYaml $a.affinity | nindent 8 }}
+      {{- else }}
+        # Spread the replicas, so one node failing does not leave every pod
+        # unable to answer. Preferred, so a small cluster still schedules them.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- $selector | nindent 20 }}
+      {{- end }}
+      {{- with $a.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

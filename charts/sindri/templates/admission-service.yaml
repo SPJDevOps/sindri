@@ -1,0 +1,17 @@
+{{- if .Values.admission.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sindri.admissionName" . }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "sindri.admissionSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP
+{{- end }}

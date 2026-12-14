@@ -92,6 +92,51 @@
     "nodeSelector": { "type": "object" },
     "tolerations": { "type": "array" },
     "affinity": { "type": "object" },
-    "podAnnotations": { "type": "object" }
+    "podAnnotations": { "type": "object" },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "tag": { "type": "string" } }
+        },
+        "sindriUrl": { "type": "string" },
+        "registries": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "cluster": { "type": "string" },
+        "environmentLabel": { "type": "string", "minLength": 1 },
+        "tokenSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string", "minLength": 1 }
+          }
+        },
+        "certManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "issuerRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "enum": ["Issuer", "ClusterIssuer"] },
+                "group": { "type": "string" }
+              }
+            }
+          }
+        },
+        "resources": { "type": "object" },
+        "nodeSelector": { "type": "object" },
+        "tolerations": { "type": "array" },
+        "affinity": { "type": "object" }
+      }
+    }
   }
 }

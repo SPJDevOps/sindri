@@ -48,6 +48,21 @@ signatures:
 ui:
   docsUrl: https://docs.example.invalid/sindri/
 
+# The Kubernetes admission webhook, run as `sindri admission`. `serve` ignores
+# this section; `sindriUrl`, `tokenFile` and the tls files are required by the
+# command. The .invalid host keeps the example from naming a real server.
+admission:
+  sindriUrl: http://sindri.sindri.svc.invalid:5000
+  tokenFile: /var/run/sindri/token
+  registries: [sindri.example.invalid]
+  cluster: prod-eu
+  environmentLabel: sindri.dev/environment
+  listen: ":8443"
+  tls:
+    certFile: /etc/sindri/tls/tls.crt
+    keyFile: /etc/sindri/tls/tls.key
+  metricsListen: ":9090"
+
 # Used only by pypi-mirror below, which exists so that the golden tests cover
 # upstream.credentials. Its upstream is under .invalid (RFC 2606), so this
 # value is never sent anywhere.

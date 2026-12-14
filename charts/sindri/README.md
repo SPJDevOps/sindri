@@ -31,3 +31,35 @@ supply them from a Secret through `envFrom`, as the guide shows.
 `helm show values oci://ghcr.io/spjdevops/charts/sindri` lists every value with its
 default. `values.schema.json` rejects a misspelled chart value; keys inside `config` are
 checked by Sindri itself when it starts.
+
+## Admission webhook
+
+`admission.enabled=true` adds a second Deployment, `sindri admission`, that pins image tags
+from Sindri to digests and refuses a pod whose images Sindri has not approved for its
+namespace's environment (SIN-40). It decides only namespaces labelled with
+`admission.environmentLabel` (default `sindri.dev/environment`), and never the release's own
+namespace or `kube-system`. Its webhooks use `failurePolicy: Fail`: with no admission pod
+answering, a pod cannot be created in a covered namespace. The chart runs two replicas and a
+PodDisruptionBudget for that reason.
+
+The token is a Secret you create, named by `admission.tokenSecret.name` and `.key`; the chart
+refuses to render without it.
+
+```bash
+helm upgrade --install sindri oci://ghcr.io/spjdevops/charts/sindri --version <version> \
+  --namespace sindri --values values.yaml \
+  --set admission.enabled=true --set admission.tokenSecret.name=sindri-admission-token \
+  --set 'admission.registries={registry.example.com}'
+```
+
+`admission.registries` lists the hosts pods use to name Sindri; it defaults to the host of
+`admission.sindriUrl`, which is the in-cluster Service and so is rarely what pods pull from.
+
+By default the chart generates a CA and a serving certificate (valid ten years) and keeps
+them across upgrades by looking up its own Secret; `helm template` makes new ones each time.
+Pipelines that render with `helm template` (Argo CD and similar) therefore get a new CA on
+every sync, and governed pods are refused until the pods serve the new certificate. Use
+cert-manager in those pipelines.
+With cert-manager, set `admission.certManager.enabled=true` and
+`admission.certManager.issuerRef.name`: the chart renders a `Certificate` and annotates the
+webhooks for cainjector, and renders no `caBundle`.

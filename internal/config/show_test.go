@@ -124,6 +124,14 @@ repos:
 // setting must either be redacted in RedactedCopy or be added here on purpose;
 // TestShow_EveryStringSettingIsRedactedOrKnownPlain fails until it is.
 var plainServerFields = []string{
+	"Admission.Cluster",
+	"Admission.EnvironmentLabel",
+	"Admission.Listen",
+	"Admission.MetricsListen",
+	"Admission.Registries[0]",
+	"Admission.TLS.CertFile",
+	"Admission.TLS.KeyFile",
+	"Admission.TokenFile",
 	"Auth.Admins[0]",
 	"Auth.OIDC.ClientID",
 	"Auth.OIDC.GroupsClaim",

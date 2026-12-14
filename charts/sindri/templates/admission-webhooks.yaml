@@ -1,0 +1,92 @@
+{{- if .Values.admission.enabled }}
+{{- include "sindri.admissionValidate" . -}}
+{{- $a := .Values.admission }}
+{{- $name := include "sindri.admissionName" . }}
+{{- $clusterName := include "sindri.admissionClusterName" . }}
+{{- $secretName := include "sindri.admissionTLSSecret" . }}
+{{- $certManager := (default dict $a.certManager).enabled }}
+{{- $ns := .Release.Namespace }}
+{{- $dns := list $name (printf "%s.%s" $name $ns) (printf "%s.%s.svc" $name $ns) (printf "%s.%s.svc.cluster.local" $name $ns) }}
+{{- $caBundle := "" }}
+{{- if $certManager }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+spec:
+  secretName: {{ $secretName }}
+  dnsNames:
+    {{- toYaml $dns | nindent 4 }}
+  issuerRef:
+    name: {{ $a.certManager.issuerRef.name }}
+    kind: {{ $a.certManager.issuerRef.kind | default "Issuer" }}
+    group: {{ $a.certManager.issuerRef.group | default "cert-manager.io" }}
+---
+{{- else }}
+{{- /*
+The CA and the serving certificate are made once, and kept: a later render
+finds the Secret and reuses it, so an upgrade does not rotate them. Helm cannot
+look anything up under `helm template`, which makes a fresh pair each time.
+The Secret and both webhooks are rendered here, from one value, so the
+caBundle always matches the certificate that is served.
+*/ -}}
+{{- $existing := lookup "v1" "Secret" $ns $secretName }}
+{{- $tlsCrt := "" }}
+{{- $tlsKey := "" }}
+{{- if and $existing $existing.data (index $existing.data "ca.crt") (index $existing.data "tls.crt") (index $existing.data "tls.key") }}
+{{- $caBundle = index $existing.data "ca.crt" }}
+{{- $tlsCrt = index $existing.data "tls.crt" }}
+{{- $tlsKey = index $existing.data "tls.key" }}
+{{- else }}
+{{- $ca := genCA (printf "%s-ca" $name) 3650 }}
+{{- $cert := genSignedCert (printf "%s.%s.svc" $name $ns) nil $dns 3650 $ca }}
+{{- $caBundle = b64enc $ca.Cert }}
+{{- $tlsCrt = b64enc $cert.Cert }}
+{{- $tlsKey = b64enc $cert.Key }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $caBundle }}
+  tls.crt: {{ $tlsCrt }}
+  tls.key: {{ $tlsKey }}
+---
+{{- end }}
+{{- $inject := dict }}
+{{- if $certManager }}{{- $_ := set $inject "cert-manager.io/inject-ca-from" (printf "%s/%s" $ns $name) }}{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+  {{- if $inject }}
+  annotations:
+    {{- toYaml $inject | nindent 4 }}
+  {{- end }}
+webhooks:
+  - name: mutate.admission.sindri.dev
+    {{- include "sindri.admissionWebhook" (dict "root" . "path" "/mutate" "caBundle" $caBundle) | nindent 4 }}
+    reinvocationPolicy: IfNeeded
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+  {{- if $inject }}
+  annotations:
+    {{- toYaml $inject | nindent 4 }}
+  {{- end }}
+webhooks:
+  - name: validate.admission.sindri.dev
+    {{- include "sindri.admissionWebhook" (dict "root" . "path" "/validate" "caBundle" $caBundle) | nindent 4 }}
+{{- end }}

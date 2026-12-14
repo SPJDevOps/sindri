@@ -122,6 +122,11 @@ tools:
 ha-gate:
 	./scripts/ha-gate.sh
 
+## admission-gate: Run the admission webhook gate on a kind cluster (needs Docker, kind, kubectl, helm).
+.PHONY: admission-gate
+admission-gate:
+	./scripts/admission-gate.sh
+
 ## reference: Regenerate the server settings tables of docs/configuration.md from internal/config.
 .PHONY: reference
 reference:

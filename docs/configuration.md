@@ -312,6 +312,29 @@ form. Restart the server to change it.
 | `docsUrl` | string | Where the "Docs" link in the web interface footer, and the sign-in help, point. Set it to an internal copy of the documentation in an air-gapped install. An absolute `http` or `https` URL without credentials. | `https://spjdevops.github.io/sindri/` |
 <!-- END GENERATED: ui -->
 
+### `admission`
+
+The Kubernetes admission webhook, run as `sindri admission --config <file>` (SIN-40). It
+is a server-level setting with no manifest form, and `serve` ignores it. A file holding
+only this section loads; `sindriUrl`, `tokenFile`, `tls.certFile` and `tls.keyFile` are
+required when the command starts, and it says which one is missing.
+
+<!-- BEGIN GENERATED: admission -->
+<!-- Generated from internal/config by `make reference`. Edit the struct comments, not this table. -->
+
+| Key | Type | Meaning | Default |
+|---|---|---|---|
+| `sindriUrl` | string | Where the webhook reaches Sindri, usually the in-cluster Service, for example `http://sindri.sindri.svc:5000`. An absolute `http` or `https` URL without credentials. Required by `sindri admission`. | unset |
+| `tokenFile` | string | File holding a machine token with read access to every repository the webhook decides about. It is read again on every request, so a mounted Secret can rotate in place. Required by `sindri admission`. | unset |
+| `registries` | list of strings | Image hosts (`host` or `host:port`) that mean "this Sindri". Pods name Sindri by its public host while the webhook reaches it through the Service, so the two usually differ. Empty means the host of `sindriUrl`. | unset |
+| `cluster` | string | Name of this cluster, recorded with each decision so the decision log says where a question came from. Optional. | unset |
+| `environmentLabel` | string | The namespace label that names its environment. A namespace without it is not decided about. | `sindri.dev/environment` |
+| `listen` | string | Address the webhook serves TLS on. | `:8443` |
+| `tls.certFile` | string | Path to the PEM certificate chain. Required by `sindri admission`. | unset |
+| `tls.keyFile` | string | Path to the PEM private key. Required by `sindri admission`. | unset |
+| `metricsListen` | string | Address the plain-HTTP `/metrics` endpoint is served on. | `:9090` |
+<!-- END GENERATED: admission -->
+
 ## Repositories, lifecycle, and defaults
 
 These three sections describe desired state. `serve` reconciles them against the
