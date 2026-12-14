@@ -1,0 +1,15 @@
+{{- if .Values.admission.enabled }}
+# With failurePolicy Fail, no admission pod means no pod can be created in a
+# covered namespace, so a node drain must leave one answering.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "sindri.admissionName" . }}
+  labels:
+    {{- include "sindri.admissionLabels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "sindri.admissionSelectorLabels" . | nindent 6 }}
+{{- end }}

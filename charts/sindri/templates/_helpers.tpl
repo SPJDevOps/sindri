@@ -134,3 +134,109 @@ needs Kubernetes 1.30 or later.
 {{- if hasKey .Values "shutdownDelaySeconds" -}}{{- $delay = int .Values.shutdownDelaySeconds -}}{{- end -}}
 {{- if and (include "sindri.rolling" .) (gt $delay 0) (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}{{ $delay }}{{- end -}}
 {{- end -}}
+
+{{/*
+The admission webhook (SIN-40). Its objects carry their own selector labels so
+that neither the API Deployment's selector nor the Service's matches them.
+*/}}
+{{- define "sindri.admissionName" -}}
+{{- printf "%s-admission" (include "sindri.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "sindri.admissionSelectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}-admission
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "sindri.admissionLabels" -}}
+{{ include "sindri.admissionSelectorLabels" . }}
+{{ include "sindri.commonLabels" . }}
+app.kubernetes.io/component: admission
+{{- end -}}
+
+{{/*
+Cluster-scoped objects (the ClusterRole, its binding, and both webhook
+configurations) have no namespace, so the release namespace is in their name:
+the same release name in two namespaces must not collide.
+*/}}
+{{- define "sindri.admissionClusterName" -}}
+{{- printf "%s-%s" (include "sindri.admissionName" .) .Release.Namespace -}}
+{{- end -}}
+
+{{/* Where the webhook reaches Sindri unless admission.sindriUrl says otherwise. */}}
+{{- define "sindri.admissionSindriUrl" -}}
+{{- default (printf "http://%s.%s.svc:%d" (include "sindri.fullname" .) .Release.Namespace (int .Values.service.port)) .Values.admission.sindriUrl -}}
+{{- end -}}
+
+{{/* The Secret the webhook serves its certificate from. */}}
+{{- define "sindri.admissionTLSSecret" -}}
+{{- printf "%s-tls" (include "sindri.admissionName" .) -}}
+{{- end -}}
+
+{{- define "sindri.admissionValidate" -}}
+{{- $a := .Values.admission -}}
+{{- if not (default dict $a.tokenSecret).name -}}
+{{- fail "admission.tokenSecret.name is required when admission.enabled is true: name an existing Secret that holds a machine token with read access to the repositories the webhook decides about" -}}
+{{- end -}}
+{{- if and (default dict $a.certManager).enabled (not (default dict $a.certManager.issuerRef).name) -}}
+{{- fail "admission.certManager.issuerRef.name is required when admission.certManager.enabled is true: name the cert-manager Issuer or ClusterIssuer that signs the serving certificate" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The configuration file of `sindri admission`: the admission section and
+nothing else. Paths match the volumes in admission-deployment.yaml.
+*/}}
+{{- define "sindri.admissionConfig" -}}
+{{- $a := .Values.admission -}}
+{{- $section := dict
+  "sindriUrl" (include "sindri.admissionSindriUrl" .)
+  "tokenFile" (printf "/var/run/sindri-admission/token/%s" $a.tokenSecret.key)
+  "environmentLabel" $a.environmentLabel
+  "listen" ":8443"
+  "metricsListen" ":9090"
+  "tls" (dict "certFile" "/var/run/sindri-admission/tls/tls.crt" "keyFile" "/var/run/sindri-admission/tls/tls.key") -}}
+{{- if $a.registries }}{{- $_ := set $section "registries" $a.registries -}}{{- end -}}
+{{- if $a.cluster }}{{- $_ := set $section "cluster" $a.cluster -}}{{- end -}}
+{{- toYaml (dict "admission" $section) -}}
+{{- end -}}
+
+{{/* The part both webhook configurations share. */}}
+{{- define "sindri.admissionWebhook" -}}
+{{- $root := .root -}}
+clientConfig:
+  service:
+    name: {{ include "sindri.admissionName" $root }}
+    namespace: {{ $root.Release.Namespace }}
+    path: {{ .path }}
+    port: 443
+  {{- if .caBundle }}
+  caBundle: {{ .caBundle }}
+  {{- end }}
+rules:
+  - apiGroups: [""]
+    apiVersions: ["v1"]
+    operations: ["CREATE"]
+    resources: ["pods"]
+  - apiGroups: [""]
+    apiVersions: ["v1"]
+    operations: ["UPDATE"]
+    resources: ["pods/ephemeralcontainers"]
+# Only namespaces that name an environment are decided about, and never this
+# release's own namespace or kube-system: the webhook's own pods must start
+# when it is down.
+namespaceSelector:
+  matchExpressions:
+    - key: {{ $root.Values.admission.environmentLabel | quote }}
+      operator: Exists
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values:
+        - {{ $root.Release.Namespace | quote }}
+        - kube-system
+failurePolicy: Fail
+sideEffects: None
+timeoutSeconds: 10
+matchPolicy: Equivalent
+admissionReviewVersions: ["v1"]
+{{- end }}

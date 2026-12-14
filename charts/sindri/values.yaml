@@ -110,3 +110,46 @@ tolerations: []
 # across nodes. Anything set here replaces it, for both Deployments.
 affinity: {}
 podAnnotations: {}
+
+# The Kubernetes admission webhook (`sindri admission`, SIN-40): a separate
+# Deployment that pins image tags from Sindri to digests and refuses pods whose
+# images Sindri has not approved for their namespace's environment. It covers
+# only namespaces labelled with `environmentLabel`, never this release's own
+# namespace or kube-system. failurePolicy is Fail: with no admission pod
+# answering, pods cannot be created in a covered namespace.
+admission:
+  enabled: false
+  replicaCount: 2
+  image:
+    # Empty means image.tag.
+    tag: ""
+  # Where the webhook reaches Sindri. Empty means this release's Service, for
+  # example http://sindri.sindri.svc:8080.
+  sindriUrl: ""
+  # Image hosts that mean "this Sindri", as pods name it (host or host:port).
+  # Empty means the host of sindriUrl, which is wrong when pods pull through a
+  # public host and the webhook calls the Service.
+  registries: []
+  # Recorded with each decision, so the decision log says where it came from.
+  cluster: ""
+  # The namespace label that names its environment.
+  environmentLabel: sindri.dev/environment
+  # An existing Secret holding a machine token with read access to every
+  # repository the webhook decides about. Required.
+  tokenSecret:
+    name: ""
+    key: token
+  # By default the chart makes a CA and a serving certificate, and keeps them
+  # across upgrades. With cert-manager, a Certificate is rendered instead and
+  # the webhooks get their CA from cert-manager's cainjector.
+  certManager:
+    enabled: false
+    issuerRef:
+      name: ""
+      kind: Issuer
+      group: cert-manager.io
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  # Empty means a preferred anti-affinity that spreads the pods across nodes.
+  affinity: {}
