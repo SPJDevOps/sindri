@@ -825,6 +825,8 @@ type artifactPage struct {
 	Document         string
 	// Deliveries are the webhook deliveries about this digest, for administrators.
 	Deliveries []deliveryRow
+	// Deployments is where this digest was admitted and refused, or nil.
+	Deployments *deploymentsPanel
 	// Use is the pull or install section. Manage holds the management API
 	// calls, for a caller who may write the repository, and TokenDocs links
 	// the page that explains the token they use.
@@ -932,6 +934,10 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 			return
 		}
 		if data.Deliveries, err = h.artifactDeliveries(r, digest); err != nil {
+			h.fail(w, r, err)
+			return
+		}
+		if data.Deployments, err = h.deployments(r, digest); err != nil {
 			h.fail(w, r, err)
 			return
 		}
@@ -1086,7 +1092,11 @@ func bestName(repo model.Repository, names []registry.DigestName, image, tag str
 func sectionsOf(data *artifactPage) []sectionLink {
 	s := []sectionLink{{"overview", "Overview"}}
 	if data.HasIdentity {
-		s = append(s, sectionLink{"lifecycle", "Lifecycle"}, sectionLink{"vulnerabilities", "Vulnerabilities"},
+		s = append(s, sectionLink{"lifecycle", "Lifecycle"})
+		if data.Deployments != nil {
+			s = append(s, sectionLink{"deployments", "Deployments"})
+		}
+		s = append(s, sectionLink{"vulnerabilities", "Vulnerabilities"},
 			sectionLink{"evidence", "Evidence"}, sectionLink{"provenance", "Provenance"})
 	}
 	if data.ShowReferrers {

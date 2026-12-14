@@ -74,8 +74,8 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"oci package of 2,000 tags, a later page", "admin", pkg(info.HostedOCI, info.HugeTagImage) + "&cursor=v1.1000", 6},
 		{"pypi package", "admin", pkg(info.PyPIRepo, info.PyPIPackage), 6},
 		{"npm package", "admin", pkg(info.NPMRepo, info.NPMPackage), 8},
-		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 25},
-		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 19},
+		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 27},
+		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20},
 		{"npm artifact", "admin", artifact(info.NPMRepo, info.NPMPackage, info.NPMDigest), 21},
 		// A caller who is not an administrator goes through the readability
 		// filters, which an administrator skips: alice reads every seeded
@@ -87,9 +87,9 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"virtual repository, filtered", "alice", "/ui/r/" + info.VirtualOCI, 4},
 		{"oci package, filtered", "alice", pkg(info.HostedOCI, info.OCIImage), 6},
 		{"oci package of 2,000 tags, as alice", "alice", pkg(info.HostedOCI, info.HugeTagImage), 6},
-		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 24},
-		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 24},
-		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20},
+		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 28},
+		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 28},
+		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 21},
 		{"decisions", "admin", "/ui/decisions", 4},
 		{"decisions, as a reader", "alice", "/ui/decisions", 6},
 		{"system", "admin", "/ui/system", 3},

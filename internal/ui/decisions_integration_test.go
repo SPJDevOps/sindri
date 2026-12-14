@@ -267,3 +267,89 @@ func TestDecisions_ACallerIsHiddenWhenTheDigestIsAlsoPlacedInAnUnreadableReposit
 		t.Errorf("admin does not see the caller")
 	}
 }
+
+var htmlTags = regexp.MustCompile(`<[^>]*>`)
+
+// text is a page's visible words: tags gone, whitespace collapsed.
+func text(body string) string {
+	return strings.Join(strings.Fields(htmlTags.ReplaceAllString(body, "")), " ")
+}
+
+func TestArtifact_DeploymentsSaysWhereADigestWasAdmitted(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dep-ok")
+	e.logDecisions(decisionSeed{d: a, n: 1, approved: true, cluster: "kind-a"})
+	r := e.get("alice", artifactHref("team-a", "", a))
+	got := text(r.body)
+	if !strings.Contains(got, "admitted to kind-a for prod, last asked") {
+		t.Errorf("no admitted line in:\n%s", got)
+	}
+	if !strings.Contains(r.body, "/ui/decisions?digest=") {
+		t.Errorf("no link to the digest's decisions")
+	}
+}
+
+func TestArtifact_DeploymentsCountsTodaysRefusals(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dep-no")
+	now := time.Now().UTC()
+	// Today's denials sit just after midnight UTC, yesterday's just before.
+	today := midnightUTC(now).Add(10 * time.Second)
+	if today.After(now) {
+		t.Skip("too close to midnight UTC")
+	}
+	e.logDecisions(
+		decisionSeed{d: a, n: 4, base: today},
+		decisionSeed{d: a, n: 1, base: midnightUTC(now).Add(-time.Hour)},
+	)
+	r := e.get("alice", artifactHref("team-a", "", a))
+	got := text(r.body)
+	if !strings.Contains(got, "refused 4 times today for prod") || !strings.Contains(got, refusal(a, "prod")) {
+		t.Errorf("no refusal count in:\n%s", got)
+	}
+}
+
+func TestArtifact_DeploymentsOmitsAClusterWhoseLatestAnswerIsADenial(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dep-flip")
+	e.logDecisions(
+		decisionSeed{d: a, n: 1, approved: true, cluster: "kind-a", base: time.Now().Add(-2 * time.Hour)},
+		decisionSeed{d: a, n: 1, cluster: "kind-a", base: time.Now().Add(-time.Hour)},
+	)
+	r := e.get("alice", artifactHref("team-a", "", a))
+	if strings.Contains(text(r.body), "admitted to kind-a") {
+		t.Errorf("a cluster whose latest answer is a denial is still shown as admitted")
+	}
+}
+
+func TestArtifact_NoDeploymentsSectionWithoutDecisions(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dep-none")
+	r := e.get("alice", artifactHref("team-a", "", a))
+	if r.status != http.StatusOK || strings.Contains(r.body, "Deployments") {
+		t.Errorf("status %d, or a Deployments section without decisions", r.status)
+	}
+}
+
+func TestArtifact_DeploymentsHidesACallerFromAReaderOfOnlyOneSide(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "dep-shared")
+	b := e.push("team-b", "app", "1.0", "dep-shared")
+	if a != b {
+		t.Fatalf("setup: %s != %s", a, b)
+	}
+	e.logDecisions(decisionSeed{d: a, n: 1, approved: true, cluster: "k-b"})
+	r := e.get("alice", artifactHref("team-a", "", a))
+	if r.status != http.StatusOK {
+		t.Fatalf("status %d", r.status)
+	}
+	if strings.Contains(r.body, "k-b") {
+		t.Errorf("alice sees the caller:\n%s", text(r.body))
+	}
+	if !strings.Contains(text(r.body), "admitted to a cluster for prod") {
+		t.Errorf("no generic line in:\n%s", text(r.body))
+	}
+	if got := text(e.get("admin", artifactHref("team-a", "", a)).body); !strings.Contains(got, "admitted to k-b for prod") {
+		t.Errorf("admin does not see the caller:\n%s", got)
+	}
+}

@@ -15,8 +15,6 @@ import (
 const decisionsHref = Prefix + "/decisions"
 
 // decisionsLink is the Decisions page narrowed to one digest.
-//
-//nolint:unused // the artifact page links here in the next task of this PR
 func decisionsLink(d model.Digest) string {
 	return decisionsHref + "?digest=" + url.QueryEscape(d.String())
 }
@@ -92,6 +90,81 @@ type decisionsPage struct {
 	More string
 	// DocsAdmission links the admission guide, or is empty without a docs URL.
 	DocsAdmission string
+}
+
+// midnightUTC is the start of t's day in UTC, where "today" begins for the
+// refusal counts.
+func midnightUTC(t time.Time) time.Time {
+	y, m, d := t.UTC().Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// refusedLine is one environment and reason a digest was refused today.
+type refusedLine struct {
+	Environment string
+	Count       int64
+	Message     string
+}
+
+// admittedLine is one caller group the digest was admitted to.
+type admittedLine struct {
+	Environment string
+	Where       string // the cluster, or "a cluster"
+	Subject     string // set when there is no cluster to name
+	LastAt      time.Time
+}
+
+// deploymentsPanel is the artifact page's Deployments section.
+type deploymentsPanel struct {
+	Admitted    []admittedLine
+	Refused     []refusedLine
+	HistoryHref string
+}
+
+// deployments builds the Deployments section for a digest the caller has
+// already passed the placement check for. It is nil when there is nothing to
+// say. A caller sees who asked only when they may read every repository that
+// places the digest; lifecycle enforces that from the scope passed here, which
+// is every repository the caller may read, not just this page's.
+func (h *handler) deployments(r *http.Request, d model.Digest) (*deploymentsPanel, error) {
+	ctx := r.Context()
+	p := principal(r)
+	var repoIDs []string
+	if !p.Admin {
+		all, err := h.opts.Registry.AllRepositories(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("listing repositories: %w", err)
+		}
+		for _, repo := range all {
+			if readable(r, repo) {
+				repoIDs = append(repoIDs, repo.ID)
+			}
+		}
+	}
+	admitted, refused, err := h.opts.Lifecycle.DecisionSummary(ctx, d, midnightUTC(time.Now()), p.Admin, repoIDs)
+	if err != nil {
+		return nil, fmt.Errorf("summarising decisions about %s: %w", d, err)
+	}
+	if len(admitted) == 0 && len(refused) == 0 {
+		return nil, nil
+	}
+	panel := &deploymentsPanel{HistoryHref: decisionsLink(d)}
+	for _, a := range admitted {
+		line := admittedLine{Environment: a.Environment, LastAt: a.LastAt, Where: a.Cluster, Subject: a.Subject}
+		if a.CallerHidden {
+			line.Where, line.Subject = "", ""
+			if a.CallerKind == lifecycle.CallerKindCluster {
+				line.Where = "a cluster"
+			} else {
+				line.Subject = "CI"
+			}
+		}
+		panel.Admitted = append(panel.Admitted, line)
+	}
+	for _, f := range refused {
+		panel.Refused = append(panel.Refused, refusedLine{Environment: f.Environment, Count: f.Count, Message: f.Message(d)})
+	}
+	return panel, nil
 }
 
 func decisionCaller(run lifecycle.DecisionRun) string {
