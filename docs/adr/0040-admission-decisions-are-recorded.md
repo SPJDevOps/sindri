@@ -106,6 +106,32 @@ alone acts on the answer. The remedies are a namespace-scoped read token where t
 images live in one namespace, and a NetworkPolicy that limits ingress to the admission
 pods; the guide recommends both.
 
+## Read side
+
+The decisions view (`/ui/decisions`, and the Deployments section of the artifact page)
+reads `decisions` through the same scoping rules as everything else in the UI.
+
+1. **Scope by placement at read time.** A non-admin sees a decision only when its
+   digest is placed in a repository they may read: files, tags, `repository_blobs` and
+   hosted Hugging Face manifests, as `CheckPlacement` does. Admins see every row,
+   including digests placed nowhere. Rejected: a repository column on each decision,
+   because the decision endpoint knows no repository and a digest may be placed in many.
+2. **Callers are scoped tighter.** Subject, cluster, namespace and workload show only to
+   a reader who can read every repository that places the digest now and every one that
+   placed it when the decision was made; otherwise the caller reads "a cluster" or "CI".
+   Deduplication puts a shared digest, such as a base image, in several tenants'
+   repositories, and one team must not learn another's deployment topology. Rejected:
+   showing every caller (leaks topology across tenants), and hiding callers from all
+   non-admins (makes "where is this running" admin-only).
+3. **`placed_in uuid[]`** (migration 00031, nullable) records the repositories placing the
+   digest when the decision was made. The async recorder fills it at flush time with one
+   query per batch, off the decision path. If the lookup fails it writes NULL and logs a
+   warning. NULL or empty hides the caller from non-admins (fail closed), so rows from
+   before 00031 always hide it. v1.13.0 is unreleased, so only development databases
+   are affected.
+4. **Each page scans at most 5,000 matching rows** (`decisionScanLimit`), which bounds
+   the cost of collapsing runs. A single run longer than that is shown in parts.
+
 ## Rejected
 
 - **A route on `serve` for the API server to call.** It would be a route with no
