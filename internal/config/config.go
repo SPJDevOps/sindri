@@ -44,6 +44,7 @@ type Config struct {
 	Notifications Notifications `yaml:"notifications"`
 	Signatures    Signatures    `yaml:"signatures"`
 	UI            UI            `yaml:"ui"`
+	Admission     Admission     `yaml:"admission"`
 
 	// The origin clients reach this server at, for example
 	// `https://sindri.example.com`. Required when the file declares any npm or huggingface
@@ -85,6 +86,7 @@ func Default() Config {
 		Notifications: defaultNotifications(),
 		Signatures:    defaultSignatures(),
 		UI:            defaultUI(),
+		Admission:     defaultAdmission(),
 	}
 }
 
@@ -210,6 +212,7 @@ func (c *Config) applyDefaults() {
 	c.Notifications.applyDefaults()
 	c.Signatures.applyDefaults()
 	c.UI.applyDefaults()
+	c.Admission.applyDefaults()
 }
 
 // Validate reports the first configuration error, naming the field.
@@ -226,6 +229,7 @@ func (c *Config) Validate() error {
 		c.Notifications.validate,
 		c.Signatures.validate,
 		c.UI.validate,
+		c.Admission.validate,
 		c.Credentials.validate,
 	} {
 		if err := check(); err != nil {
