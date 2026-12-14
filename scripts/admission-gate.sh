@@ -157,13 +157,21 @@ echo "  pushed shop/api:1 as ${DIGEST}"
 ca_before="$(kubectl get mutatingwebhookconfiguration sindri-admission-sindri -o jsonpath='{.webhooks[0].clientConfig.caBundle}')"
 [ -n "${ca_before}" ] || fail "the webhook has no caBundle"
 
-decisions_page() { # DIGEST PATTERN: the UI page lists a decision; the recorder flushes every second
-  local body="" _
-  for _ in $(seq 1 10); do
-    body="$(curl -fsS -H "Authorization: Bearer ${SINDRI_TOKEN}" "${SINDRI_URL}/ui/decisions?digest=$1" 2>/dev/null || true)"
-    grep -q "$2" <<<"${body}" && return 0
+decisions_page() { # DIGEST SENTENCE: the UI page lists a decision; the recorder flushes every second
+  local status="" _
+  for _ in $(seq 1 20); do
+    status="$(curl -sS -o decisions.html -w '%{http_code}' -H "Authorization: Bearer ${SINDRI_TOKEN}" \
+      "${SINDRI_URL}/ui/decisions?digest=$1" 2>/dev/null || true)"
+    [ "${status}" = 200 ] && grep -qF -- "$1 $2" decisions.html && return 0
     sleep 0.5
   done
+  case "${status}" in
+    200) DECISIONS_HINT="the page answered but does not list '$1 $2'" ;;
+    401|403) DECISIONS_HINT="the token was not accepted by the UI" ;;
+    404) DECISIONS_HINT="the page was not found" ;;
+    *) DECISIONS_HINT="no usable answer; is the port-forward up?" ;;
+  esac
+  DECISIONS_STATUS="${status:-none}"
   return 1
 }
 
@@ -184,14 +192,14 @@ grep -q 'is not approved for prod' <<<"${refused}" || fail "no refusal event; go
 grep -q "${DIGEST}" <<<"${refused}" || fail "the refusal does not name the digest the tag pointed at: ${refused}"
 test -z "$(kubectl -n shop get pods -o name)" || fail "a pod exists although it was refused"
 echo "  $(grep 'Error creating' <<<"${refused}" | head -1)"
-decisions_page "${DIGEST}" 'is not approved for prod' || fail "/ui/decisions does not list the refusal for ${DIGEST}"
+decisions_page "${DIGEST}" 'is not approved for prod' || fail "/ui/decisions does not list the refusal for ${DIGEST} (HTTP ${DECISIONS_STATUS}): ${DECISIONS_HINT}"
 echo "  the Decisions page lists the refusal"
 
 echo "== 3. promote the digest, and the pod runs pinned"
 bash -euo pipefail admission-promote.txt >/dev/null
 pinned="$(bash -euo pipefail admission-pinned.txt | tail -1)"
 echo "  ${pinned}"
-decisions_page "${DIGEST}" 'is approved for prod' || fail "/ui/decisions does not list the approval for ${DIGEST}"
+decisions_page "${DIGEST}" 'is approved for prod' || fail "/ui/decisions does not list the approval for ${DIGEST} (HTTP ${DECISIONS_STATUS}): ${DECISIONS_HINT}"
 echo "  the Decisions page lists the approval"
 [[ "${pinned}" == "${REGISTRY}/shop/api@${DIGEST}" ]] || fail "the pod's image is '${pinned}', want ${REGISTRY}/shop/api@${DIGEST}"
 
