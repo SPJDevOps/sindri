@@ -144,6 +144,9 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) (SeedInfo, error) {
 	if err := s.copyAll(ctx, tx); err != nil {
 		return SeedInfo{}, err
 	}
+	if err := recordSeedPlacements(ctx, tx); err != nil {
+		return SeedInfo{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return SeedInfo{}, fmt.Errorf("committing the seed: %w", err)
 	}
@@ -601,6 +604,35 @@ func (s *seeder) copyAll(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{st.table}, st.cols, pgx.CopyFromRows(st.rows)); err != nil {
 			return fmt.Errorf("seeding %s: %w", st.table, err)
 		}
+	}
+	return nil
+}
+
+// recordSeedPlacements fills admission_decisions.placed_in the way the
+// recorder does: every repository that places the digest, by the four
+// placement branches. Without it a reader would see every seeded caller hidden.
+func recordSeedPlacements(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `
+		WITH digests AS (SELECT DISTINCT digest FROM admission_decisions),
+		plc AS (
+		    SELECT x.digest, array_agg(DISTINCT x.id) AS ids FROM (
+		        SELECT f.blob_digest AS digest, p.repo_id AS id
+		        FROM files f JOIN versions v ON v.id = f.version_id JOIN packages p ON p.id = v.package_id
+		        WHERE f.blob_digest IN (SELECT digest FROM digests) AND f.upstream_gone_at IS NULL
+		        UNION ALL
+		        SELECT t.target_digest, t.repo_id FROM tags t WHERE t.target_digest IN (SELECT digest FROM digests)
+		        UNION ALL
+		        SELECT rb.digest, rb.repo_id FROM repository_blobs rb WHERE rb.digest IN (SELECT digest FROM digests)
+		        UNION ALL
+		        SELECT v.manifest_digest, p.repo_id
+		        FROM versions v JOIN packages p ON p.id = v.package_id JOIN repositories r ON r.id = p.repo_id
+		        WHERE v.manifest_digest IN (SELECT digest FROM digests) AND r.type = 'hosted' AND r.protocol = 'huggingface'
+		    ) x GROUP BY x.digest
+		)
+		UPDATE admission_decisions d
+		SET placed_in = coalesce((SELECT ids FROM plc p WHERE p.digest = d.digest), '{}'::uuid[])`)
+	if err != nil {
+		return fmt.Errorf("recording where the seeded decisions' digests are placed: %w", err)
 	}
 	return nil
 }

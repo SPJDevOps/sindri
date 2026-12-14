@@ -1,6 +1,6 @@
 -- name: InsertAdmissionDecisions :copyfrom
-INSERT INTO admission_decisions (at, digest, environment, decision, reason, subject, cluster, namespace, workload)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+INSERT INTO admission_decisions (at, digest, environment, decision, reason, subject, cluster, namespace, workload, placed_in)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
 
 -- name: DeleteAdmissionDecisionsBefore :execrows
 -- At most @max_rows per call, oldest first, so a large backlog is removed in
@@ -71,16 +71,24 @@ WITH scoped AS (
     FROM keyed k
 ), grouped AS (
     SELECT m.*, sum(m.brk) OVER (ORDER BY m.at DESC, m.id DESC) AS grp FROM marked m
+), placed AS (
+    -- The union of the repositories recorded as placing the run's digest.
+    SELECT g.grp, array_agg(DISTINCT u) AS ids
+    FROM grouped g CROSS JOIN LATERAL unnest(g.placed_in) AS u
+    GROUP BY g.grp
 )
 SELECT g.grp::bigint AS grp, g.digest, g.environment, g.decision, g.reason, g.subject,
        g.cluster, g.namespace, g.workload,
        count(*)::bigint AS n, min(g.at)::timestamptz AS first_at, max(g.at)::timestamptz AS last_at,
        (array_agg(g.at ORDER BY g.at, g.id))[1]::timestamptz AS oldest_at,
        (array_agg(g.id ORDER BY g.at, g.id))[1]::bigint AS oldest_id,
-       max(g.scanned)::bigint AS scanned
+       max(g.scanned)::bigint AS scanned,
+       bool_or(g.placed_in IS NULL)::bool AS placed_unknown,
+       coalesce(p.ids, '{}'::uuid[])::uuid[] AS placed_ids
 FROM grouped g
+LEFT JOIN placed p ON p.grp = g.grp
 GROUP BY g.grp, g.digest, g.environment, g.decision, g.reason, g.subject,
-         g.cluster, g.namespace, g.workload
+         g.cluster, g.namespace, g.workload, p.ids
 ORDER BY g.grp
 LIMIT sqlc.arg('run_limit')::int;
 
@@ -153,8 +161,22 @@ FROM (
 
 -- name: AdmissionDecisionSummaryAdmitted :many
 -- The latest answer per caller group (cluster, or subject when the caller
--- named no cluster) and environment, kept when it is an approval.
-SELECT l.cluster, l.environment, l.subject, l.at
+-- named no cluster) and environment, kept when it is an approval. With each
+-- group, whether any of its rows has no recorded placement, and the union of
+-- the recorded placements, so the reader's scope can decide who is shown.
+SELECT l.cluster, l.environment, l.subject, l.at,
+       coalesce((SELECT bool_or(d2.placed_in IS NULL) FROM admission_decisions d2
+                 WHERE d2.digest = sqlc.arg('digest')::text
+        AND coalesce(d2.cluster, '') = coalesce(l.cluster, '')
+        AND d2.environment = l.environment
+        AND (CASE WHEN d2.cluster IS NULL THEN d2.subject END)
+            IS NOT DISTINCT FROM (CASE WHEN l.cluster IS NULL THEN l.subject END)), false)::bool AS placed_unknown,
+       ARRAY(SELECT DISTINCT u FROM admission_decisions d2 CROSS JOIN LATERAL unnest(d2.placed_in) AS u
+             WHERE d2.digest = sqlc.arg('digest')::text
+        AND coalesce(d2.cluster, '') = coalesce(l.cluster, '')
+        AND d2.environment = l.environment
+        AND (CASE WHEN d2.cluster IS NULL THEN d2.subject END)
+            IS NOT DISTINCT FROM (CASE WHEN l.cluster IS NULL THEN l.subject END))::uuid[] AS placed_ids
 FROM (
     SELECT DISTINCT ON (coalesce(d.cluster, ''), d.environment,
                         CASE WHEN d.cluster IS NULL THEN d.subject END)

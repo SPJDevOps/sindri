@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/spj/sindri/internal/db"
 )
 
@@ -44,14 +46,56 @@ type DecisionSink interface {
 	InsertDecisions(ctx context.Context, batch []DecisionRecord) error
 }
 
-// NewDecisionSink writes batches into admission_decisions with COPY.
-func NewDecisionSink(database *db.DB) DecisionSink {
-	return dbSink{q: database.Queries()}
+// NewDecisionSink writes batches into admission_decisions with COPY, with the
+// repositories that place each digest at flush time (placed_in), so a reader
+// who later loses sight of one of them still cannot see who asked. A nil
+// logger discards.
+func NewDecisionSink(database *db.DB, logger *slog.Logger) DecisionSink {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return dbSink{q: database.Queries(), logger: logger}
 }
 
-type dbSink struct{ q *db.Queries }
+type dbSink struct {
+	q      *db.Queries
+	logger *slog.Logger
+}
+
+// placements resolves every placing repository of the batch's digests in one
+// query. It returns nil when the lookup fails: those rows are written with an
+// unknown placement, which readers treat as unreadable, rather than dropped.
+func (s dbSink) placements(ctx context.Context, batch []DecisionRecord) map[string][]uuid.UUID {
+	seen := map[string]bool{}
+	digests := make([]string, 0, len(batch))
+	for _, r := range batch {
+		if !seen[r.Digest] {
+			seen[r.Digest] = true
+			digests = append(digests, r.Digest)
+		}
+	}
+	rows, err := s.q.PlacingRepositoryIDsForDigests(ctx, digests)
+	if err != nil {
+		s.logger.WarnContext(ctx, "resolving where decided digests are placed failed; the batch is written with unknown placement", "digests", len(digests), "error", err)
+		return nil
+	}
+	out := make(map[string][]uuid.UUID, len(digests))
+	for _, d := range digests {
+		out[d] = []uuid.UUID{}
+	}
+	for _, r := range rows {
+		id, err := uuid.Parse(r.RepoID)
+		if err != nil {
+			s.logger.WarnContext(ctx, "placement lookup returned a malformed repository id; the batch is written with unknown placement", "error", err)
+			return nil
+		}
+		out[r.Digest] = append(out[r.Digest], id)
+	}
+	return out
+}
 
 func (s dbSink) InsertDecisions(ctx context.Context, batch []DecisionRecord) error {
+	placed := s.placements(ctx, batch)
 	rows := make([]db.InsertAdmissionDecisionsParams, len(batch))
 	for i, r := range batch {
 		rows[i] = db.InsertAdmissionDecisionsParams{
@@ -64,6 +108,7 @@ func (s dbSink) InsertDecisions(ctx context.Context, batch []DecisionRecord) err
 			Cluster:     optionalText(r.Caller.Cluster),
 			Namespace:   optionalText(r.Caller.Namespace),
 			Workload:    optionalText(r.Caller.Workload),
+			PlacedIn:    placed[r.Digest], // nil (unknown) when the lookup failed
 		}
 	}
 	if _, err := s.q.InsertAdmissionDecisions(ctx, rows); err != nil {

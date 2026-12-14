@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/spj/sindri/internal/db"
@@ -103,6 +104,25 @@ type logRow struct {
 	subject   string
 	cluster   string
 	offsetSec int // seconds after the fixture's base time
+	// placedIn overrides the recorded placement (hexless repo ids); nullPlaced
+	// records none (unknown). By default the row records where the digest is
+	// placed when it is logged, as the recorder does.
+	placedIn   []string
+	nullPlaced bool
+}
+
+// currentPlacement is every repository id that places d now.
+func (f *decisionFixture) currentPlacement(d model.Digest) []uuid.UUID {
+	f.t.Helper()
+	rows, err := f.db.Queries().PlacingRepositoryIDsForDigests(context.Background(), []string{d.String()})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ids := []uuid.UUID{}
+	for _, r := range rows {
+		ids = append(ids, uuid.MustParse(r.RepoID))
+	}
+	return ids
 }
 
 func (f *decisionFixture) log(rows ...logRow) {
@@ -128,6 +148,16 @@ func (f *decisionFixture) log(rows ...logRow) {
 		p := db.InsertAdmissionDecisionsParams{
 			At: f.base.Add(time.Duration(r.offsetSec) * time.Second), Digest: r.d.String(),
 			Environment: r.env, Decision: decision, Reason: r.reason, Subject: r.subject,
+		}
+		switch {
+		case r.nullPlaced:
+		case r.placedIn != nil:
+			p.PlacedIn = []uuid.UUID{}
+			for _, id := range r.placedIn {
+				p.PlacedIn = append(p.PlacedIn, uuid.MustParse(id))
+			}
+		default:
+			p.PlacedIn = f.currentPlacement(r.d)
 		}
 		if r.cluster != "" {
 			p.Cluster = pgtype.Text{String: r.cluster, Valid: true}
@@ -591,5 +621,114 @@ func TestDecisionSummary_HidesWhoAskedWhenAnUnreadableRepositoryAlsoPlacesTheDig
 	full, _, err := f.svc.DecisionSummary(context.Background(), d, f.base, false, []string{a, b})
 	if err != nil || len(full) != 3 || full[0].CallerHidden {
 		t.Errorf("a reader of both sees callers: %+v %v", full, err)
+	}
+}
+
+func (f *decisionFixture) removePlacements(repoID string) {
+	f.t.Helper()
+	f.exec(`DELETE FROM repository_blobs WHERE repo_id = $1::uuid`, repoID)
+	f.exec(`DELETE FROM tags WHERE repo_id = $1::uuid`, repoID)
+}
+
+func TestListDecisionRuns_ACallerStaysHiddenAfterTheUnreadablePlacementIsRemoved(t *testing.T) {
+	f := newDecisionFixture(t)
+	a, b := f.repo("team-a"), f.repo("team-b")
+	d := hexDigest("d")
+	f.placeByBlob(a, d)
+	f.placeByTag(b, d)
+	// Recorded through the real sink, while both repositories placed d.
+	err := lifecycle.NewDecisionSink(f.db, nil).InsertDecisions(context.Background(), []lifecycle.DecisionRecord{{
+		At: f.base, Digest: d.String(), Environment: "prod", Decision: "denied", Reason: lifecycle.ReasonNotApproved,
+		Caller: lifecycle.DecisionCaller{Subject: "ci:b", Cluster: "k-b"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.removePlacements(b)
+
+	runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{RepoIDs: []string{a}, Limit: 10})
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs=%d err=%v", len(runs), err)
+	}
+	if r := runs[0]; !r.CallerHidden || r.Cluster != "" || r.Subject != "" {
+		t.Errorf("the caller leaked after team-b's placement was removed: %+v", r)
+	}
+	summaryRuns, _, _ := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{RepoIDs: []string{a, b}, Limit: 10})
+	if len(summaryRuns) != 1 || summaryRuns[0].CallerHidden || summaryRuns[0].Cluster != "k-b" {
+		t.Errorf("a reader of both must see the caller: %+v", summaryRuns)
+	}
+}
+
+func TestListDecisionRuns_ARowWithNoRecordedPlacementIsHiddenFromANonAdmin(t *testing.T) {
+	f := newDecisionFixture(t)
+	a := f.repo("team-a")
+	d := hexDigest("d")
+	f.placeByBlob(a, d)
+	f.log(logRow{d: d, cluster: "k-a", nullPlaced: true, offsetSec: 1})
+	runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{RepoIDs: []string{a}, Limit: 10})
+	if err != nil || len(runs) != 1 || !runs[0].CallerHidden || runs[0].Cluster != "" {
+		t.Fatalf("non-admin: %+v %v", runs, err)
+	}
+	runs, _, err = f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Admin: true, Limit: 10})
+	if err != nil || len(runs) != 1 || runs[0].CallerHidden || runs[0].Cluster != "k-a" {
+		t.Fatalf("admin: %+v %v", runs, err)
+	}
+}
+
+func TestDecisionSummary_ACallerStaysHiddenAfterTheUnreadablePlacementIsRemovedOrUnrecorded(t *testing.T) {
+	f := newDecisionFixture(t)
+	a, b := f.repo("team-a"), f.repo("team-b")
+	d, u := hexDigest("d"), hexDigest("e")
+	f.placeByBlob(a, d)
+	f.placeByTag(b, d)
+	f.placeByBlob(a, u)
+	f.log(
+		logRow{d: d, cluster: "k-b", approved: true, offsetSec: 1},
+		logRow{d: u, cluster: "k-u", approved: true, nullPlaced: true, offsetSec: 2},
+	)
+	f.removePlacements(b)
+	for _, tc := range []struct {
+		name string
+		d    model.Digest
+	}{{"placement removed", d}, {"placement unrecorded", u}} {
+		admitted, _, err := f.svc.DecisionSummary(context.Background(), tc.d, f.base, false, []string{a})
+		if err != nil || len(admitted) != 1 || !admitted[0].CallerHidden || admitted[0].Cluster != "" || admitted[0].Subject != "" {
+			t.Errorf("%s: %+v %v", tc.name, admitted, err)
+		}
+		admitted, _, err = f.svc.DecisionSummary(context.Background(), tc.d, f.base, true, nil)
+		if err != nil || len(admitted) != 1 || admitted[0].CallerHidden || admitted[0].Cluster == "" {
+			t.Errorf("%s as admin: %+v %v", tc.name, admitted, err)
+		}
+	}
+}
+
+func TestDecisionSink_RecordsWhereTheDigestIsPlaced(t *testing.T) {
+	f := newDecisionFixture(t)
+	a, b := f.repo("team-a"), f.repo("team-b")
+	placed, unplaced := hexDigest("d"), hexDigest("e")
+	f.placeByBlob(a, placed)
+	f.placeByTag(b, placed)
+	rec := func(d model.Digest) lifecycle.DecisionRecord {
+		return lifecycle.DecisionRecord{At: f.base, Digest: d.String(), Environment: "prod", Decision: "denied",
+			Reason: lifecycle.ReasonNotApproved, Caller: lifecycle.DecisionCaller{Subject: "svc"}}
+	}
+	if err := lifecycle.NewDecisionSink(f.db, nil).InsertDecisions(context.Background(), []lifecycle.DecisionRecord{rec(placed), rec(unplaced)}); err != nil {
+		t.Fatal(err)
+	}
+	get := func(d model.Digest) (ids []string, isNull bool) {
+		var arr []string
+		if err := f.db.Pool().QueryRow(context.Background(),
+			`SELECT placed_in::text[] FROM admission_decisions WHERE digest = $1`, d.String()).Scan(&arr); err != nil {
+			t.Fatal(err)
+		}
+		return arr, arr == nil
+	}
+	ids, isNull := get(placed)
+	if isNull || len(ids) != 2 || (ids[0] != a || ids[1] != b) && (ids[0] != b || ids[1] != a) {
+		t.Errorf("placed digest records %v (null=%v), want {a,b}", ids, isNull)
+	}
+	ids, isNull = get(unplaced)
+	if isNull || len(ids) != 0 {
+		t.Errorf("unplaced digest records %v (null=%v), want an empty array", ids, isNull)
 	}
 }

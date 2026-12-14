@@ -38,6 +38,7 @@ func (r iteratorForInsertAdmissionDecisions) Values() ([]interface{}, error) {
 		r.rows[0].Cluster,
 		r.rows[0].Namespace,
 		r.rows[0].Workload,
+		r.rows[0].PlacedIn,
 	}, nil
 }
 
@@ -46,5 +47,5 @@ func (r iteratorForInsertAdmissionDecisions) Err() error {
 }
 
 func (q *Queries) InsertAdmissionDecisions(ctx context.Context, arg []InsertAdmissionDecisionsParams) (int64, error) {
-	return q.db.CopyFrom(ctx, []string{"admission_decisions"}, []string{"at", "digest", "environment", "decision", "reason", "subject", "cluster", "namespace", "workload"}, &iteratorForInsertAdmissionDecisions{rows: arg})
+	return q.db.CopyFrom(ctx, []string{"admission_decisions"}, []string{"at", "digest", "environment", "decision", "reason", "subject", "cluster", "namespace", "workload", "placed_in"}, &iteratorForInsertAdmissionDecisions{rows: arg})
 }

@@ -64,27 +64,60 @@ const (
 	CallerKindCI      = "ci"
 )
 
-// hiddenCallers reports which of digests have a placing repository outside
-// repoIDs, one query for the whole set. An administrator hides nothing.
-func (s *Service) hiddenCallers(ctx context.Context, digests []string, admin bool, repoIDs []uuid.UUID) (map[string]bool, error) {
-	hidden := map[string]bool{}
-	if admin || len(digests) == 0 {
-		return hidden, nil
+// currentPlacements returns every repository id that places each digest now,
+// in one query.
+func (s *Service) currentPlacements(ctx context.Context, digests []string) (map[string]map[uuid.UUID]bool, error) {
+	out := map[string]map[uuid.UUID]bool{}
+	if len(digests) == 0 {
+		return out, nil
 	}
 	rows, err := s.q.PlacingRepositoryIDsForDigests(ctx, digests)
 	if err != nil {
 		return nil, fmt.Errorf("finding every repository that places the digests: %w", err)
 	}
-	readable := make(map[string]bool, len(repoIDs))
-	for _, id := range repoIDs {
-		readable[id.String()] = true
-	}
 	for _, r := range rows {
-		if !readable[r.RepoID] {
-			hidden[r.Digest] = true
+		id, err := uuid.Parse(r.RepoID)
+		if err != nil {
+			return nil, fmt.Errorf("parsing repository id %q: %w", r.RepoID, err)
+		}
+		if out[r.Digest] == nil {
+			out[r.Digest] = map[uuid.UUID]bool{}
+		}
+		out[r.Digest][id] = true
+	}
+	return out, nil
+}
+
+// callerHidden decides whether a reader may not see who asked: some repository
+// that places the digest now, or placed it when the decision was recorded, is
+// outside the reader's. A decision recorded with no known placement is hidden
+// too (fail closed). An administrator sees everything.
+func callerHidden(admin bool, readable map[uuid.UUID]bool, current map[uuid.UUID]bool, recorded []uuid.UUID, unknown bool) bool {
+	if admin {
+		return false
+	}
+	if unknown {
+		return true
+	}
+	for id := range current {
+		if !readable[id] {
+			return true
 		}
 	}
-	return hidden, nil
+	for _, id := range recorded {
+		if !readable[id] {
+			return true
+		}
+	}
+	return false
+}
+
+func readableSet(ids []uuid.UUID) map[uuid.UUID]bool {
+	m := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		m[id] = true
+	}
+	return m
 }
 
 func callerKind(cluster string) string {
@@ -162,10 +195,13 @@ func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs 
 		}
 	}
 
-	hidden, err := s.hiddenCallers(ctx, digests, f.Admin, repoIDs)
-	if err != nil {
-		return nil, false, err
+	var current map[string]map[uuid.UUID]bool
+	if !f.Admin {
+		if current, err = s.currentPlacements(ctx, digests); err != nil {
+			return nil, false, err
+		}
 	}
+	readable := readableSet(repoIDs)
 
 	runs = make([]DecisionRun, 0, len(rows))
 	for _, r := range rows {
@@ -188,7 +224,7 @@ func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs 
 			Repository:  placing[r.Digest],
 			Oldest:      DecisionCursor{At: r.OldestAt, ID: r.OldestID},
 		}
-		if hidden[r.Digest] {
+		if callerHidden(f.Admin, readable, current[r.Digest], r.PlacedIds, r.PlacedUnknown) {
 			run.CallerHidden, run.CallerKind = true, callerKind(run.Cluster)
 			run.Subject, run.Cluster, run.Namespace, run.Workload = "", "", "", ""
 		}
@@ -264,9 +300,14 @@ func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since tim
 	if err != nil {
 		return nil, nil, err
 	}
-	hidden, err := s.hiddenCallers(ctx, []string{d.String()}, admin, ids)
-	if err != nil {
-		return nil, nil, err
+	readable := readableSet(ids)
+	var current map[uuid.UUID]bool
+	if !admin {
+		all, err := s.currentPlacements(ctx, []string{d.String()})
+		if err != nil {
+			return nil, nil, err
+		}
+		current = all[d.String()]
 	}
 	arows, err := s.q.AdmissionDecisionSummaryAdmitted(ctx, d.String())
 	if err != nil {
@@ -275,7 +316,7 @@ func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since tim
 	type group struct{ env, kind string }
 	merged := map[group]int{}
 	for _, r := range arows {
-		if hidden[d.String()] {
+		if callerHidden(admin, readable, current, r.PlacedIds, r.PlacedUnknown) {
 			g := group{r.Environment, callerKind(r.Cluster.String)}
 			if i, ok := merged[g]; ok {
 				if r.At.After(admitted[i].LastAt) {

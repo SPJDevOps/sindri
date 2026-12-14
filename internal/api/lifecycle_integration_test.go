@@ -550,7 +550,7 @@ func newIdentityEnv(t *testing.T) *identityEnv {
 	resolver := resolve.New(reg, remote.New(remote.Options{Registry: reg}))
 
 	lifecycleSvc := lifecycle.New(database)
-	decisionLog := lifecycle.NewDecisionLog(t.Context(), lifecycle.NewDecisionSink(database), lifecycle.DecisionLogOptions{
+	decisionLog := lifecycle.NewDecisionLog(t.Context(), lifecycle.NewDecisionSink(database, nil), lifecycle.DecisionLogOptions{
 		FlushEvery: 20 * time.Millisecond,
 	})
 	lifecycleSvc.SetDecisionRecorder(decisionLog)

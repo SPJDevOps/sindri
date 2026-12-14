@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/spj/sindri/internal/auth"
@@ -57,6 +58,25 @@ func (e *env) logDecisions(seeds ...decisionSeed) {
 			}
 			rows = append(rows, p)
 		}
+	}
+	// Record where each digest is placed, as the recorder does at flush time.
+	placed := map[string][]uuid.UUID{}
+	for _, r := range rows {
+		if _, ok := placed[r.Digest]; ok {
+			continue
+		}
+		prs, err := db.New(e.pool).PlacingRepositoryIDsForDigests(e.t.Context(), []string{r.Digest})
+		if err != nil {
+			e.t.Fatalf("PlacingRepositoryIDsForDigests: %v", err)
+		}
+		ids := []uuid.UUID{}
+		for _, pr := range prs {
+			ids = append(ids, uuid.MustParse(pr.RepoID))
+		}
+		placed[r.Digest] = ids
+	}
+	for i := range rows {
+		rows[i].PlacedIn = placed[rows[i].Digest]
 	}
 	if _, err := db.New(e.pool).InsertAdmissionDecisions(e.t.Context(), rows); err != nil {
 		e.t.Fatalf("InsertAdmissionDecisions: %v", err)

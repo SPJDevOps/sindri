@@ -22,6 +22,7 @@ type AdmissionDecision struct {
 	Cluster     pgtype.Text `json:"cluster"`
 	Namespace   pgtype.Text `json:"namespace"`
 	Workload    pgtype.Text `json:"workload"`
+	PlacedIn    []uuid.UUID `json:"placed_in"`
 }
 
 type Blob struct {

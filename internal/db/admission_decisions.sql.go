@@ -14,7 +14,19 @@ import (
 )
 
 const admissionDecisionSummaryAdmitted = `-- name: AdmissionDecisionSummaryAdmitted :many
-SELECT l.cluster, l.environment, l.subject, l.at
+SELECT l.cluster, l.environment, l.subject, l.at,
+       coalesce((SELECT bool_or(d2.placed_in IS NULL) FROM admission_decisions d2
+                 WHERE d2.digest = $1::text
+        AND coalesce(d2.cluster, '') = coalesce(l.cluster, '')
+        AND d2.environment = l.environment
+        AND (CASE WHEN d2.cluster IS NULL THEN d2.subject END)
+            IS NOT DISTINCT FROM (CASE WHEN l.cluster IS NULL THEN l.subject END)), false)::bool AS placed_unknown,
+       ARRAY(SELECT DISTINCT u FROM admission_decisions d2 CROSS JOIN LATERAL unnest(d2.placed_in) AS u
+             WHERE d2.digest = $1::text
+        AND coalesce(d2.cluster, '') = coalesce(l.cluster, '')
+        AND d2.environment = l.environment
+        AND (CASE WHEN d2.cluster IS NULL THEN d2.subject END)
+            IS NOT DISTINCT FROM (CASE WHEN l.cluster IS NULL THEN l.subject END))::uuid[] AS placed_ids
 FROM (
     SELECT DISTINCT ON (coalesce(d.cluster, ''), d.environment,
                         CASE WHEN d.cluster IS NULL THEN d.subject END)
@@ -30,14 +42,18 @@ ORDER BY l.at DESC, l.environment, l.cluster NULLS LAST, l.subject
 `
 
 type AdmissionDecisionSummaryAdmittedRow struct {
-	Cluster     pgtype.Text `json:"cluster"`
-	Environment string      `json:"environment"`
-	Subject     string      `json:"subject"`
-	At          time.Time   `json:"at"`
+	Cluster       pgtype.Text `json:"cluster"`
+	Environment   string      `json:"environment"`
+	Subject       string      `json:"subject"`
+	At            time.Time   `json:"at"`
+	PlacedUnknown bool        `json:"placed_unknown"`
+	PlacedIds     []uuid.UUID `json:"placed_ids"`
 }
 
 // The latest answer per caller group (cluster, or subject when the caller
-// named no cluster) and environment, kept when it is an approval.
+// named no cluster) and environment, kept when it is an approval. With each
+// group, whether any of its rows has no recorded placement, and the union of
+// the recorded placements, so the reader's scope can decide who is shown.
 func (q *Queries) AdmissionDecisionSummaryAdmitted(ctx context.Context, digest string) ([]AdmissionDecisionSummaryAdmittedRow, error) {
 	rows, err := q.db.Query(ctx, admissionDecisionSummaryAdmitted, digest)
 	if err != nil {
@@ -52,6 +68,8 @@ func (q *Queries) AdmissionDecisionSummaryAdmitted(ctx context.Context, digest s
 			&i.Environment,
 			&i.Subject,
 			&i.At,
+			&i.PlacedUnknown,
+			&i.PlacedIds,
 		); err != nil {
 			return nil, err
 		}
@@ -211,11 +229,12 @@ type InsertAdmissionDecisionsParams struct {
 	Cluster     pgtype.Text `json:"cluster"`
 	Namespace   pgtype.Text `json:"namespace"`
 	Workload    pgtype.Text `json:"workload"`
+	PlacedIn    []uuid.UUID `json:"placed_in"`
 }
 
 const listAdmissionDecisionRuns = `-- name: ListAdmissionDecisionRuns :many
 WITH scoped AS (
-    SELECT d.id, d.at, d.digest, d.environment, d.decision, d.reason, d.subject, d.cluster, d.namespace, d.workload FROM admission_decisions d
+    SELECT d.id, d.at, d.digest, d.environment, d.decision, d.reason, d.subject, d.cluster, d.namespace, d.workload, d.placed_in FROM admission_decisions d
     WHERE ($2::text IS NULL OR d.digest = $2::text)
       AND ($3::text IS NULL OR d.decision = $3::text)
       AND ($4::text IS NULL OR d.environment = $4::text)
@@ -252,29 +271,37 @@ WITH scoped AS (
     ORDER BY d.at DESC, d.id DESC
     LIMIT $9::int
 ), keyed AS (
-    SELECT s.id, s.at, s.digest, s.environment, s.decision, s.reason, s.subject, s.cluster, s.namespace, s.workload,
+    SELECT s.id, s.at, s.digest, s.environment, s.decision, s.reason, s.subject, s.cluster, s.namespace, s.workload, s.placed_in,
            jsonb_build_array(s.digest, s.environment, s.decision, s.reason, s.subject,
                              s.cluster, s.namespace, s.workload) AS run_key,
            count(*) OVER () AS scanned
     FROM scoped s
 ), marked AS (
-    SELECT k.id, k.at, k.digest, k.environment, k.decision, k.reason, k.subject, k.cluster, k.namespace, k.workload, k.run_key, k.scanned,
+    SELECT k.id, k.at, k.digest, k.environment, k.decision, k.reason, k.subject, k.cluster, k.namespace, k.workload, k.placed_in, k.run_key, k.scanned,
            CASE WHEN k.run_key IS NOT DISTINCT FROM
                      lag(k.run_key) OVER (ORDER BY k.at DESC, k.id DESC)
                 THEN 0 ELSE 1 END AS brk
     FROM keyed k
 ), grouped AS (
-    SELECT m.id, m.at, m.digest, m.environment, m.decision, m.reason, m.subject, m.cluster, m.namespace, m.workload, m.run_key, m.scanned, m.brk, sum(m.brk) OVER (ORDER BY m.at DESC, m.id DESC) AS grp FROM marked m
+    SELECT m.id, m.at, m.digest, m.environment, m.decision, m.reason, m.subject, m.cluster, m.namespace, m.workload, m.placed_in, m.run_key, m.scanned, m.brk, sum(m.brk) OVER (ORDER BY m.at DESC, m.id DESC) AS grp FROM marked m
+), placed AS (
+    -- The union of the repositories recorded as placing the run's digest.
+    SELECT g.grp, array_agg(DISTINCT u) AS ids
+    FROM grouped g CROSS JOIN LATERAL unnest(g.placed_in) AS u
+    GROUP BY g.grp
 )
 SELECT g.grp::bigint AS grp, g.digest, g.environment, g.decision, g.reason, g.subject,
        g.cluster, g.namespace, g.workload,
        count(*)::bigint AS n, min(g.at)::timestamptz AS first_at, max(g.at)::timestamptz AS last_at,
        (array_agg(g.at ORDER BY g.at, g.id))[1]::timestamptz AS oldest_at,
        (array_agg(g.id ORDER BY g.at, g.id))[1]::bigint AS oldest_id,
-       max(g.scanned)::bigint AS scanned
+       max(g.scanned)::bigint AS scanned,
+       bool_or(g.placed_in IS NULL)::bool AS placed_unknown,
+       coalesce(p.ids, '{}'::uuid[])::uuid[] AS placed_ids
 FROM grouped g
+LEFT JOIN placed p ON p.grp = g.grp
 GROUP BY g.grp, g.digest, g.environment, g.decision, g.reason, g.subject,
-         g.cluster, g.namespace, g.workload
+         g.cluster, g.namespace, g.workload, p.ids
 ORDER BY g.grp
 LIMIT $1::int
 `
@@ -292,21 +319,23 @@ type ListAdmissionDecisionRunsParams struct {
 }
 
 type ListAdmissionDecisionRunsRow struct {
-	Grp         int64       `json:"grp"`
-	Digest      string      `json:"digest"`
-	Environment string      `json:"environment"`
-	Decision    string      `json:"decision"`
-	Reason      string      `json:"reason"`
-	Subject     string      `json:"subject"`
-	Cluster     pgtype.Text `json:"cluster"`
-	Namespace   pgtype.Text `json:"namespace"`
-	Workload    pgtype.Text `json:"workload"`
-	N           int64       `json:"n"`
-	FirstAt     time.Time   `json:"first_at"`
-	LastAt      time.Time   `json:"last_at"`
-	OldestAt    time.Time   `json:"oldest_at"`
-	OldestID    int64       `json:"oldest_id"`
-	Scanned     int64       `json:"scanned"`
+	Grp           int64       `json:"grp"`
+	Digest        string      `json:"digest"`
+	Environment   string      `json:"environment"`
+	Decision      string      `json:"decision"`
+	Reason        string      `json:"reason"`
+	Subject       string      `json:"subject"`
+	Cluster       pgtype.Text `json:"cluster"`
+	Namespace     pgtype.Text `json:"namespace"`
+	Workload      pgtype.Text `json:"workload"`
+	N             int64       `json:"n"`
+	FirstAt       time.Time   `json:"first_at"`
+	LastAt        time.Time   `json:"last_at"`
+	OldestAt      time.Time   `json:"oldest_at"`
+	OldestID      int64       `json:"oldest_id"`
+	Scanned       int64       `json:"scanned"`
+	PlacedUnknown bool        `json:"placed_unknown"`
+	PlacedIds     []uuid.UUID `json:"placed_ids"`
 }
 
 // Collapses consecutive identical decisions (same digest, environment, answer,
@@ -350,6 +379,8 @@ func (q *Queries) ListAdmissionDecisionRuns(ctx context.Context, arg ListAdmissi
 			&i.OldestAt,
 			&i.OldestID,
 			&i.Scanned,
+			&i.PlacedUnknown,
+			&i.PlacedIds,
 		); err != nil {
 			return nil, err
 		}
