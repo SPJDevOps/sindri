@@ -50,6 +50,48 @@ type DecisionRun struct {
 	Repository string
 	// Oldest is the run's oldest row, the cursor for the next page.
 	Oldest DecisionCursor
+	// CallerHidden is set when the reader may not read every repository that
+	// places the digest: deduplication means another tenant may have asked
+	// about it, so Subject, Cluster, Namespace, and Workload are cleared and
+	// CallerKind says only "cluster" or "ci".
+	CallerHidden bool
+	CallerKind   string
+}
+
+// Caller kinds a hidden run shows instead of its caller.
+const (
+	CallerKindCluster = "cluster"
+	CallerKindCI      = "ci"
+)
+
+// hiddenCallers reports which of digests have a placing repository outside
+// repoIDs, one query for the whole set. An administrator hides nothing.
+func (s *Service) hiddenCallers(ctx context.Context, digests []string, admin bool, repoIDs []uuid.UUID) (map[string]bool, error) {
+	hidden := map[string]bool{}
+	if admin || len(digests) == 0 {
+		return hidden, nil
+	}
+	rows, err := s.q.PlacingRepositoryIDsForDigests(ctx, digests)
+	if err != nil {
+		return nil, fmt.Errorf("finding every repository that places the digests: %w", err)
+	}
+	readable := make(map[string]bool, len(repoIDs))
+	for _, id := range repoIDs {
+		readable[id.String()] = true
+	}
+	for _, r := range rows {
+		if !readable[r.RepoID] {
+			hidden[r.Digest] = true
+		}
+	}
+	return hidden, nil
+}
+
+func callerKind(cluster string) string {
+	if cluster != "" {
+		return CallerKindCluster
+	}
+	return CallerKindCI
 }
 
 // Message is RefusalMessage for this run.
@@ -120,13 +162,18 @@ func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs 
 		}
 	}
 
+	hidden, err := s.hiddenCallers(ctx, digests, f.Admin, repoIDs)
+	if err != nil {
+		return nil, false, err
+	}
+
 	runs = make([]DecisionRun, 0, len(rows))
 	for _, r := range rows {
 		d, err := model.ParseDigest(r.Digest)
 		if err != nil {
 			return nil, false, fmt.Errorf("decision log holds malformed digest %q: %w", r.Digest, err)
 		}
-		runs = append(runs, DecisionRun{
+		run := DecisionRun{
 			Digest:      d,
 			Environment: r.Environment,
 			Approved:    r.Decision == "approved",
@@ -140,9 +187,35 @@ func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs 
 			LastAt:      r.LastAt,
 			Repository:  placing[r.Digest],
 			Oldest:      DecisionCursor{At: r.OldestAt, ID: r.OldestID},
-		})
+		}
+		if hidden[r.Digest] {
+			run.CallerHidden, run.CallerKind = true, callerKind(run.Cluster)
+			run.Subject, run.Cluster, run.Namespace, run.Workload = "", "", "", ""
+		}
+		runs = append(runs, run)
 	}
-	return runs, more, nil
+	return mergeHiddenRuns(runs), more, nil
+}
+
+// mergeHiddenRuns joins neighbours that differed only by a caller the reader
+// may not see, so hiding does not leak the number of distinct callers. A run
+// split across a page boundary may still show twice, once on each page.
+func mergeHiddenRuns(runs []DecisionRun) []DecisionRun {
+	out := runs[:0]
+	for _, r := range runs {
+		if n := len(out); n > 0 && r.CallerHidden {
+			p := &out[n-1]
+			if p.CallerHidden && p.Digest == r.Digest && p.Environment == r.Environment &&
+				p.Approved == r.Approved && p.Reason == r.Reason && p.CallerKind == r.CallerKind {
+				p.Count += r.Count
+				p.FirstAt = r.FirstAt
+				p.Oldest = r.Oldest
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 func parseRepoIDs(ids []string) ([]uuid.UUID, error) {
@@ -162,6 +235,10 @@ func parseRepoIDs(ids []string) ([]uuid.UUID, error) {
 type Admitted struct {
 	Cluster, Environment, Subject string // Subject set only when Cluster is ""
 	LastAt                        time.Time
+	// CallerHidden replaces Cluster and Subject with CallerKind, for a reader
+	// who may not read every repository that places the digest.
+	CallerHidden bool
+	CallerKind   string
 }
 
 // Refused is the denials of a digest for one environment and reason.
@@ -178,13 +255,38 @@ func (r Refused) Message(d model.Digest) string {
 
 // DecisionSummary is for an artifact page, whose caller has already passed
 // the placement check: groups whose latest decision is an approval, and
-// denials since `since` grouped by environment and reason.
-func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since time.Time) (admitted []Admitted, refused []Refused, err error) {
+// denials since `since` grouped by environment and reason. A caller who is not
+// an administrator and may not read every repository that places d (repoIDs
+// are the ones they may read) gets approvals without who asked, grouped by
+// environment and caller kind. Refusals name no caller and are unchanged.
+func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since time.Time, admin bool, repoIDs []string) (admitted []Admitted, refused []Refused, err error) {
+	ids, err := parseRepoIDs(repoIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	hidden, err := s.hiddenCallers(ctx, []string{d.String()}, admin, ids)
+	if err != nil {
+		return nil, nil, err
+	}
 	arows, err := s.q.AdmissionDecisionSummaryAdmitted(ctx, d.String())
 	if err != nil {
 		return nil, nil, fmt.Errorf("summarizing approvals of %s: %w", d, err)
 	}
+	type group struct{ env, kind string }
+	merged := map[group]int{}
 	for _, r := range arows {
+		if hidden[d.String()] {
+			g := group{r.Environment, callerKind(r.Cluster.String)}
+			if i, ok := merged[g]; ok {
+				if r.At.After(admitted[i].LastAt) {
+					admitted[i].LastAt = r.At
+				}
+				continue
+			}
+			merged[g] = len(admitted)
+			admitted = append(admitted, Admitted{Environment: r.Environment, LastAt: r.At, CallerHidden: true, CallerKind: g.kind})
+			continue
+		}
 		a := Admitted{Cluster: r.Cluster.String, Environment: r.Environment, LastAt: r.At}
 		if !r.Cluster.Valid {
 			a.Subject = r.Subject

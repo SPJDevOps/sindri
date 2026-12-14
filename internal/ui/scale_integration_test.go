@@ -91,7 +91,7 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 24},
 		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20},
 		{"decisions", "admin", "/ui/decisions", 4},
-		{"decisions, as a reader", "alice", "/ui/decisions", 5},
+		{"decisions, as a reader", "alice", "/ui/decisions", 6},
 		{"system", "admin", "/ui/system", 3},
 		{"notifications", "admin", "/ui/system/notifications", 3},
 	}

@@ -95,6 +95,12 @@ type decisionsPage struct {
 }
 
 func decisionCaller(run lifecycle.DecisionRun) string {
+	if run.CallerHidden {
+		if run.CallerKind == lifecycle.CallerKindCluster {
+			return "a cluster"
+		}
+		return "CI"
+	}
 	var parts []string
 	for _, p := range []string{run.Cluster, run.Namespace, run.Workload} {
 		if p != "" {

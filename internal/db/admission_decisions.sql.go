@@ -360,3 +360,62 @@ func (q *Queries) ListAdmissionDecisionRuns(ctx context.Context, arg ListAdmissi
 	}
 	return items, nil
 }
+
+const placingRepositoryIDsForDigests = `-- name: PlacingRepositoryIDsForDigests :many
+SELECT DISTINCT x.digest::text AS digest, x.id::text AS repo_id
+FROM (
+    SELECT f.blob_digest AS digest, r.id
+    FROM files f
+    JOIN versions v ON v.id = f.version_id
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE f.blob_digest = ANY($1::text[])
+      AND f.upstream_gone_at IS NULL
+    UNION ALL
+    SELECT t.target_digest, r.id
+    FROM tags t
+    JOIN repositories r ON r.id = t.repo_id
+    WHERE t.target_digest = ANY($1::text[])
+    UNION ALL
+    SELECT rb.digest, r.id
+    FROM repository_blobs rb
+    JOIN repositories r ON r.id = rb.repo_id
+    WHERE rb.digest = ANY($1::text[])
+    UNION ALL
+    SELECT v.manifest_digest, r.id
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE v.manifest_digest = ANY($1::text[])
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+) x
+`
+
+type PlacingRepositoryIDsForDigestsRow struct {
+	Digest string `json:"digest"`
+	RepoID string `json:"repo_id"`
+}
+
+// Every repository, unscoped, that places each digest by the same four
+// branches as FirstPlacingRepositoryForDigests. It decides whether a reader
+// may see who asked about a digest: only when they read all of these.
+func (q *Queries) PlacingRepositoryIDsForDigests(ctx context.Context, digests []string) ([]PlacingRepositoryIDsForDigestsRow, error) {
+	rows, err := q.db.Query(ctx, placingRepositoryIDsForDigests, digests)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PlacingRepositoryIDsForDigestsRow{}
+	for rows.Next() {
+		var i PlacingRepositoryIDsForDigestsRow
+		if err := rows.Scan(&i.Digest, &i.RepoID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

@@ -376,7 +376,7 @@ func TestDecisionSummary_AdmittedOnlyWhereTheLatestDecisionApproves(t *testing.T
 		logRow{d: d, cluster: "k2", approved: true, offsetSec: 3},
 		logRow{d: d, subject: "ci:build", approved: true, offsetSec: 4},
 	)
-	admitted, refused, err := f.svc.DecisionSummary(context.Background(), d, f.base)
+	admitted, refused, err := f.svc.DecisionSummary(context.Background(), d, f.base, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestDecisionSummary_CountsRefusalsSinceTheCutoffOnly(t *testing.T) {
 		logRow{d: d, offsetSec: 1}, logRow{d: d, offsetSec: 2},
 		logRow{d: d, offsetSec: 100}, logRow{d: d, offsetSec: 101}, logRow{d: d, offsetSec: 102},
 	)
-	_, refused, err := f.svc.DecisionSummary(context.Background(), d, f.base.Add(50*time.Second))
+	_, refused, err := f.svc.DecisionSummary(context.Background(), d, f.base.Add(50*time.Second), true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,5 +497,99 @@ func TestListDecisionRuns_APartialRunAtTheScanBoundaryMovesWholeToTheNextPage(t 
 	}
 	if len(pages[1]) != 1 || pages[1][0].Count != 2000 {
 		t.Fatalf("page 2 = %d runs, first count %d; want the whole run of 2000", len(pages[1]), pages[1][0].Count)
+	}
+}
+
+// sharedDigest places one digest in repositories a and b and logs decisions
+// from cluster k-b (subject ci:b) in two runs separated by a decision from
+// another cluster that is also hidden from a reader of a alone.
+func TestDecisionRuns_CallerIsHiddenWhenAnUnreadableRepositoryAlsoPlacesTheDigest(t *testing.T) {
+	f := newDecisionFixture(t)
+	a, b := f.repo("team-a"), f.repo("team-b")
+	d, only := hexDigest("d"), hexDigest("e")
+	f.placeByBlob(a, d)
+	f.placeByTag(b, d)
+	f.placeByBlob(a, only)
+	f.log(
+		logRow{d: d, cluster: "k-b", subject: "ci:b", offsetSec: 1},
+		logRow{d: d, cluster: "k-b", subject: "ci:b", offsetSec: 2},
+		logRow{d: d, cluster: "k-c", subject: "ci:c", offsetSec: 3},
+		logRow{d: only, cluster: "k-a", subject: "ci:a", offsetSec: 4},
+	)
+	list := func(admin bool, repos ...string) []lifecycle.DecisionRun {
+		runs, _, err := f.svc.ListDecisionRuns(context.Background(),
+			lifecycle.DecisionFilter{Admin: admin, RepoIDs: repos, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runs
+	}
+	byDigest := func(runs []lifecycle.DecisionRun, d model.Digest) (out []lifecycle.DecisionRun) {
+		for _, r := range runs {
+			if r.Digest == d {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+
+	hidden := byDigest(list(false, a), d)
+	if len(hidden) != 1 {
+		t.Fatalf("reader of a: %d runs for the shared digest, want 1 merged: %+v", len(hidden), hidden)
+	}
+	r := hidden[0]
+	if !r.CallerHidden || r.CallerKind != "cluster" || r.Cluster != "" || r.Subject != "" || r.Namespace != "" || r.Workload != "" {
+		t.Errorf("caller not hidden: %+v", r)
+	}
+	if r.Count != 3 || !r.FirstAt.Equal(f.base.Add(1*time.Second)) || !r.LastAt.Equal(f.base.Add(3*time.Second)) {
+		t.Errorf("merged run count/first/last = %d %v %v", r.Count, r.FirstAt, r.LastAt)
+	}
+	if !r.Oldest.At.Equal(f.base.Add(1 * time.Second)) {
+		t.Errorf("Oldest cursor %v, want the older run's", r.Oldest)
+	}
+	for name, runs := range map[string][]lifecycle.DecisionRun{"reader of a and b": list(false, a, b), "admin": list(true)} {
+		got := byDigest(runs, d)
+		if len(got) != 2 || got[0].CallerHidden || got[0].Cluster != "k-c" || got[1].Cluster != "k-b" || got[1].Subject != "ci:b" || got[1].Count != 2 {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	if got := byDigest(list(false, a), only); len(got) != 1 || got[0].CallerHidden || got[0].Cluster != "k-a" {
+		t.Errorf("a digest placed only in a must show its caller to a reader of a: %+v", got)
+	}
+}
+
+func TestDecisionSummary_HidesWhoAskedWhenAnUnreadableRepositoryAlsoPlacesTheDigest(t *testing.T) {
+	f := newDecisionFixture(t)
+	a, b := f.repo("team-a"), f.repo("team-b")
+	d := hexDigest("d")
+	f.placeByBlob(a, d)
+	f.placeByBlob(b, d)
+	f.log(
+		logRow{d: d, cluster: "k-b", approved: true, offsetSec: 1},
+		logRow{d: d, cluster: "k-c", approved: true, offsetSec: 2},
+		logRow{d: d, subject: "ci:b", approved: true, offsetSec: 3},
+		logRow{d: d, cluster: "k-x", approved: true, offsetSec: 4},
+		logRow{d: d, cluster: "k-x", offsetSec: 5},
+	)
+	admitted, refused, err := f.svc.DecisionSummary(context.Background(), d, f.base, false, []string{a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, x := range admitted {
+		if x.Cluster != "" || x.Subject != "" || !x.CallerHidden {
+			t.Errorf("caller leaked: %+v", x)
+		}
+		got = append(got, x.CallerKind+"|"+x.Environment+"|"+x.LastAt.Sub(f.base).String())
+	}
+	if fmt.Sprint(got) != "[ci|prod|3s cluster|prod|2s]" {
+		t.Errorf("admitted = %v (k-x is refused last, so it is not admitted)", got)
+	}
+	if len(refused) != 1 {
+		t.Errorf("refused = %+v", refused)
+	}
+	full, _, err := f.svc.DecisionSummary(context.Background(), d, f.base, false, []string{a, b})
+	if err != nil || len(full) != 3 || full[0].CallerHidden {
+		t.Errorf("a reader of both sees callers: %+v %v", full, err)
 	}
 }

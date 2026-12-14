@@ -118,6 +118,39 @@ FROM (
 WHERE NOT sqlc.arg('scoped')::bool OR x.id = ANY(sqlc.arg('repo_ids')::uuid[])
 GROUP BY x.digest;
 
+-- name: PlacingRepositoryIDsForDigests :many
+-- Every repository, unscoped, that places each digest by the same four
+-- branches as FirstPlacingRepositoryForDigests. It decides whether a reader
+-- may see who asked about a digest: only when they read all of these.
+SELECT DISTINCT x.digest::text AS digest, x.id::text AS repo_id
+FROM (
+    SELECT f.blob_digest AS digest, r.id
+    FROM files f
+    JOIN versions v ON v.id = f.version_id
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE f.blob_digest = ANY(sqlc.arg('digests')::text[])
+      AND f.upstream_gone_at IS NULL
+    UNION ALL
+    SELECT t.target_digest, r.id
+    FROM tags t
+    JOIN repositories r ON r.id = t.repo_id
+    WHERE t.target_digest = ANY(sqlc.arg('digests')::text[])
+    UNION ALL
+    SELECT rb.digest, r.id
+    FROM repository_blobs rb
+    JOIN repositories r ON r.id = rb.repo_id
+    WHERE rb.digest = ANY(sqlc.arg('digests')::text[])
+    UNION ALL
+    SELECT v.manifest_digest, r.id
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE v.manifest_digest = ANY(sqlc.arg('digests')::text[])
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+) x;
+
 -- name: AdmissionDecisionSummaryAdmitted :many
 -- The latest answer per caller group (cluster, or subject when the caller
 -- named no cluster) and environment, kept when it is an approval.

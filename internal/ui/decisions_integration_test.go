@@ -223,3 +223,27 @@ func TestDecisions_ApprovalShowsCallerAndIsNotRed(t *testing.T) {
 		t.Errorf("the denied filter shows an approval")
 	}
 }
+
+func TestDecisions_ACallerIsHiddenWhenTheDigestIsAlsoPlacedInAnUnreadableRepository(t *testing.T) {
+	e := newEnv(t)
+	// One layer pushed to both repositories gives one blob digest placed in each.
+	a := e.push("team-a", "app", "1.0", "shared-base")
+	b := e.push("team-b", "app", "1.0", "shared-base")
+	if a != b {
+		t.Fatalf("setup: %s != %s", a, b)
+	}
+	e.logDecisions(
+		decisionSeed{d: a, n: 2, cluster: "k-b", subject: "ci:b"},
+		decisionSeed{d: a, n: 1, cluster: "k-b", subject: "ci:b", base: time.Now().Add(-3 * time.Hour)},
+	)
+	r := e.get("alice", "/ui/decisions")
+	if strings.Contains(r.body, "k-b") || strings.Contains(r.body, "ci:b") {
+		t.Errorf("alice sees team-b's caller:\n%s", r.body)
+	}
+	if !strings.Contains(r.body, "a cluster") || !strings.Contains(r.body, "×3") {
+		t.Errorf("alice does not see the generic caller and merged count:\n%s", r.body)
+	}
+	if r := e.get("admin", "/ui/decisions"); !strings.Contains(r.body, "k-b") {
+		t.Errorf("admin does not see the caller")
+	}
+}
