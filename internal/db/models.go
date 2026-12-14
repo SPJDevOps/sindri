@@ -11,6 +11,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AdmissionDecision struct {
+	ID          int64       `json:"id"`
+	At          time.Time   `json:"at"`
+	Digest      string      `json:"digest"`
+	Environment string      `json:"environment"`
+	Decision    string      `json:"decision"`
+	Reason      string      `json:"reason"`
+	Subject     string      `json:"subject"`
+	Cluster     pgtype.Text `json:"cluster"`
+	Namespace   pgtype.Text `json:"namespace"`
+	Workload    pgtype.Text `json:"workload"`
+}
+
 type Blob struct {
 	Digest         string    `json:"digest"`
 	Size           int64     `json:"size"`

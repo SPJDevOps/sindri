@@ -19,6 +19,8 @@ publicUrl: http://localhost:8080
 worker:
   gc:
     grace: ${SINDRI_GC_GRACE:-24h}
+  retention:
+    decisions: 336h
 
 # Scanning is off by default; written out here so the loader and the reference
 # both see every field of the section.
