@@ -50,7 +50,6 @@ func RefusalSentence(digest, environment, decision, reason string) string {
 func (w *Webhook) Decide(ctx context.Context, pod *corev1.Pod, namespace, environment string) (bool, string, error) {
 	workload := workloadOf(pod)
 	var refused []string
-	var firstErr error
 	token := ""
 	seen := map[string]bool{}
 	for _, pi := range podImages(pod) {
@@ -79,20 +78,19 @@ func (w *Webhook) Decide(ctx context.Context, pod *corev1.Pod, namespace, enviro
 		}
 		ans, err := w.askDecision(ctx, token, img.digest, environment, namespace, workload)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			// Stop at the first failure: a hanging Sindri must not
+			// multiply the timeout by the number of images.
 			refused = append(refused, sindriMessage(err))
-			continue
+			return false, strings.Join(refused, "; "), err
 		}
 		if ans.Decision != "approved" {
-			refused = append(refused, pi.image+": "+RefusalSentence(ans.Digest, ans.Environment, ans.Decision, ans.Reason))
+			refused = append(refused, pi.image+": "+RefusalSentence(img.digest, environment, ans.Decision, ans.Reason))
 		}
 	}
 	if len(refused) == 0 {
 		return true, "", nil
 	}
-	return false, strings.Join(refused, "; "), firstErr
+	return false, strings.Join(refused, "; "), nil
 }
 
 func sindriMessage(err error) string {
@@ -138,6 +136,9 @@ func (w *Webhook) askDecision(ctx context.Context, token, digest, environment, n
 	var ans decisionAnswer
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ans); err != nil {
 		return decisionAnswer{}, sindriError(fmt.Sprintf("Sindri's answer about %s could not be read", digest), err)
+	}
+	if ans.Digest != digest || ans.Environment != environment {
+		return decisionAnswer{}, sindriError(fmt.Sprintf("Sindri answered a different question than the one asked about %s", digest), nil)
 	}
 	if ans.Decision != "approved" && ans.Decision != "denied" {
 		return decisionAnswer{}, sindriError(fmt.Sprintf("Sindri's answer about %s was neither approved nor denied", digest), nil)

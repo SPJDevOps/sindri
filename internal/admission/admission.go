@@ -83,7 +83,11 @@ func New(opts Options) (*Webhook, error) {
 		opts.EnvironmentLabel = DefaultEnvironmentLabel
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: upstreamTimeout}
+		opts.HTTPClient = &http.Client{
+			Timeout: upstreamTimeout,
+			// A redirect is a non-200 answer, and so a denial.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	if opts.Metrics == nil {
 		opts.Metrics = NewMetrics(nil)
@@ -170,5 +174,8 @@ func (w *Webhook) classify(raw string) image {
 }
 
 func invalidImage(raw string) error {
+	if raw == "" {
+		return &RefusalError{Message: "an image reference is empty"}
+	}
 	return &RefusalError{Message: fmt.Sprintf("%s is not a valid image reference", raw)}
 }

@@ -478,3 +478,93 @@ func TestMetrics_CountReviews(t *testing.T) {
 		t.Errorf("sindri errors = %v, want 1", got)
 	}
 }
+
+func volumePod(refs ...string) *corev1.Pod {
+	p := pod()
+	for _, r := range refs {
+		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "v", VolumeSource: corev1.VolumeSource{Image: &corev1.ImageVolumeSource{Reference: r}}})
+	}
+	return p
+}
+
+func TestPin_PinsImageVolumes(t *testing.T) {
+	f := newFixture(t, nil)
+	got, err := f.webhook.Pin(t.Context(), volumePod("docker.io/library/x:1", "registry.example.com/team/app:v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := JSONPatchOp{Op: "replace", Path: "/spec/volumes/1/image/reference", Value: "registry.example.com/team/app@" + digestA}
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("patch = %+v, want %+v", got, want)
+	}
+}
+
+func TestDecide_CoversImageVolumes(t *testing.T) {
+	tests := []struct {
+		name    string
+		pod     *corev1.Pod
+		allowed bool
+		want    string
+	}{
+		{"ForeignVolumeRefused", volumePod("docker.io/library/x@" + digestA), false, "is not from Sindri"},
+		{"UnapprovedVolumeRefused", volumePod("registry.example.com/team/app@" + digestB), false, "is not approved for prod"},
+		{"ApprovedVolumeAllowed", volumePod("registry.example.com/team/app@" + digestA), true, ""},
+		{"EmptyReferenceRefused", volumePod(""), false, "empty"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			allowed, msg, _ := f.webhook.Decide(t.Context(), tc.pod, "shop", "prod")
+			if allowed != tc.allowed || !strings.Contains(msg, tc.want) {
+				t.Errorf("allowed=%v msg=%q", allowed, msg)
+			}
+		})
+	}
+	f := newFixture(t, nil)
+	if _, err := f.webhook.Pin(t.Context(), volumePod("")); err == nil {
+		t.Error("Pin must refuse an empty reference")
+	}
+}
+
+func TestDecide_AnswerForAnotherQuestionFailsClosed(t *testing.T) {
+	for name, body := range map[string]string{
+		"OtherDigest":      `{"digest":"` + digestB + `","environment":"prod","decision":"approved","reason":"approved"}`,
+		"OtherEnvironment": `{"digest":"` + digestA + `","environment":"dev","decision":"approved","reason":"approved"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) })
+			allowed, _, err := f.webhook.Decide(t.Context(), pod("registry.example.com/team/app@"+digestA), "shop", "prod")
+			if allowed || err == nil {
+				t.Errorf("allowed=%v err=%v, want a denial with an error", allowed, err)
+			}
+		})
+	}
+}
+
+func TestDecide_SentenceUsesTheRequestedDigest(t *testing.T) {
+	f := newFixture(t, nil)
+	_, msg, _ := f.webhook.Decide(t.Context(), pod("registry.example.com/team/app@"+digestB), "shop", "prod")
+	if !strings.HasSuffix(msg, digestB+" is not approved for prod") {
+		t.Errorf("msg = %q", msg)
+	}
+}
+
+func TestDecide_StopsAtTheFirstUpstreamFailure(t *testing.T) {
+	f := newFixture(t, nil)
+	f.sindri.status = http.StatusBadGateway
+	f.webhook.Decide(t.Context(), pod("registry.example.com/team/app@"+digestA, "registry.example.com/team/app@"+digestB), "shop", "prod")
+	if len(f.sindri.auths) != 1 {
+		t.Errorf("requests = %d, want 1", len(f.sindri.auths))
+	}
+}
+
+func TestPin_DoesNotFollowRedirects(t *testing.T) {
+	f := newFixture(t, nil)
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	})
+	if _, err := f.webhook.Pin(t.Context(), pod("registry.example.com/team/app:v1")); err == nil {
+		t.Error("a redirect must fail closed")
+	}
+}

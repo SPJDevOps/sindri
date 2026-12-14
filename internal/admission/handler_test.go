@@ -243,3 +243,33 @@ func TestHandler_OnlyPostReachesTheWebhooks(t *testing.T) {
 		t.Errorf("status = %d, want 405", rec.Code)
 	}
 }
+
+func ephemeralReview(t *testing.T, p *corev1.Pod) []byte {
+	t.Helper()
+	var ar admissionv1.AdmissionReview
+	if err := json.Unmarshal(review(t, "Pod", p, "shop"), &ar); err != nil {
+		t.Fatal(err)
+	}
+	ar.Request.SubResource = "ephemeralcontainers"
+	b, _ := json.Marshal(ar)
+	return b
+}
+
+func TestHandler_EphemeralUpdateConsidersOnlyEphemeralContainers(t *testing.T) {
+	p := pod("docker.io/library/old:1", "registry.example.com/team/app:v1")
+	p.Spec.EphemeralContainers = []corev1.EphemeralContainer{
+		{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "d", Image: "registry.example.com/team/app:v1"}},
+	}
+	f := newFixture(t, nil)
+	_, out := post(t, f, "/mutate", ephemeralReview(t, p))
+	var ops []JSONPatchOp
+	if err := json.Unmarshal(out.Response.Patch, &ops); err != nil || len(ops) != 1 ||
+		ops[0].Path != "/spec/ephemeralContainers/0/image" {
+		t.Errorf("patch = %s (%v)", out.Response.Patch, err)
+	}
+	p.Spec.EphemeralContainers[0].Image = "registry.example.com/team/app@" + digestA
+	_, out = post(t, f, "/validate", ephemeralReview(t, p))
+	if !out.Response.Allowed {
+		t.Errorf("regular containers must not be re-decided: %+v", out.Response.Result)
+	}
+}

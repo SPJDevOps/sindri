@@ -2,7 +2,6 @@ package admission
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -40,6 +39,11 @@ func podImages(pod *corev1.Pod) []podImage {
 	}
 	for i, c := range pod.Spec.EphemeralContainers {
 		out = append(out, podImage{"/spec/ephemeralContainers/" + strconv.Itoa(i) + "/image", c.Image})
+	}
+	for i, v := range pod.Spec.Volumes {
+		if v.Image != nil {
+			out = append(out, podImage{"/spec/volumes/" + strconv.Itoa(i) + "/image/reference", v.Image.Reference})
+		}
 	}
 	return out
 }
@@ -103,7 +107,7 @@ func (w *Webhook) headManifest(ctx context.Context, token string, img image) (st
 	}
 	d, err := model.ParseDigest(resp.Header.Get("Docker-Content-Digest"))
 	if err != nil {
-		return "", sindriError(fmt.Sprintf("Sindri did not say which digest %s is", img.raw), errors.Join(err))
+		return "", sindriError(fmt.Sprintf("Sindri did not say which digest %s is", img.raw), err)
 	}
 	return d.String(), nil
 }

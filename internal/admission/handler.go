@@ -89,6 +89,11 @@ func (w *Webhook) decodeAndDecide(r *http.Request, req *admissionv1.AdmissionReq
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
 		return verdict{message: "the pod in the admission request could not be read", result: resultError}
 	}
+	if req.SubResource == "ephemeralcontainers" {
+		// Regular containers and volumes were decided when the pod was
+		// created; only what this update adds is in question.
+		pod.Spec.Containers, pod.Spec.InitContainers, pod.Spec.Volumes = nil, nil, nil
+	}
 	return decide(r, req, &pod)
 }
 
