@@ -25,6 +25,12 @@ WITH scoped AS (
     WHERE (sqlc.narg('digest')::text IS NULL OR d.digest = sqlc.narg('digest')::text)
       AND (sqlc.narg('decision')::text IS NULL OR d.decision = sqlc.narg('decision')::text)
       AND (sqlc.narg('environment')::text IS NULL OR d.environment = sqlc.narg('environment')::text)
+      -- A scoped reader sees an unknown environment's name replaced by a label,
+      -- because the name is another caller's input. Filtering by that name must
+      -- not match those rows either, or a guessed name would be confirmed
+      -- (a filter oracle). Done here so `more` and the cursor stay consistent.
+      AND (NOT sqlc.arg('scoped')::bool OR sqlc.narg('environment')::text IS NULL
+           OR d.reason <> 'unknown_environment')
       AND (sqlc.narg('before_at')::timestamptz IS NULL
            OR (d.at, d.id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::bigint))
       AND (NOT sqlc.arg('scoped')::bool OR EXISTS (

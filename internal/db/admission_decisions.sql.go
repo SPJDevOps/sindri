@@ -262,9 +262,15 @@ WITH scoped AS (
     WHERE ($2::text IS NULL OR d.digest = $2::text)
       AND ($3::text IS NULL OR d.decision = $3::text)
       AND ($4::text IS NULL OR d.environment = $4::text)
-      AND ($5::timestamptz IS NULL
-           OR (d.at, d.id) < ($5::timestamptz, $6::bigint))
-      AND (NOT $7::bool OR EXISTS (
+      -- A scoped reader sees an unknown environment's name replaced by a label,
+      -- because the name is another caller's input. Filtering by that name must
+      -- not match those rows either, or a guessed name would be confirmed
+      -- (a filter oracle). Done here so ` + "`" + `more` + "`" + ` and the cursor stay consistent.
+      AND (NOT $5::bool OR $4::text IS NULL
+           OR d.reason <> 'unknown_environment')
+      AND ($6::timestamptz IS NULL
+           OR (d.at, d.id) < ($6::timestamptz, $7::bigint))
+      AND (NOT $5::bool OR EXISTS (
             SELECT 1
             FROM files f
             JOIN versions v ON v.id = f.version_id
@@ -335,9 +341,9 @@ type ListAdmissionDecisionRunsParams struct {
 	Digest      pgtype.Text        `json:"digest"`
 	Decision    pgtype.Text        `json:"decision"`
 	Environment pgtype.Text        `json:"environment"`
+	Scoped      bool               `json:"scoped"`
 	BeforeAt    pgtype.Timestamptz `json:"before_at"`
 	BeforeID    pgtype.Int8        `json:"before_id"`
-	Scoped      bool               `json:"scoped"`
 	RepoIds     []uuid.UUID        `json:"repo_ids"`
 	ScanLimit   int32              `json:"scan_limit"`
 }
@@ -374,9 +380,9 @@ func (q *Queries) ListAdmissionDecisionRuns(ctx context.Context, arg ListAdmissi
 		arg.Digest,
 		arg.Decision,
 		arg.Environment,
+		arg.Scoped,
 		arg.BeforeAt,
 		arg.BeforeID,
-		arg.Scoped,
 		arg.RepoIds,
 		arg.ScanLimit,
 	)

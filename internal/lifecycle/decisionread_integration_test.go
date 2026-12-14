@@ -854,3 +854,34 @@ func TestListDecisionRuns_AHiddenCallersUnknownEnvironmentIsNotShownToANonAdmin(
 		t.Errorf("a fully entitled reader sees %q, want the real value", got.Environment)
 	}
 }
+
+func TestListDecisionRuns_AnEnvironmentFilterIsNoOracleForUnknownEnvironments(t *testing.T) {
+	f := newDecisionFixture(t)
+	a, b := f.repo("team-a"), f.repo("team-b")
+	d := hexDigest("d")
+	f.placeByBlob(a, d)
+	f.placeByBlob(b, d)
+	f.log(
+		logRow{d: d, env: "secret-env", reason: lifecycle.ReasonUnknownEnvironment, cluster: "k-b", offsetSec: 1},
+		logRow{d: d, env: "prod", approved: true, offsetSec: 2},
+	)
+	list := func(admin bool, env string) ([]lifecycle.DecisionRun, bool) {
+		runs, more, err := f.svc.ListDecisionRuns(context.Background(),
+			lifecycle.DecisionFilter{Admin: admin, RepoIDs: []string{a}, Environment: env, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runs, more
+	}
+	guess, gmore := list(false, "secret-env")
+	never, nmore := list(false, "never-used")
+	if len(guess) != 0 || gmore || len(never) != 0 || nmore {
+		t.Errorf("guess = %+v/%v, never-used = %+v/%v; want both empty", guess, gmore, never, nmore)
+	}
+	if runs, _ := list(true, "secret-env"); len(runs) != 1 || runs[0].Environment != "secret-env" {
+		t.Errorf("admin filter = %+v, want the run", runs)
+	}
+	if runs, _ := list(false, "prod"); len(runs) != 1 || runs[0].Environment != "prod" {
+		t.Errorf("non-admin prod filter = %+v, want the prod run", runs)
+	}
+}
