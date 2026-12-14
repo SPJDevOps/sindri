@@ -69,8 +69,8 @@ admission webhook. It is the second half of this decision.
   `HEAD` on the manifest and rewritten to `host/path@sha256:...`. Validate decides: every
   image must come from Sindri, be pinned, and be approved for the namespace's environment
   by `GET /api/v1/decisions`, sent with the cluster, namespace and workload so the log
-  says where the question came from. It refuses on the first refused image, naming all of
-  them, in the words of `lifecycle.RefusalMessage`.
+  says where the question came from. It asks about every image, lists every refused one in
+  the words of `lifecycle.RefusalMessage`, and stops early only when Sindri cannot answer.
 - **Mutate to pin.** The decision is about a digest, and the kubelet pulls what the pod
   says. If the pod said a tag, the tag could move between the check and the pull.
 - **The environment is the namespace's label**, `sindri.dev/environment` by default,

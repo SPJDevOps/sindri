@@ -261,3 +261,25 @@ func TestChartAdmission_ConfigMapHoldsOnlyTheAdmissionSection(t *testing.T) {
 		t.Errorf("cluster %q registries %v, want prod-eu and registry.example.com", a.Cluster, a.Registries)
 	}
 }
+
+func TestChartAdmission_PodDisruptionBudgetNeedsMoreThanOneReplica(t *testing.T) {
+	for name, tc := range map[string]struct {
+		replicas string
+		want     bool
+	}{
+		"one replica renders none, so a drain is not blocked": {"1", false},
+		"two replicas render one":                             {"2", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"--set", "admission.replicaCount=" + tc.replicas}, admissionArgs...)
+			_, out, err := renderChart(t, args...)
+			if err != nil {
+				t.Fatalf("render: %v\n%s", err, out)
+			}
+			_, got := renderDocs(t, out)["PodDisruptionBudget/s-sindri-admission"]
+			if got != tc.want {
+				t.Errorf("PodDisruptionBudget rendered = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

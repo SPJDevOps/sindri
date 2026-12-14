@@ -260,17 +260,83 @@ func TestHandler_EphemeralUpdateConsidersOnlyEphemeralContainers(t *testing.T) {
 	p.Spec.EphemeralContainers = []corev1.EphemeralContainer{
 		{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "d", Image: "registry.example.com/team/app:v1"}},
 	}
+	old := p.DeepCopy()
+	old.Spec.EphemeralContainers = nil
 	f := newFixture(t, nil)
-	_, out := post(t, f, "/mutate", ephemeralReview(t, p))
+	_, out := post(t, f, "/mutate", ephemeralUpdateReview(t, p, old, nil, false))
 	var ops []JSONPatchOp
 	if err := json.Unmarshal(out.Response.Patch, &ops); err != nil || len(ops) != 1 ||
 		ops[0].Path != "/spec/ephemeralContainers/0/image" {
 		t.Errorf("patch = %s (%v)", out.Response.Patch, err)
 	}
 	p.Spec.EphemeralContainers[0].Image = "registry.example.com/team/app@" + digestA
-	_, out = post(t, f, "/validate", ephemeralReview(t, p))
+	_, out = post(t, f, "/validate", ephemeralUpdateReview(t, p, old, nil, false))
 	if !out.Response.Allowed {
 		t.Errorf("regular containers must not be re-decided: %+v", out.Response.Result)
+	}
+}
+
+// ephemeralUpdateReview is a pods/ephemeralcontainers UPDATE; rawOld, when
+// non-nil, replaces the encoded old pod, and omitOld leaves OldObject empty.
+func ephemeralUpdateReview(t *testing.T, updated, old *corev1.Pod, rawOld []byte, omitOld bool) []byte {
+	t.Helper()
+	var ar admissionv1.AdmissionReview
+	if err := json.Unmarshal(ephemeralReview(t, updated), &ar); err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case omitOld:
+	case rawOld != nil:
+		ar.Request.OldObject = runtime.RawExtension{Raw: rawOld}
+	default:
+		raw, err := json.Marshal(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ar.Request.OldObject = runtime.RawExtension{Raw: raw}
+	}
+	b, err := json.Marshal(ar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestHandler_EphemeralUpdateLeavesExistingEphemeralContainersAlone(t *testing.T) {
+	old := pod("registry.example.com/team/app@" + digestA)
+	old.Spec.EphemeralContainers = []corev1.EphemeralContainer{
+		{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "d1", Image: "registry.example.com/team/app:v1"}},
+	}
+	updated := old.DeepCopy()
+	updated.Spec.EphemeralContainers = append(updated.Spec.EphemeralContainers,
+		corev1.EphemeralContainer{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "d2", Image: "registry.example.com/team/app:v1"}})
+	f := newFixture(t, nil)
+	_, out := post(t, f, "/mutate", ephemeralUpdateReview(t, updated, old, nil, false))
+	var ops []JSONPatchOp
+	if err := json.Unmarshal(out.Response.Patch, &ops); err != nil || len(ops) != 1 ||
+		ops[0].Path != "/spec/ephemeralContainers/1/image" {
+		t.Errorf("patch = %s (%v), want only the new container", out.Response.Patch, err)
+	}
+}
+
+func TestHandler_EphemeralUpdateWithoutAReadableOldObjectIsDenied(t *testing.T) {
+	p := pod("registry.example.com/team/app@" + digestA)
+	p.Spec.EphemeralContainers = []corev1.EphemeralContainer{
+		{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "d", Image: "registry.example.com/team/app@" + digestA}},
+	}
+	for name, body := range map[string][]byte{
+		"missing":    ephemeralUpdateReview(t, p, nil, nil, true),
+		"undecoding": ephemeralUpdateReview(t, p, nil, []byte(`{"spec":"x"}`), false),
+	} {
+		for _, path := range []string{"/mutate", "/validate"} {
+			t.Run(name+path, func(t *testing.T) {
+				f := newFixture(t, nil)
+				_, out := post(t, f, path, body)
+				if out.Response.Allowed {
+					t.Errorf("allowed with %s old object", name)
+				}
+			})
+		}
 	}
 }
 

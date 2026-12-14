@@ -1,6 +1,7 @@
-{{- if .Values.admission.enabled }}
+{{- if and .Values.admission.enabled (gt (int .Values.admission.replicaCount) 1) }}
 # With failurePolicy Fail, no admission pod means no pod can be created in a
-# covered namespace, so a node drain must leave one answering.
+# covered namespace, so a node drain must leave one answering. With one replica
+# the budget would block every drain, so none is rendered, as for the API pods.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

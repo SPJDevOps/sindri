@@ -57,6 +57,9 @@ helm upgrade --install sindri oci://ghcr.io/spjdevops/charts/sindri --version <v
 
 By default the chart generates a CA and a serving certificate (valid ten years) and keeps
 them across upgrades by looking up its own Secret; `helm template` makes new ones each time.
+Pipelines that render with `helm template` (Argo CD and similar) therefore get a new CA on
+every sync, and governed pods are refused until the pods serve the new certificate. Use
+cert-manager in those pipelines.
 With cert-manager, set `admission.certManager.enabled=true` and
 `admission.certManager.issuerRef.name`: the chart renders a `Certificate` and annotates the
 webhooks for cainjector, and renders no `caBundle`.

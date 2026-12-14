@@ -90,15 +90,18 @@ func (w *Webhook) decodeAndDecide(r *http.Request, req *admissionv1.AdmissionReq
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
 		return verdict{message: "the pod in the admission request could not be read", result: resultError}
 	}
-	if req.SubResource == "ephemeralcontainers" {
+	isEphemeral := req.SubResource == "ephemeralcontainers"
+	if isEphemeral {
 		// Regular containers and volumes were decided when the pod was
 		// created; only what this update adds is in question.
 		pod.Spec.Containers, pod.Spec.InitContainers, pod.Spec.Volumes = nil, nil, nil
-	} else if req.SubResource == "" && req.Operation == admissionv1.Update {
+	}
+	if isEphemeral || (req.SubResource == "" && req.Operation == admissionv1.Update) {
 		// An update can swap an image on a running pod (`kubectl set image`),
 		// so every image that differs from the old pod's is in question. The
 		// others were decided when they were set and stay out of it, so an
-		// update to labels needs no call to Sindri.
+		// update to labels needs no call to Sindri, and a debug container
+		// added later does not re-decide the ones already there.
 		var old corev1.Pod
 		if len(req.OldObject.Raw) == 0 || json.Unmarshal(req.OldObject.Raw, &old) != nil {
 			return verdict{message: "the previous version of the pod in the admission request could not be read", result: resultError}

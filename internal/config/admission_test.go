@@ -63,6 +63,8 @@ func TestAdmission_LoadRejectsAMalformedValue(t *testing.T) {
 		"sindriUrl not a URL":      "admission:\n  sindriUrl: sindri\n",
 		"sindriUrl has credential": "admission:\n  sindriUrl: http://u:p@sindri\n",
 		"registry with a path":     "admission:\n  registries: [sindri.example/team]\n",
+		"cluster with a space":     "admission:\n  cluster: prod eu\n",
+		"cluster too long":         "admission:\n  cluster: " + strings.Repeat("a", 254) + "\n",
 		"unknown key":              "admission:\n  nope: 1\n",
 	} {
 		t.Run(name, func(t *testing.T) {

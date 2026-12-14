@@ -107,6 +107,21 @@ func (a *Admission) validate() error {
 			return fmt.Errorf("admission.registries: %q is not a host or host:port", r)
 		}
 	}
+	return validateCluster(a.Cluster)
+}
+
+// validateCluster applies the decision API's rule for the cluster name, so a
+// typo fails at start instead of refusing every pod with a 400 from Sindri.
+func validateCluster(cluster string) error {
+	if len(cluster) > 253 {
+		return errors.New("admission.cluster: must be at most 253 characters")
+	}
+	for _, r := range cluster {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_.:/", r)
+		if !ok {
+			return fmt.Errorf("admission.cluster: %q is not allowed; use letters, digits and - _ . : /", r)
+		}
+	}
 	return nil
 }
 

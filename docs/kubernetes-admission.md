@@ -40,8 +40,8 @@ that asked ([ADR 40](adr/0040-admission-decisions-are-recorded.md)).
 ## Issue a read token
 
 The webhook holds a machine token that can read. Issue it as an administrator, and keep it
-in a Secret in Sindri's namespace. Export `SINDRI_URL` (the address you reach Sindri at) and
-`SINDRI_TOKEN` (the administrator token) first:
+in a Secret in Sindri's namespace. The block needs `curl`, `jq` and `kubectl`. Export `SINDRI_URL` (the address you reach
+Sindri at) and `SINDRI_TOKEN` (the administrator token) first:
 
 <!-- helm:admission-token -->
 ```bash
@@ -93,8 +93,10 @@ helm upgrade sindri oci://ghcr.io/spjdevops/charts/sindri --version 1.13.0 \
 
 That adds a second Deployment of two pods running `sindri admission`, a Service, a
 PodDisruptionBudget, and the two webhook configurations. The chart makes its own CA and
-serving certificate, valid for ten years, and keeps them across upgrades. To use
-cert-manager instead, set `admission.certManager.enabled` and
+serving certificate, valid for ten years, and keeps them across upgrades by looking up
+its own Secret. A pipeline that renders with `helm template`, such as Argo CD, has no
+cluster to look up, so it makes a new CA on every sync, and each sync leaves a window in
+which governed pods are refused, so use cert-manager there. For cert-manager, set `admission.certManager.enabled` and
 `admission.certManager.issuerRef.name`; the webhooks then take their CA from cert-manager
 through the `cert-manager.io/inject-ca-from` annotation. Every key is listed in the chart's
 README and in the [configuration reference](configuration.md#admission).
@@ -224,6 +226,11 @@ most of the gap:
 - A **NetworkPolicy** that limits ingress to the admission pods to the API server's
   addresses. Which addresses those are depends on your cluster, so Sindri does not guess
   them.
+- **Know where the boundary is.** The namespace label is what governs a namespace.
+  Whoever can `patch` or `update` namespaces can remove the label and un-govern one, so
+  restrict that right. Whoever can create pods in the release namespace or in
+  `kube-system` runs images unchecked, by design, so the webhook never waits on itself. Treat
+  both as outside the gate.
 
 ## Metrics
 
