@@ -16,9 +16,11 @@ import (
 // examines, so a log of millions of rows cannot make a page slow.
 const decisionScanLimit = 5000
 
-// DecisionFilter narrows ListDecisionRuns. RepoIDs nil means every row (an
-// administrator); an empty non-nil slice means none.
+// DecisionFilter narrows ListDecisionRuns. Admin lifts the placement scope and
+// shows every row. Without it the scope always applies: only digests placed in
+// a repository of RepoIDs are shown, and nil or empty RepoIDs mean no rows.
 type DecisionFilter struct {
+	Admin       bool
 	RepoIDs     []string
 	Digest      *model.Digest
 	Decision    string // "", "approved", or "denied"
@@ -57,7 +59,7 @@ func (r DecisionRun) Message() string {
 
 // ListDecisionRuns returns up to f.Limit runs and whether more exist. A caller
 // that is not an administrator passes the repositories it may read in
-// f.RepoIDs, and sees only digests placed in one of them (invariant I2).
+// f.RepoIDs (possibly none), and sees only digests placed in one of them (invariant I2).
 func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs []DecisionRun, more bool, err error) {
 	if f.Limit <= 0 {
 		return nil, false, fmt.Errorf("listing decision runs: limit must be positive, got %d", f.Limit)
@@ -67,7 +69,7 @@ func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs 
 		return nil, false, err
 	}
 	params := db.ListAdmissionDecisionRunsParams{
-		Scoped:    f.RepoIDs != nil,
+		Scoped:    !f.Admin,
 		RepoIds:   repoIDs,
 		ScanLimit: decisionScanLimit,
 		RunLimit:  int32(f.Limit) + 1, //nolint:gosec // a page size, far below int32

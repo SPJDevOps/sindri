@@ -155,7 +155,7 @@ func TestListDecisionRuns_CollapsesConsecutiveIdenticalDecisions(t *testing.T) {
 		logRow{d: d, approved: true, offsetSec: 4},
 		logRow{d: d, offsetSec: 5}, logRow{d: d, offsetSec: 6},
 	)
-	runs, more, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Limit: 50})
+	runs, more, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Admin: true, Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestListDecisionRuns_ADifferentCallerOrReasonBreaksARun(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newDecisionFixture(t)
 			f.log(tt.rows...)
-			runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Limit: 50})
+			runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Admin: true, Limit: 50})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -214,16 +214,18 @@ func TestListDecisionRuns_NonAdminSeesOnlyDigestsPlacedInReadableRepositories(t 
 
 	tests := []struct {
 		name    string
+		admin   bool
 		repoIDs []string
 		want    []string
 	}{
-		{"scoped to A", []string{a}, []string{"aa"}},
-		{"administrator", nil, []string{"cc", "bb", "aa"}},
-		{"no readable repositories", []string{}, nil},
+		{"scoped to A", false, []string{a}, []string{"aa"}},
+		{"administrator", true, nil, []string{"cc", "bb", "aa"}},
+		{"empty RepoIDs", false, []string{}, nil},
+		{"nil RepoIDs is not an administrator", false, nil, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{RepoIDs: tt.repoIDs, Limit: 50})
+			runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Admin: tt.admin, RepoIDs: tt.repoIDs, Limit: 50})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -263,7 +265,7 @@ func TestListDecisionRuns_PagesWithoutRepeatingARun(t *testing.T) {
 	f.log(rows...)
 	ctx := context.Background()
 
-	page1, more, err := f.svc.ListDecisionRuns(ctx, lifecycle.DecisionFilter{Limit: 50})
+	page1, more, err := f.svc.ListDecisionRuns(ctx, lifecycle.DecisionFilter{Admin: true, Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +273,7 @@ func TestListDecisionRuns_PagesWithoutRepeatingARun(t *testing.T) {
 		t.Fatalf("page 1: %d runs, more=%v; want 50, true", len(page1), more)
 	}
 	cur := page1[49].Oldest
-	page2, more, err := f.svc.ListDecisionRuns(ctx, lifecycle.DecisionFilter{Limit: 50, Before: &cur})
+	page2, more, err := f.svc.ListDecisionRuns(ctx, lifecycle.DecisionFilter{Admin: true, Limit: 50, Before: &cur})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +313,7 @@ func TestListDecisionRuns_FiltersByDecisionEnvironmentAndDigest(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.f.Limit = 50
+			tt.f.Admin, tt.f.Limit = true, 50
 			runs, _, err := f.svc.ListDecisionRuns(context.Background(), tt.f)
 			if err != nil {
 				t.Fatal(err)
@@ -333,15 +335,16 @@ func TestListDecisionRuns_LinksTheFirstReadablePlacingRepository(t *testing.T) {
 
 	tests := []struct {
 		name    string
+		admin   bool
 		repoIDs []string
 		want    string
 	}{
-		{"only b readable", []string{b}, "b-repo"},
-		{"administrator", nil, "a-repo"},
+		{"only b readable", false, []string{b}, "b-repo"},
+		{"administrator", true, nil, "a-repo"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{RepoIDs: tt.repoIDs, Limit: 50})
+			runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Admin: tt.admin, RepoIDs: tt.repoIDs, Limit: 50})
 			if err != nil || len(runs) != 1 {
 				t.Fatalf("runs=%d err=%v", len(runs), err)
 			}
@@ -355,7 +358,7 @@ func TestListDecisionRuns_LinksTheFirstReadablePlacingRepository(t *testing.T) {
 func TestListDecisionRuns_LeavesRepositoryEmptyWhenNothingPlacesTheDigest(t *testing.T) {
 	f := newDecisionFixture(t)
 	f.log(logRow{d: hexDigest("a"), offsetSec: 1})
-	runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Limit: 50})
+	runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Admin: true, Limit: 50})
 	if err != nil || len(runs) != 1 {
 		t.Fatalf("runs=%d err=%v", len(runs), err)
 	}
@@ -405,5 +408,94 @@ func TestDecisionSummary_CountsRefusalsSinceTheCutoffOnly(t *testing.T) {
 	}
 	if len(refused) != 1 || refused[0].Count != 3 {
 		t.Fatalf("refused = %+v, want one group of 3", refused)
+	}
+}
+
+// bulkLog inserts n rows of one digest at offsets start..start+n-1 seconds,
+// cheaply, in one statement. approvedWhenEven alternates the decision by
+// offset parity; otherwise every row is denied.
+func (f *decisionFixture) bulkLog(d model.Digest, start, n int, alternate bool) {
+	f.t.Helper()
+	f.exec(`INSERT INTO admission_decisions (at, digest, environment, decision, reason, subject)
+	        SELECT $1::timestamptz + make_interval(secs => g), $2, 'prod',
+	               CASE WHEN $4 AND g % 2 = 0 THEN 'approved' ELSE 'denied' END,
+	               CASE WHEN $4 AND g % 2 = 0 THEN 'approved' ELSE 'not_approved' END,
+	               'svc'
+	        FROM generate_series($3::int, $3::int + $5::int - 1) g`,
+		f.base, d.String(), start, alternate, n)
+}
+
+func pageAll(t *testing.T, f *decisionFixture, limit int) (pages [][]lifecycle.DecisionRun) {
+	t.Helper()
+	var cur *lifecycle.DecisionCursor
+	for i := 0; i < 20; i++ {
+		runs, more, err := f.svc.ListDecisionRuns(context.Background(),
+			lifecycle.DecisionFilter{Admin: true, Limit: limit, Before: cur})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages = append(pages, runs)
+		if !more {
+			return pages
+		}
+		c := runs[len(runs)-1].Oldest
+		cur = &c
+	}
+	t.Fatal("paging did not reach the end in 20 pages")
+	return nil
+}
+
+func TestListDecisionRuns_PagingPastTheScanLimitNeverRepeatsARunAndReachesTheEnd(t *testing.T) {
+	f := newDecisionFixture(t)
+	f.bulkLog(hexDigest("a"), 1, 6000, true) // 6000 runs of one row each
+	pages := pageAll(t, f, 5500)
+	if len(pages) != 2 {
+		t.Fatalf("got %d pages, want 2", len(pages))
+	}
+	seen := map[int64]bool{}
+	total := 0
+	for _, p := range pages {
+		for _, r := range p {
+			if seen[r.Oldest.ID] {
+				t.Fatalf("run with oldest row %d repeated", r.Oldest.ID)
+			}
+			seen[r.Oldest.ID] = true
+			total += int(r.Count)
+		}
+	}
+	if len(seen) != 6000 || total != 6000 {
+		t.Fatalf("saw %d runs covering %d rows, want 6000 and 6000", len(seen), total)
+	}
+}
+
+func TestListDecisionRuns_ALoneRunLongerThanTheScanIsShownInParts(t *testing.T) {
+	f := newDecisionFixture(t)
+	f.bulkLog(hexDigest("a"), 1, 6000, false)
+	pages := pageAll(t, f, 50)
+	if len(pages) != 2 {
+		t.Fatalf("got %d pages, want 2", len(pages))
+	}
+	if len(pages[0]) != 1 || pages[0][0].Count != 5000 {
+		t.Fatalf("page 1 = %d runs, first count %d; want one run of 5000", len(pages[0]), pages[0][0].Count)
+	}
+	if len(pages[1]) != 1 || pages[1][0].Count != 1000 {
+		t.Fatalf("page 2 = %d runs; want one run of 1000", len(pages[1]))
+	}
+}
+
+func TestListDecisionRuns_APartialRunAtTheScanBoundaryMovesWholeToTheNextPage(t *testing.T) {
+	f := newDecisionFixture(t)
+	d := hexDigest("a")
+	f.bulkLog(d, 1, 2000, false)   // oldest: one run of 2000 denials
+	f.bulkLog(d, 2002, 4000, true) // newer: 4000 runs of one row; the oldest approves
+	pages := pageAll(t, f, 5500)
+	if len(pages) != 2 {
+		t.Fatalf("got %d pages, want 2", len(pages))
+	}
+	if len(pages[0]) != 4000 {
+		t.Fatalf("page 1 has %d runs, want 4000 (partial run dropped)", len(pages[0]))
+	}
+	if len(pages[1]) != 1 || pages[1][0].Count != 2000 {
+		t.Fatalf("page 2 = %d runs, first count %d; want the whole run of 2000", len(pages[1]), pages[1][0].Count)
 	}
 }
