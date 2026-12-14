@@ -9,8 +9,106 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const admissionDecisionSummaryAdmitted = `-- name: AdmissionDecisionSummaryAdmitted :many
+SELECT l.cluster, l.environment, l.subject, l.at
+FROM (
+    SELECT DISTINCT ON (coalesce(d.cluster, ''), d.environment,
+                        CASE WHEN d.cluster IS NULL THEN d.subject END)
+           d.cluster, d.environment, d.subject, d.decision, d.at
+    FROM admission_decisions d
+    WHERE d.digest = $1::text
+    ORDER BY coalesce(d.cluster, ''), d.environment,
+             CASE WHEN d.cluster IS NULL THEN d.subject END,
+             d.at DESC, d.id DESC
+) l
+WHERE l.decision = 'approved'
+ORDER BY l.at DESC, l.environment, l.cluster NULLS LAST, l.subject
+`
+
+type AdmissionDecisionSummaryAdmittedRow struct {
+	Cluster     pgtype.Text `json:"cluster"`
+	Environment string      `json:"environment"`
+	Subject     string      `json:"subject"`
+	At          time.Time   `json:"at"`
+}
+
+// The latest answer per caller group (cluster, or subject when the caller
+// named no cluster) and environment, kept when it is an approval.
+func (q *Queries) AdmissionDecisionSummaryAdmitted(ctx context.Context, digest string) ([]AdmissionDecisionSummaryAdmittedRow, error) {
+	rows, err := q.db.Query(ctx, admissionDecisionSummaryAdmitted, digest)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AdmissionDecisionSummaryAdmittedRow{}
+	for rows.Next() {
+		var i AdmissionDecisionSummaryAdmittedRow
+		if err := rows.Scan(
+			&i.Cluster,
+			&i.Environment,
+			&i.Subject,
+			&i.At,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const admissionDecisionSummaryRefused = `-- name: AdmissionDecisionSummaryRefused :many
+SELECT d.environment, d.reason, count(*)::bigint AS n, max(d.at)::timestamptz AS last_at
+FROM admission_decisions d
+WHERE d.digest = $1::text
+  AND d.decision = 'denied'
+  AND d.at >= $2::timestamptz
+GROUP BY d.environment, d.reason
+ORDER BY max(d.at) DESC, d.environment, d.reason
+`
+
+type AdmissionDecisionSummaryRefusedParams struct {
+	Digest string    `json:"digest"`
+	Since  time.Time `json:"since"`
+}
+
+type AdmissionDecisionSummaryRefusedRow struct {
+	Environment string    `json:"environment"`
+	Reason      string    `json:"reason"`
+	N           int64     `json:"n"`
+	LastAt      time.Time `json:"last_at"`
+}
+
+func (q *Queries) AdmissionDecisionSummaryRefused(ctx context.Context, arg AdmissionDecisionSummaryRefusedParams) ([]AdmissionDecisionSummaryRefusedRow, error) {
+	rows, err := q.db.Query(ctx, admissionDecisionSummaryRefused, arg.Digest, arg.Since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AdmissionDecisionSummaryRefusedRow{}
+	for rows.Next() {
+		var i AdmissionDecisionSummaryRefusedRow
+		if err := rows.Scan(
+			&i.Environment,
+			&i.Reason,
+			&i.N,
+			&i.LastAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const deleteAdmissionDecisionsBefore = `-- name: DeleteAdmissionDecisionsBefore :execrows
 DELETE FROM admission_decisions
@@ -37,6 +135,72 @@ func (q *Queries) DeleteAdmissionDecisionsBefore(ctx context.Context, arg Delete
 	return result.RowsAffected(), nil
 }
 
+const firstPlacingRepositoryForDigests = `-- name: FirstPlacingRepositoryForDigests :many
+SELECT x.digest::text AS digest, min(x.name)::text AS repo_name
+FROM (
+    SELECT f.blob_digest AS digest, r.name, r.id
+    FROM files f
+    JOIN versions v ON v.id = f.version_id
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE f.blob_digest = ANY($1::text[])
+      AND f.upstream_gone_at IS NULL
+    UNION ALL
+    SELECT t.target_digest, r.name, r.id
+    FROM tags t
+    JOIN repositories r ON r.id = t.repo_id
+    WHERE t.target_digest = ANY($1::text[])
+    UNION ALL
+    SELECT rb.digest, r.name, r.id
+    FROM repository_blobs rb
+    JOIN repositories r ON r.id = rb.repo_id
+    WHERE rb.digest = ANY($1::text[])
+    UNION ALL
+    SELECT v.manifest_digest, r.name, r.id
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE v.manifest_digest = ANY($1::text[])
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+) x
+WHERE NOT $2::bool OR x.id = ANY($3::uuid[])
+GROUP BY x.digest
+`
+
+type FirstPlacingRepositoryForDigestsParams struct {
+	Digests []string    `json:"digests"`
+	Scoped  bool        `json:"scoped"`
+	RepoIds []uuid.UUID `json:"repo_ids"`
+}
+
+type FirstPlacingRepositoryForDigestsRow struct {
+	Digest   string `json:"digest"`
+	RepoName string `json:"repo_name"`
+}
+
+// For each digest, the first repository by name, among those @repo_ids names
+// when @scoped is set, that places it. A digest nothing places is absent.
+func (q *Queries) FirstPlacingRepositoryForDigests(ctx context.Context, arg FirstPlacingRepositoryForDigestsParams) ([]FirstPlacingRepositoryForDigestsRow, error) {
+	rows, err := q.db.Query(ctx, firstPlacingRepositoryForDigests, arg.Digests, arg.Scoped, arg.RepoIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FirstPlacingRepositoryForDigestsRow{}
+	for rows.Next() {
+		var i FirstPlacingRepositoryForDigestsRow
+		if err := rows.Scan(&i.Digest, &i.RepoName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 type InsertAdmissionDecisionsParams struct {
 	At          time.Time   `json:"at"`
 	Digest      string      `json:"digest"`
@@ -47,4 +211,152 @@ type InsertAdmissionDecisionsParams struct {
 	Cluster     pgtype.Text `json:"cluster"`
 	Namespace   pgtype.Text `json:"namespace"`
 	Workload    pgtype.Text `json:"workload"`
+}
+
+const listAdmissionDecisionRuns = `-- name: ListAdmissionDecisionRuns :many
+WITH scoped AS (
+    SELECT d.id, d.at, d.digest, d.environment, d.decision, d.reason, d.subject, d.cluster, d.namespace, d.workload FROM admission_decisions d
+    WHERE ($2::text IS NULL OR d.digest = $2::text)
+      AND ($3::text IS NULL OR d.decision = $3::text)
+      AND ($4::text IS NULL OR d.environment = $4::text)
+      AND ($5::timestamptz IS NULL
+           OR (d.at, d.id) < ($5::timestamptz, $6::bigint))
+      AND (NOT $7::bool OR EXISTS (
+            SELECT 1
+            FROM files f
+            JOIN versions v ON v.id = f.version_id
+            JOIN packages p ON p.id = v.package_id
+            WHERE p.repo_id = ANY($8::uuid[])
+              AND f.blob_digest = d.digest
+              AND f.upstream_gone_at IS NULL
+            UNION ALL
+            SELECT 1
+            FROM tags t
+            WHERE t.repo_id = ANY($8::uuid[])
+              AND t.target_digest = d.digest
+            UNION ALL
+            SELECT 1
+            FROM repository_blobs rb
+            WHERE rb.repo_id = ANY($8::uuid[])
+              AND rb.digest = d.digest
+            UNION ALL
+            SELECT 1
+            FROM versions v
+            JOIN packages p ON p.id = v.package_id
+            JOIN repositories r ON r.id = p.repo_id
+            WHERE p.repo_id = ANY($8::uuid[])
+              AND r.type = 'hosted'
+              AND r.protocol = 'huggingface'
+              AND v.manifest_digest = d.digest
+      ))
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT $9::int
+), keyed AS (
+    SELECT s.id, s.at, s.digest, s.environment, s.decision, s.reason, s.subject, s.cluster, s.namespace, s.workload,
+           jsonb_build_array(s.digest, s.environment, s.decision, s.reason, s.subject,
+                             s.cluster, s.namespace, s.workload) AS run_key,
+           count(*) OVER () AS scanned
+    FROM scoped s
+), marked AS (
+    SELECT k.id, k.at, k.digest, k.environment, k.decision, k.reason, k.subject, k.cluster, k.namespace, k.workload, k.run_key, k.scanned,
+           CASE WHEN k.run_key IS NOT DISTINCT FROM
+                     lag(k.run_key) OVER (ORDER BY k.at DESC, k.id DESC)
+                THEN 0 ELSE 1 END AS brk
+    FROM keyed k
+), grouped AS (
+    SELECT m.id, m.at, m.digest, m.environment, m.decision, m.reason, m.subject, m.cluster, m.namespace, m.workload, m.run_key, m.scanned, m.brk, sum(m.brk) OVER (ORDER BY m.at DESC, m.id DESC) AS grp FROM marked m
+)
+SELECT g.grp::bigint AS grp, g.digest, g.environment, g.decision, g.reason, g.subject,
+       g.cluster, g.namespace, g.workload,
+       count(*)::bigint AS n, min(g.at)::timestamptz AS first_at, max(g.at)::timestamptz AS last_at,
+       (array_agg(g.at ORDER BY g.at, g.id))[1]::timestamptz AS oldest_at,
+       (array_agg(g.id ORDER BY g.at, g.id))[1]::bigint AS oldest_id,
+       max(g.scanned)::bigint AS scanned
+FROM grouped g
+GROUP BY g.grp, g.digest, g.environment, g.decision, g.reason, g.subject,
+         g.cluster, g.namespace, g.workload
+ORDER BY g.grp
+LIMIT $1::int
+`
+
+type ListAdmissionDecisionRunsParams struct {
+	RunLimit    int32              `json:"run_limit"`
+	Digest      pgtype.Text        `json:"digest"`
+	Decision    pgtype.Text        `json:"decision"`
+	Environment pgtype.Text        `json:"environment"`
+	BeforeAt    pgtype.Timestamptz `json:"before_at"`
+	BeforeID    pgtype.Int8        `json:"before_id"`
+	Scoped      bool               `json:"scoped"`
+	RepoIds     []uuid.UUID        `json:"repo_ids"`
+	ScanLimit   int32              `json:"scan_limit"`
+}
+
+type ListAdmissionDecisionRunsRow struct {
+	Grp         int64       `json:"grp"`
+	Digest      string      `json:"digest"`
+	Environment string      `json:"environment"`
+	Decision    string      `json:"decision"`
+	Reason      string      `json:"reason"`
+	Subject     string      `json:"subject"`
+	Cluster     pgtype.Text `json:"cluster"`
+	Namespace   pgtype.Text `json:"namespace"`
+	Workload    pgtype.Text `json:"workload"`
+	N           int64       `json:"n"`
+	FirstAt     time.Time   `json:"first_at"`
+	LastAt      time.Time   `json:"last_at"`
+	OldestAt    time.Time   `json:"oldest_at"`
+	OldestID    int64       `json:"oldest_id"`
+	Scanned     int64       `json:"scanned"`
+}
+
+// Collapses consecutive identical decisions (same digest, environment, answer,
+// reason and caller) into runs, newest first. At most @scan_limit rows are
+// examined, and `scanned` says how many were, so the caller can tell a scan
+// that ran out from one that reached the end. When @scoped is set a row is
+// visible only when its digest is placed in a repository of @repo_ids, by the
+// same definition as CheckPlacement (invariant I2).
+func (q *Queries) ListAdmissionDecisionRuns(ctx context.Context, arg ListAdmissionDecisionRunsParams) ([]ListAdmissionDecisionRunsRow, error) {
+	rows, err := q.db.Query(ctx, listAdmissionDecisionRuns,
+		arg.RunLimit,
+		arg.Digest,
+		arg.Decision,
+		arg.Environment,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.Scoped,
+		arg.RepoIds,
+		arg.ScanLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAdmissionDecisionRunsRow{}
+	for rows.Next() {
+		var i ListAdmissionDecisionRunsRow
+		if err := rows.Scan(
+			&i.Grp,
+			&i.Digest,
+			&i.Environment,
+			&i.Decision,
+			&i.Reason,
+			&i.Subject,
+			&i.Cluster,
+			&i.Namespace,
+			&i.Workload,
+			&i.N,
+			&i.FirstAt,
+			&i.LastAt,
+			&i.OldestAt,
+			&i.OldestID,
+			&i.Scanned,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

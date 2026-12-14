@@ -12,3 +12,134 @@ WHERE id IN (
     ORDER BY d.at
     LIMIT @max_rows
 );
+
+-- name: ListAdmissionDecisionRuns :many
+-- Collapses consecutive identical decisions (same digest, environment, answer,
+-- reason and caller) into runs, newest first. At most @scan_limit rows are
+-- examined, and `scanned` says how many were, so the caller can tell a scan
+-- that ran out from one that reached the end. When @scoped is set a row is
+-- visible only when its digest is placed in a repository of @repo_ids, by the
+-- same definition as CheckPlacement (invariant I2).
+WITH scoped AS (
+    SELECT d.* FROM admission_decisions d
+    WHERE (sqlc.narg('digest')::text IS NULL OR d.digest = sqlc.narg('digest')::text)
+      AND (sqlc.narg('decision')::text IS NULL OR d.decision = sqlc.narg('decision')::text)
+      AND (sqlc.narg('environment')::text IS NULL OR d.environment = sqlc.narg('environment')::text)
+      AND (sqlc.narg('before_at')::timestamptz IS NULL
+           OR (d.at, d.id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::bigint))
+      AND (NOT sqlc.arg('scoped')::bool OR EXISTS (
+            SELECT 1
+            FROM files f
+            JOIN versions v ON v.id = f.version_id
+            JOIN packages p ON p.id = v.package_id
+            WHERE p.repo_id = ANY(sqlc.arg('repo_ids')::uuid[])
+              AND f.blob_digest = d.digest
+              AND f.upstream_gone_at IS NULL
+            UNION ALL
+            SELECT 1
+            FROM tags t
+            WHERE t.repo_id = ANY(sqlc.arg('repo_ids')::uuid[])
+              AND t.target_digest = d.digest
+            UNION ALL
+            SELECT 1
+            FROM repository_blobs rb
+            WHERE rb.repo_id = ANY(sqlc.arg('repo_ids')::uuid[])
+              AND rb.digest = d.digest
+            UNION ALL
+            SELECT 1
+            FROM versions v
+            JOIN packages p ON p.id = v.package_id
+            JOIN repositories r ON r.id = p.repo_id
+            WHERE p.repo_id = ANY(sqlc.arg('repo_ids')::uuid[])
+              AND r.type = 'hosted'
+              AND r.protocol = 'huggingface'
+              AND v.manifest_digest = d.digest
+      ))
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT sqlc.arg('scan_limit')::int
+), keyed AS (
+    SELECT s.*,
+           jsonb_build_array(s.digest, s.environment, s.decision, s.reason, s.subject,
+                             s.cluster, s.namespace, s.workload) AS run_key,
+           count(*) OVER () AS scanned
+    FROM scoped s
+), marked AS (
+    SELECT k.*,
+           CASE WHEN k.run_key IS NOT DISTINCT FROM
+                     lag(k.run_key) OVER (ORDER BY k.at DESC, k.id DESC)
+                THEN 0 ELSE 1 END AS brk
+    FROM keyed k
+), grouped AS (
+    SELECT m.*, sum(m.brk) OVER (ORDER BY m.at DESC, m.id DESC) AS grp FROM marked m
+)
+SELECT g.grp::bigint AS grp, g.digest, g.environment, g.decision, g.reason, g.subject,
+       g.cluster, g.namespace, g.workload,
+       count(*)::bigint AS n, min(g.at)::timestamptz AS first_at, max(g.at)::timestamptz AS last_at,
+       (array_agg(g.at ORDER BY g.at, g.id))[1]::timestamptz AS oldest_at,
+       (array_agg(g.id ORDER BY g.at, g.id))[1]::bigint AS oldest_id,
+       max(g.scanned)::bigint AS scanned
+FROM grouped g
+GROUP BY g.grp, g.digest, g.environment, g.decision, g.reason, g.subject,
+         g.cluster, g.namespace, g.workload
+ORDER BY g.grp
+LIMIT sqlc.arg('run_limit')::int;
+
+-- name: FirstPlacingRepositoryForDigests :many
+-- For each digest, the first repository by name, among those @repo_ids names
+-- when @scoped is set, that places it. A digest nothing places is absent.
+SELECT x.digest::text AS digest, min(x.name)::text AS repo_name
+FROM (
+    SELECT f.blob_digest AS digest, r.name, r.id
+    FROM files f
+    JOIN versions v ON v.id = f.version_id
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE f.blob_digest = ANY(sqlc.arg('digests')::text[])
+      AND f.upstream_gone_at IS NULL
+    UNION ALL
+    SELECT t.target_digest, r.name, r.id
+    FROM tags t
+    JOIN repositories r ON r.id = t.repo_id
+    WHERE t.target_digest = ANY(sqlc.arg('digests')::text[])
+    UNION ALL
+    SELECT rb.digest, r.name, r.id
+    FROM repository_blobs rb
+    JOIN repositories r ON r.id = rb.repo_id
+    WHERE rb.digest = ANY(sqlc.arg('digests')::text[])
+    UNION ALL
+    SELECT v.manifest_digest, r.name, r.id
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE v.manifest_digest = ANY(sqlc.arg('digests')::text[])
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+) x
+WHERE NOT sqlc.arg('scoped')::bool OR x.id = ANY(sqlc.arg('repo_ids')::uuid[])
+GROUP BY x.digest;
+
+-- name: AdmissionDecisionSummaryAdmitted :many
+-- The latest answer per caller group (cluster, or subject when the caller
+-- named no cluster) and environment, kept when it is an approval.
+SELECT l.cluster, l.environment, l.subject, l.at
+FROM (
+    SELECT DISTINCT ON (coalesce(d.cluster, ''), d.environment,
+                        CASE WHEN d.cluster IS NULL THEN d.subject END)
+           d.cluster, d.environment, d.subject, d.decision, d.at
+    FROM admission_decisions d
+    WHERE d.digest = sqlc.arg('digest')::text
+    ORDER BY coalesce(d.cluster, ''), d.environment,
+             CASE WHEN d.cluster IS NULL THEN d.subject END,
+             d.at DESC, d.id DESC
+) l
+WHERE l.decision = 'approved'
+ORDER BY l.at DESC, l.environment, l.cluster NULLS LAST, l.subject;
+
+-- name: AdmissionDecisionSummaryRefused :many
+SELECT d.environment, d.reason, count(*)::bigint AS n, max(d.at)::timestamptz AS last_at
+FROM admission_decisions d
+WHERE d.digest = sqlc.arg('digest')::text
+  AND d.decision = 'denied'
+  AND d.at >= sqlc.arg('since')::timestamptz
+GROUP BY d.environment, d.reason
+ORDER BY max(d.at) DESC, d.environment, d.reason;

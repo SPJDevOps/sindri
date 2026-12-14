@@ -1,0 +1,202 @@
+package lifecycle
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/spj/sindri/internal/db"
+	"github.com/spj/sindri/internal/model"
+)
+
+// decisionScanLimit bounds how many log rows one ListDecisionRuns call
+// examines, so a log of millions of rows cannot make a page slow.
+const decisionScanLimit = 5000
+
+// DecisionFilter narrows ListDecisionRuns. RepoIDs nil means every row (an
+// administrator); an empty non-nil slice means none.
+type DecisionFilter struct {
+	RepoIDs     []string
+	Digest      *model.Digest
+	Decision    string // "", "approved", or "denied"
+	Environment string // "" for all
+	Before      *DecisionCursor
+	Limit       int // runs
+}
+
+// DecisionCursor is a position in the log: rows strictly older than it.
+type DecisionCursor struct {
+	At time.Time
+	ID int64
+}
+
+// DecisionRun is consecutive identical decisions, newest first.
+type DecisionRun struct {
+	Digest                       model.Digest
+	Environment                  string
+	Approved                     bool
+	Reason                       string
+	Subject                      string
+	Cluster, Namespace, Workload string // "" when the caller did not say
+	Count                        int64
+	FirstAt, LastAt              time.Time
+	// Repository is the first readable repository, by name, that places the
+	// digest ("" when none does): where the page links the digest.
+	Repository string
+	// Oldest is the run's oldest row, the cursor for the next page.
+	Oldest DecisionCursor
+}
+
+// Message is RefusalMessage for this run.
+func (r DecisionRun) Message() string {
+	return RefusalMessage(Decision{Digest: r.Digest, Environment: r.Environment, Reason: r.Reason})
+}
+
+// ListDecisionRuns returns up to f.Limit runs and whether more exist. A caller
+// that is not an administrator passes the repositories it may read in
+// f.RepoIDs, and sees only digests placed in one of them (invariant I2).
+func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs []DecisionRun, more bool, err error) {
+	if f.Limit <= 0 {
+		return nil, false, fmt.Errorf("listing decision runs: limit must be positive, got %d", f.Limit)
+	}
+	repoIDs, err := parseRepoIDs(f.RepoIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	params := db.ListAdmissionDecisionRunsParams{
+		Scoped:    f.RepoIDs != nil,
+		RepoIds:   repoIDs,
+		ScanLimit: decisionScanLimit,
+		RunLimit:  int32(f.Limit) + 1, //nolint:gosec // a page size, far below int32
+	}
+	if f.Digest != nil {
+		params.Digest = pgtype.Text{String: f.Digest.String(), Valid: true}
+	}
+	if f.Decision != "" {
+		params.Decision = pgtype.Text{String: f.Decision, Valid: true}
+	}
+	if f.Environment != "" {
+		params.Environment = pgtype.Text{String: f.Environment, Valid: true}
+	}
+	if f.Before != nil {
+		params.BeforeAt = pgtype.Timestamptz{Time: f.Before.At, Valid: true}
+		params.BeforeID = pgtype.Int8{Int64: f.Before.ID, Valid: true}
+	}
+	rows, err := s.q.ListAdmissionDecisionRuns(ctx, params)
+	if err != nil {
+		return nil, false, fmt.Errorf("listing decision runs: %w", err)
+	}
+
+	if len(rows) > f.Limit {
+		rows, more = rows[:f.Limit], true
+	} else if len(rows) > 1 && rows[0].Scanned >= decisionScanLimit {
+		// The scan stopped at its limit, so the oldest run may continue
+		// beyond it. Drop it and say there is more; a lone run is kept and
+		// shown in parts.
+		rows, more = rows[:len(rows)-1], true
+	} else if len(rows) == 1 && rows[0].Scanned >= decisionScanLimit {
+		more = true
+	}
+
+	digests := make([]string, 0, len(rows))
+	for _, r := range rows {
+		digests = append(digests, r.Digest)
+	}
+	placing := map[string]string{}
+	if len(digests) > 0 {
+		pr, err := s.q.FirstPlacingRepositoryForDigests(ctx, db.FirstPlacingRepositoryForDigestsParams{
+			Digests: digests, Scoped: params.Scoped, RepoIds: repoIDs,
+		})
+		if err != nil {
+			return nil, false, fmt.Errorf("finding placing repositories: %w", err)
+		}
+		for _, p := range pr {
+			placing[p.Digest] = p.RepoName
+		}
+	}
+
+	runs = make([]DecisionRun, 0, len(rows))
+	for _, r := range rows {
+		d, err := model.ParseDigest(r.Digest)
+		if err != nil {
+			return nil, false, fmt.Errorf("decision log holds malformed digest %q: %w", r.Digest, err)
+		}
+		runs = append(runs, DecisionRun{
+			Digest:      d,
+			Environment: r.Environment,
+			Approved:    r.Decision == "approved",
+			Reason:      r.Reason,
+			Subject:     r.Subject,
+			Cluster:     r.Cluster.String,
+			Namespace:   r.Namespace.String,
+			Workload:    r.Workload.String,
+			Count:       r.N,
+			FirstAt:     r.FirstAt,
+			LastAt:      r.LastAt,
+			Repository:  placing[r.Digest],
+			Oldest:      DecisionCursor{At: r.OldestAt, ID: r.OldestID},
+		})
+	}
+	return runs, more, nil
+}
+
+func parseRepoIDs(ids []string) ([]uuid.UUID, error) {
+	out := make([]uuid.UUID, 0, len(ids))
+	for _, id := range ids {
+		u, err := uuid.Parse(id)
+		if err != nil {
+			return nil, fmt.Errorf("parsing repository id %q: %w", id, err)
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+// Admitted is one caller group whose latest decision on a digest is an
+// approval.
+type Admitted struct {
+	Cluster, Environment, Subject string // Subject set only when Cluster is ""
+	LastAt                        time.Time
+}
+
+// Refused is the denials of a digest for one environment and reason.
+type Refused struct {
+	Environment, Reason string
+	Count               int64
+	LastAt              time.Time
+}
+
+// Message is RefusalMessage for that digest and environment.
+func (r Refused) Message(d model.Digest) string {
+	return RefusalMessage(Decision{Digest: d, Environment: r.Environment, Reason: r.Reason})
+}
+
+// DecisionSummary is for an artifact page, whose caller has already passed
+// the placement check: groups whose latest decision is an approval, and
+// denials since `since` grouped by environment and reason.
+func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since time.Time) (admitted []Admitted, refused []Refused, err error) {
+	arows, err := s.q.AdmissionDecisionSummaryAdmitted(ctx, d.String())
+	if err != nil {
+		return nil, nil, fmt.Errorf("summarizing approvals of %s: %w", d, err)
+	}
+	for _, r := range arows {
+		a := Admitted{Cluster: r.Cluster.String, Environment: r.Environment, LastAt: r.At}
+		if !r.Cluster.Valid {
+			a.Subject = r.Subject
+		}
+		admitted = append(admitted, a)
+	}
+	rrows, err := s.q.AdmissionDecisionSummaryRefused(ctx, db.AdmissionDecisionSummaryRefusedParams{
+		Digest: d.String(), Since: since,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("summarizing refusals of %s: %w", d, err)
+	}
+	for _, r := range rrows {
+		refused = append(refused, Refused{Environment: r.Environment, Reason: r.Reason, Count: r.N, LastAt: r.LastAt})
+	}
+	return admitted, refused, nil
+}
