@@ -131,6 +131,13 @@ reads `decisions` through the same scoping rules as everything else in the UI.
    are affected.
 4. **Each page scans at most 5,000 matching rows** (`decisionScanLimit`), which bounds
    the cost of collapsing runs. A single run longer than that is shown in parts.
+5. **An unknown environment is caller-supplied text, so it is validated and not shown.**
+   `GET /api/v1/decisions` rejects an `environment` that is not at most 253 characters of
+   letters, digits, `-`, `_`, `.`, `:` or `/`. A run for an unknown environment shows
+   "an unknown environment" to a reader the caller is hidden from. The artifact page's
+   refusal summary reads the digest's newest 5,000 decisions in at most 20 groups, and
+   collapses every `unknown_environment` refusal into one group with that label, for
+   admins too; the real strings are on `/ui/decisions`.
 
 ## Rejected
 

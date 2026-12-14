@@ -469,6 +469,13 @@ func (a *api) decide(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "environment is required")
 		return
 	}
+	// The environment is recorded and shown to other readers, so it is
+	// validated like the context parameters (security rule 5).
+	if !validContext(environment) {
+		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT",
+			"environment must be at most 253 characters of letters, digits, '-', '_', '.', ':' or '/'")
+		return
+	}
 	caller := lifecycle.DecisionCaller{Subject: actor(r)}
 	for _, f := range []struct {
 		param string

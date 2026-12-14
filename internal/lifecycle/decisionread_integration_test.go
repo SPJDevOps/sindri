@@ -794,3 +794,63 @@ func TestDecisionSummary_ACallerStaysHiddenWhenTheDigestWasPlacedNowhereAtDecisi
 		t.Errorf("admin: %+v %v", admitted, err)
 	}
 }
+
+func TestDecisionSummary_CollapsesEveryUnknownEnvironmentIntoOneGroup(t *testing.T) {
+	f := newDecisionFixture(t)
+	d := hexDigest("a")
+	var rows []logRow
+	for i := range 40 {
+		rows = append(rows, logRow{d: d, env: fmt.Sprintf("flood-%d", i), reason: lifecycle.ReasonUnknownEnvironment, offsetSec: i + 1})
+	}
+	rows = append(rows, logRow{d: d, env: "prod", offsetSec: 100})
+	f.log(rows...)
+	for _, admin := range []bool{true, false} {
+		_, refused, err := f.svc.DecisionSummary(context.Background(), d, f.base, admin, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(refused) != 2 {
+			t.Fatalf("admin=%v: refused = %+v, want the prod group and one collapsed group", admin, refused)
+		}
+		var unknown lifecycle.Refused
+		for _, r := range refused {
+			if r.Reason == lifecycle.ReasonUnknownEnvironment {
+				unknown = r
+			}
+		}
+		if unknown.Count != 40 || unknown.Environment != lifecycle.UnknownEnvironmentLabel {
+			t.Errorf("admin=%v: unknown group = %+v, want 40 under the generic label", admin, unknown)
+		}
+		if m := unknown.Message(d); strings.Contains(m, "flood-") {
+			t.Errorf("message leaks the caller's string: %s", m)
+		}
+	}
+}
+
+func TestListDecisionRuns_AHiddenCallersUnknownEnvironmentIsNotShownToANonAdmin(t *testing.T) {
+	f := newDecisionFixture(t)
+	a, b := f.repo("team-a"), f.repo("team-b")
+	d := hexDigest("d")
+	f.placeByBlob(a, d)
+	f.placeByBlob(b, d)
+	f.log(logRow{d: d, env: "team-b-secret-env", reason: lifecycle.ReasonUnknownEnvironment, cluster: "k-b", offsetSec: 1})
+	list := func(admin bool, repos ...string) lifecycle.DecisionRun {
+		runs, _, err := f.svc.ListDecisionRuns(context.Background(),
+			lifecycle.DecisionFilter{Admin: admin, RepoIDs: repos, Limit: 10})
+		if err != nil || len(runs) != 1 {
+			t.Fatalf("runs = %+v, err %v", runs, err)
+		}
+		return runs[0]
+	}
+	hidden := list(false, a)
+	if hidden.Environment != lifecycle.UnknownEnvironmentLabel || strings.Contains(hidden.Message(), "team-b-secret-env") ||
+		!strings.Contains(hidden.Message(), "not approved for an unknown environment") {
+		t.Errorf("non-admin run = %q / %q", hidden.Environment, hidden.Message())
+	}
+	if got := list(true); got.Environment != "team-b-secret-env" {
+		t.Errorf("admin sees %q, want the real value", got.Environment)
+	}
+	if got := list(false, a, b); got.Environment != "team-b-secret-env" {
+		t.Errorf("a fully entitled reader sees %q, want the real value", got.Environment)
+	}
+}

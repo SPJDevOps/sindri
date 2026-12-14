@@ -25,10 +25,13 @@ type decisionSeed struct {
 	d        model.Digest
 	env      string
 	approved bool
-	subject  string
-	cluster  string
-	n        int
-	base     time.Time
+	// unknownEnv records the denial as unknown_environment, as the API does for
+	// an environment no stage has.
+	unknownEnv bool
+	subject    string
+	cluster    string
+	n          int
+	base       time.Time
 }
 
 func (e *env) logDecisions(seeds ...decisionSeed) {
@@ -36,6 +39,9 @@ func (e *env) logDecisions(seeds ...decisionSeed) {
 	var rows []db.InsertAdmissionDecisionsParams
 	for _, s := range seeds {
 		decision, reason := "denied", lifecycle.ReasonNotApproved
+		if s.unknownEnv {
+			reason = lifecycle.ReasonUnknownEnvironment
+		}
 		if s.approved {
 			decision, reason = "approved", lifecycle.ReasonApproved
 		}
@@ -379,5 +385,34 @@ func TestArtifact_DeploymentsExplainsARefusalOfADigestWithNoLifecycleSubject(t *
 	}
 	if !strings.Contains(got, "refused 2 times today for prod") || !strings.Contains(got, refusal(a, "prod")) {
 		t.Errorf("no refusal explanation in:\n%s", got)
+	}
+}
+
+func TestDecisions_AnotherTenantsUnknownEnvironmentIsNotShown(t *testing.T) {
+	e := newEnv(t)
+	a := e.push("team-a", "app", "1.0", "unk-shared")
+	b := e.push("team-b", "app", "1.0", "unk-shared")
+	if a != b {
+		t.Fatalf("setup: %s != %s", a, b)
+	}
+	const secret = "team-b-secret-env"
+	e.logDecisions(decisionSeed{d: a, n: 3, env: secret, unknownEnv: true, cluster: "k-b", subject: "ci:b"})
+	for name, path := range map[string]string{
+		"decisions page": "/ui/decisions",
+		"artifact page":  artifactHref("team-a", "", a),
+	} {
+		r := e.get("alice", path)
+		if strings.Contains(r.body, secret) {
+			t.Errorf("alice's %s shows team-b's environment:\n%s", name, text(r.body))
+		}
+		if !strings.Contains(text(r.body), "an unknown environment") {
+			t.Errorf("alice's %s has no generic label:\n%s", name, text(r.body))
+		}
+	}
+	if r := e.get("admin", "/ui/decisions"); !strings.Contains(r.body, secret) {
+		t.Errorf("admin does not see the real environment on the decisions page")
+	}
+	if r := e.get("admin", artifactHref("team-a", "", a)); strings.Contains(r.body, secret) {
+		t.Errorf("the artifact page is a summary and shows no caller-supplied environment, even to an admin")
 	}
 }

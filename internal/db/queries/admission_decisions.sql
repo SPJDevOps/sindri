@@ -194,10 +194,27 @@ ORDER BY max(w.at) DESC, w.environment,
          (array_agg(w.subject ORDER BY w.at DESC, w.id DESC))[1];
 
 -- name: AdmissionDecisionSummaryRefused :many
-SELECT d.environment, d.reason, count(*)::bigint AS n, max(d.at)::timestamptz AS last_at
-FROM admission_decisions d
-WHERE d.digest = sqlc.arg('digest')::text
-  AND d.decision = 'denied'
-  AND d.at >= sqlc.arg('since')::timestamptz
-GROUP BY d.environment, d.reason
-ORDER BY max(d.at) DESC, d.environment, d.reason;
+-- Today's denials of a digest grouped by environment and reason, read like the
+-- admitted query: from the digest's newest 5000 decisions only, so a flooded
+-- digest costs a bounded read.
+--
+-- Every unknown_environment denial collapses into one group whose environment
+-- is empty and `collapsed` is set. That environment is whatever string a caller typed, so it is never
+-- shown to another reader and never multiplies the page: thousands of distinct
+-- strings are one row. The result is capped at 20 groups.
+WITH w AS (
+    SELECT d.environment, d.reason, d.decision, d.at, d.id
+    FROM admission_decisions d
+    WHERE d.digest = sqlc.arg('digest')::text
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT 5000
+)
+SELECT coalesce(CASE WHEN w.reason = 'unknown_environment' THEN NULL ELSE w.environment END, '')::text AS environment,
+       (w.reason = 'unknown_environment')::bool AS collapsed,
+       w.reason, count(*)::bigint AS n, max(w.at)::timestamptz AS last_at
+FROM w
+WHERE w.decision = 'denied'
+  AND w.at >= sqlc.arg('since')::timestamptz
+GROUP BY CASE WHEN w.reason = 'unknown_environment' THEN NULL ELSE w.environment END, w.reason
+ORDER BY max(w.at) DESC, 1, w.reason
+LIMIT 20;

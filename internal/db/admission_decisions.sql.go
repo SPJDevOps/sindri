@@ -87,29 +87,47 @@ func (q *Queries) AdmissionDecisionSummaryAdmitted(ctx context.Context, digest s
 }
 
 const admissionDecisionSummaryRefused = `-- name: AdmissionDecisionSummaryRefused :many
-SELECT d.environment, d.reason, count(*)::bigint AS n, max(d.at)::timestamptz AS last_at
-FROM admission_decisions d
-WHERE d.digest = $1::text
-  AND d.decision = 'denied'
-  AND d.at >= $2::timestamptz
-GROUP BY d.environment, d.reason
-ORDER BY max(d.at) DESC, d.environment, d.reason
+WITH w AS (
+    SELECT d.environment, d.reason, d.decision, d.at, d.id
+    FROM admission_decisions d
+    WHERE d.digest = $2::text
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT 5000
+)
+SELECT coalesce(CASE WHEN w.reason = 'unknown_environment' THEN NULL ELSE w.environment END, '')::text AS environment,
+       (w.reason = 'unknown_environment')::bool AS collapsed,
+       w.reason, count(*)::bigint AS n, max(w.at)::timestamptz AS last_at
+FROM w
+WHERE w.decision = 'denied'
+  AND w.at >= $1::timestamptz
+GROUP BY CASE WHEN w.reason = 'unknown_environment' THEN NULL ELSE w.environment END, w.reason
+ORDER BY max(w.at) DESC, 1, w.reason
+LIMIT 20
 `
 
 type AdmissionDecisionSummaryRefusedParams struct {
-	Digest string    `json:"digest"`
 	Since  time.Time `json:"since"`
+	Digest string    `json:"digest"`
 }
 
 type AdmissionDecisionSummaryRefusedRow struct {
 	Environment string    `json:"environment"`
+	Collapsed   bool      `json:"collapsed"`
 	Reason      string    `json:"reason"`
 	N           int64     `json:"n"`
 	LastAt      time.Time `json:"last_at"`
 }
 
+// Today's denials of a digest grouped by environment and reason, read like the
+// admitted query: from the digest's newest 5000 decisions only, so a flooded
+// digest costs a bounded read.
+//
+// Every unknown_environment denial collapses into one group whose environment
+// is empty and `collapsed` is set. That environment is whatever string a caller typed, so it is never
+// shown to another reader and never multiplies the page: thousands of distinct
+// strings are one row. The result is capped at 20 groups.
 func (q *Queries) AdmissionDecisionSummaryRefused(ctx context.Context, arg AdmissionDecisionSummaryRefusedParams) ([]AdmissionDecisionSummaryRefusedRow, error) {
-	rows, err := q.db.Query(ctx, admissionDecisionSummaryRefused, arg.Digest, arg.Since)
+	rows, err := q.db.Query(ctx, admissionDecisionSummaryRefused, arg.Since, arg.Digest)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +137,7 @@ func (q *Queries) AdmissionDecisionSummaryRefused(ctx context.Context, arg Admis
 		var i AdmissionDecisionSummaryRefusedRow
 		if err := rows.Scan(
 			&i.Environment,
+			&i.Collapsed,
 			&i.Reason,
 			&i.N,
 			&i.LastAt,

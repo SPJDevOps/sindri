@@ -127,6 +127,11 @@ func callerKind(cluster string) string {
 	return CallerKindCI
 }
 
+// UnknownEnvironmentLabel stands in for an environment that is not configured.
+// Such a name is whatever string a caller sent, so it is shown only to a reader
+// who may see the caller, and never in a summary.
+const UnknownEnvironmentLabel = "an unknown environment"
+
 // Message is RefusalMessage for this run.
 func (r DecisionRun) Message() string {
 	return RefusalMessage(Decision{Digest: r.Digest, Environment: r.Environment, Reason: r.Reason})
@@ -225,6 +230,9 @@ func (s *Service) ListDecisionRuns(ctx context.Context, f DecisionFilter) (runs 
 			Oldest:      DecisionCursor{At: r.OldestAt, ID: r.OldestID},
 		}
 		if callerHidden(f.Admin, readable, current[r.Digest], r.PlacedIds, r.PlacedUnknown) {
+			if run.Reason == ReasonUnknownEnvironment {
+				run.Environment = UnknownEnvironmentLabel
+			}
 			run.CallerHidden, run.CallerKind = true, callerKind(run.Cluster)
 			run.Subject, run.Cluster, run.Namespace, run.Workload = "", "", "", ""
 		}
@@ -296,6 +304,9 @@ func (r Refused) Message(d model.Digest) string {
 // are the ones they may read) gets approvals without who asked, grouped by
 // environment and caller kind. Refusals name no caller and are unchanged.
 //
+// Refusals are read from the same window, in at most 20 groups, and every
+// unknown_environment refusal is one group (see the query).
+//
 // Approvals are read from the digest's newest 5000 decisions only, so a
 // digest asked about on every pod create costs a bounded read. A caller group
 // that does not appear in those 5000 drops out of "admitted to", and who is
@@ -346,7 +357,15 @@ func (s *Service) DecisionSummary(ctx context.Context, d model.Digest, since tim
 		return nil, nil, fmt.Errorf("summarizing refusals of %s: %w", d, err)
 	}
 	for _, r := range rrows {
-		refused = append(refused, Refused{Environment: r.Environment, Reason: r.Reason, Count: r.N, LastAt: r.LastAt})
+		// The query collapses every unknown_environment refusal into one group
+		// with no environment. The artifact page is a summary, so even an
+		// administrator sees the generic label here: the string is
+		// caller-supplied text, and /ui/decisions has the details.
+		env := UnknownEnvironmentLabel
+		if !r.Collapsed {
+			env = r.Environment
+		}
+		refused = append(refused, Refused{Environment: env, Reason: r.Reason, Count: r.N, LastAt: r.LastAt})
 	}
 	return admitted, refused, nil
 }
