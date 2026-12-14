@@ -732,3 +732,46 @@ func TestDecisionSink_RecordsWhereTheDigestIsPlaced(t *testing.T) {
 		t.Errorf("unplaced digest records %v (null=%v), want an empty array", ids, isNull)
 	}
 }
+
+func TestListDecisionRuns_ACallerStaysHiddenWhenTheDigestWasPlacedNowhereAtDecisionTime(t *testing.T) {
+	f := newDecisionFixture(t)
+	a := f.repo("team-a")
+	d, s := hexDigest("d"), hexDigest("e")
+	// Asked about before anyone pushed it: recorded as placed nowhere ('{}').
+	f.log(logRow{d: d, cluster: "k-b", offsetSec: 1, placedIn: []string{}})
+	f.placeByBlob(a, d)
+	// A sibling row of the same run, recorded after the push, must not mask it.
+	f.placeByBlob(a, s)
+	f.log(
+		logRow{d: s, cluster: "k-b", offsetSec: 1, placedIn: []string{}},
+		logRow{d: s, cluster: "k-b", offsetSec: 2},
+	)
+	for _, dg := range []model.Digest{d, s} {
+		runs, _, err := f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{RepoIDs: []string{a}, Digest: &dg, Limit: 10})
+		if err != nil || len(runs) != 1 || !runs[0].CallerHidden || runs[0].Cluster != "" {
+			t.Fatalf("reader of team-a, %s: %+v %v", dg, runs, err)
+		}
+		runs, _, err = f.svc.ListDecisionRuns(context.Background(), lifecycle.DecisionFilter{Admin: true, Digest: &dg, Limit: 10})
+		if err != nil || len(runs) != 1 || runs[0].CallerHidden || runs[0].Cluster != "k-b" {
+			t.Fatalf("admin, %s: %+v %v", dg, runs, err)
+		}
+	}
+}
+
+func TestDecisionSummary_ACallerStaysHiddenWhenTheDigestWasPlacedNowhereAtDecisionTime(t *testing.T) {
+	f := newDecisionFixture(t)
+	a := f.repo("team-a")
+	d := hexDigest("d")
+	f.log(logRow{d: d, cluster: "k-b", approved: true, offsetSec: 1, placedIn: []string{}})
+	f.placeByBlob(a, d)
+	// A later approval from the same caller group, recorded after the push.
+	f.log(logRow{d: d, cluster: "k-b", approved: true, offsetSec: 2})
+	admitted, _, err := f.svc.DecisionSummary(context.Background(), d, f.base, false, []string{a})
+	if err != nil || len(admitted) != 1 || !admitted[0].CallerHidden || admitted[0].Cluster != "" {
+		t.Errorf("reader of team-a: %+v %v", admitted, err)
+	}
+	admitted, _, err = f.svc.DecisionSummary(context.Background(), d, f.base, true, nil)
+	if err != nil || len(admitted) != 1 || admitted[0].CallerHidden || admitted[0].Cluster != "k-b" {
+		t.Errorf("admin: %+v %v", admitted, err)
+	}
+}

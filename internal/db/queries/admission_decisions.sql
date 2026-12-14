@@ -83,7 +83,7 @@ SELECT g.grp::bigint AS grp, g.digest, g.environment, g.decision, g.reason, g.su
        (array_agg(g.at ORDER BY g.at, g.id))[1]::timestamptz AS oldest_at,
        (array_agg(g.id ORDER BY g.at, g.id))[1]::bigint AS oldest_id,
        max(g.scanned)::bigint AS scanned,
-       bool_or(g.placed_in IS NULL)::bool AS placed_unknown,
+       bool_or(g.placed_in IS NULL OR cardinality(g.placed_in) = 0)::bool AS placed_unknown,
        coalesce(p.ids, '{}'::uuid[])::uuid[] AS placed_ids
 FROM grouped g
 LEFT JOIN placed p ON p.grp = g.grp
@@ -165,7 +165,7 @@ FROM (
 -- group, whether any of its rows has no recorded placement, and the union of
 -- the recorded placements, so the reader's scope can decide who is shown.
 SELECT l.cluster, l.environment, l.subject, l.at,
-       coalesce((SELECT bool_or(d2.placed_in IS NULL) FROM admission_decisions d2
+       coalesce((SELECT bool_or(d2.placed_in IS NULL OR cardinality(d2.placed_in) = 0) FROM admission_decisions d2
                  WHERE d2.digest = sqlc.arg('digest')::text
         AND coalesce(d2.cluster, '') = coalesce(l.cluster, '')
         AND d2.environment = l.environment
