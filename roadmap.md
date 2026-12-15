@@ -845,7 +845,7 @@ publish is scanned, and promotion is refused above a severity.
 | 18, Dec 8 (closed early) | M15 Xet upload ✅ | SIN-136; 143 follow-up | v1.11.0 ✅ |
 | 19, Dec 10–27 | M13 high availability ✅ | SIN-71, 133, 134, 113 (UI for replicas); SIN-148 split out | v1.12.0 |
 | 20, Dec 11–15 (closed early) | M14 admission webhook ✅ | SIN-40, 148, 110 | v1.13.0 ✅ |
-| 21, Dec 21–27 | Release hardening | SIN-146, 145, 147, 143, 58 | v1.14.0 |
+| 21, Dec 21–27 | Release hardening | SIN-146, 145, 147, 156, 143, 58 | v1.14.0 |
 | 22, Dec 28–Jan 3 | UI views | SIN-102, 101, 104, 95 | v1.15.0 |
 | 23, Jan 4–10 | Install story | SIN-150, 151, 152, 153, 154, 155, 138 | v1.16.0 |
 
@@ -910,7 +910,8 @@ explained from the UI. Sprint 21 hardens Sindri's own releases: a registry that 
 supply-chain security signs and attests what it ships (SIN-146, with a Windows client
 build), and SIN-145 shows how to drive Sindri from CI and ArgoCD. SIN-147 is the CRD
 decision only, written beside that guide, and SIN-58 runs on Windows once SIN-146 builds
-there; SIN-143 is filler. Sprint 22 takes four views from the UI epic that answer the first
+there; SIN-143 is filler. SIN-156, a client certificate for the admission webhook's
+caller, joined it on Dec 15. Sprint 22 takes four views from the UI epic that answer the first
 questions people bring: home (SIN-102), search (SIN-101), environments (SIN-104), and the
 lifecycle timeline with what blocks the next stage (SIN-95).
 
@@ -1836,9 +1837,10 @@ v1.13.0 was released on Dec 15.
 Left out of SIN-110 at planning: a red "verification failed" state, because failures are not
 stored; a browsable SBOM component list; and claimed against verified provenance.
 
-Known limits, without tickets: the webhook does not authenticate its caller (an optional
-`admission.tls.clientCAFile` would), placement is recorded up to about a second after the
-answer, and the digest filter's response time hints at how often a digest was asked about.
+Known limits: the webhook does not authenticate its caller, which an optional
+`admission.tls.clientCAFile` adds in Sprint 21 (SIN-156). Without tickets: placement is
+recorded up to about a second after the answer, and the digest filter's response time hints
+at how often a digest was asked about.
 
 **Gate.** `scripts/admission-gate.sh` (`make admission-gate`) on kind: an unapproved image is
 refused, the same image is admitted after promotion and runs pinned to its digest, and a new
