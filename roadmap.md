@@ -844,9 +844,10 @@ publish is scanned, and promotion is refused above a severity.
 | 17, Dec 3–6 (closed early) | M15 Hugging Face ✅ | SIN-129, 47, 130, 131, 132, 111, 137; 139, 142 | v1.10.0, v1.10.1 ✅ |
 | 18, Dec 8 (closed early) | M15 Xet upload ✅ | SIN-136; 143 follow-up | v1.11.0 ✅ |
 | 19, Dec 10–27 | M13 high availability ✅ | SIN-71, 133, 134, 113 (UI for replicas); SIN-148 split out | v1.12.0 |
-| 20, Dec 11–20 | M14 admission webhook | SIN-40, 148, 110 | v1.13.0 |
-| 21, Dec 21–27 | Release hardening | SIN-146, 145, 147, 143, 58 | v1.14.0 |
+| 20, Dec 11–15 (closed early) | M14 admission webhook ✅ | SIN-40, 148, 110 | v1.13.0 ✅ |
+| 21, Dec 21–27 | Release hardening | SIN-146, 145, 147, 156, 143, 58 | v1.14.0 |
 | 22, Dec 28–Jan 3 | UI views | SIN-102, 101, 104, 95 | v1.15.0 |
+| 23, Jan 4–10 | Install story | SIN-150, 151, 152, 153, 154, 155, 138 | v1.16.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
 week. Sprint 7 closed early on Nov 6, so Sprint 8 started on Nov 9 and Sprints 9 and 10
@@ -909,9 +910,20 @@ explained from the UI. Sprint 21 hardens Sindri's own releases: a registry that 
 supply-chain security signs and attests what it ships (SIN-146, with a Windows client
 build), and SIN-145 shows how to drive Sindri from CI and ArgoCD. SIN-147 is the CRD
 decision only, written beside that guide, and SIN-58 runs on Windows once SIN-146 builds
-there; SIN-143 is filler. Sprint 22 takes four views from the UI epic that answer the first
+there; SIN-143 is filler. SIN-156, a client certificate for the admission webhook's
+caller, joined it on Dec 15. Sprint 22 takes four views from the UI epic that answer the first
 questions people bring: home (SIN-102), search (SIN-101), environments (SIN-104), and the
 lifecycle timeline with what blocks the next stage (SIN-95).
+
+Sprint 20 closed early on Dec 15, with v1.13.0 released the same day, recorded under
+[v1.13.0 — Admission webhook](#v1130--admission-webhook-) below.
+
+Sprint 23 was added on 2026-12-14 from an outside installer's feedback on the v1.12.0
+quickstart (GitHub issue #134). The quickstart moves its configuration into files beside
+`compose.yaml` (SIN-150), pins the image to its release (SIN-151), ships lifecycle stages
+(SIN-152), shows an image going from denied to approved (SIN-153), and runs on a port
+other than 8080 (SIN-155). An `unknown_environment` decision says what to do about it
+(SIN-154), and the README gains the grid of supported protocols and tools (SIN-138).
 
 Not scheduled: SIN-118, an optional `format: slack` on a webhook so a notification can post
 straight to a Slack incoming webhook, waits for what adopters ask for in that window; it
@@ -1798,11 +1810,41 @@ early, closed on Dec 10); this record landed with the last. v1.12.0 was released
   `scripts/ha-gate.sh` fetches the System page and an asset on every pod.
 
 SIN-113's second half, the admission decisions view, is SIN-148, "UI for admission decisions
-(M14)": unscheduled, and it follows SIN-40.
+(M14)", shipped in v1.13.0.
 
 **Gate.** `scripts/ha-gate.sh` (`make ha-gate`): a chunked push through the Ingress across
 three API pods, a push that outlives a rolling restart, and a worker-only pod draining the
 queue.
+
+### v1.13.0 — Admission webhook ✅
+
+**Goal.** M14's second half: a cluster refuses an image that is not approved for its
+environment, and the UI explains why. Four PRs in Sprint 20 (Dec 11–15, closed early).
+v1.13.0 was released on Dec 15.
+
+- #132, SIN-110: the artifact page lists referrers, summarises evidence, and shows a hosted
+  OCI artifact as verified, present but not verified, or unsigned.
+- #133, SIN-148 first half: every `GET /api/v1/decisions` answer is recorded with its caller,
+  off the decision path, and pruned by `worker.retention.decisions` (ADR 40).
+- #137, SIN-40: `sindri admission`, a new mode of the same binary, pins tags to digests and
+  refuses what Sindri has not approved for the namespace's environment. It fails closed. The
+  chart deploys it with `admission.enabled`; see
+  [docs/kubernetes-admission.md](docs/kubernetes-admission.md).
+- #138, SIN-148 second half: `/ui/decisions`, and "Deployments" on the artifact page. A
+  reader sees a decision's caller only when they can read every repository that places the
+  digest now and every one that placed it when the decision was recorded.
+
+Left out of SIN-110 at planning: a red "verification failed" state, because failures are not
+stored; a browsable SBOM component list; and claimed against verified provenance.
+
+Known limits: the webhook does not authenticate its caller, which an optional
+`admission.tls.clientCAFile` adds in Sprint 21 (SIN-156). Without tickets: placement is
+recorded up to about a second after the answer, and the digest filter's response time hints
+at how often a digest was asked about.
+
+**Gate.** `scripts/admission-gate.sh` (`make admission-gate`) on kind: an unapproved image is
+refused, the same image is admitted after promotion and runs pinned to its digest, and a new
+pod is refused while Sindri is down. The Decisions page shows both answers.
 
 ---
 
@@ -1829,7 +1871,7 @@ downloads and LFS upload (with `HF_HUB_DISABLE_XET=1`), and Xet upload, about th
 of work, shipped as v1.11.0 in Sprint 18 (planned for Dec 8–28, closed early on Dec 8,
 SIN-136), before
 high availability, which moves to Sprint 19 (Dec 10–27, started early) as v1.12.0. Signature verification (SIN-42), M14's first half, shipped in v1.9.0, and the
-admission webhook (SIN-40) follows M13, and its UI view is SIN-148.
+admission webhook (SIN-40) with its UI view (SIN-148) followed M13 in v1.13.0.
 
 **M15, Hugging Face as the fourth protocol.** Shipped in v1.10.0, with Xet upload in v1.11.0 (SIN-136); the epic SIN-127 is closed. Committed on 2026-11-16: the Hub download
 protocol for models and datasets behind `HF_ENDPOINT`, hosted, proxy, and virtual, proxying
@@ -1849,7 +1891,7 @@ deployments are gated on a single-replica registry is the scaling story a platfo
 fears. Gate: a chunked `docker push` through a load balancer across three replicas, and a
 worker-only pod draining the queue.
 
-**M14, trust enforced end to end.** Signature verification for cosign and Sigstore, then
+**M14, trust enforced end to end ✅.** Completed in v1.13.0 on 2026-12-15 (see its record above). Signature verification for cosign and Sigstore, then
 the Kubernetes admission webhook calling the decision endpoint. The first half shipped in
 v1.9.0: a `signature: {identities, keys}` gate verifies the signature (ADR 36). The webhook is the clearest
 demonstration of the thesis: a deployment refused because exactly that digest is not
@@ -1901,7 +1943,7 @@ shared look, UX, and size targets, and each ticket gets a milestone when it is p
   (SIN-107), resolution explainer (SIN-108), compare (SIN-109).
 - **With a milestone above:** referrers and signature state with SIN-37 and M14 (SIN-110),
   protocol presenters before M15 (SIN-111), webhook deliveries with notifications in
-  Sprint 14 (SIN-112), replicas with M13 (SIN-113, shipped in v1.12.0) and admission decisions with M14 (SIN-148, which follows SIN-40),
+  Sprint 14 (SIN-112), replicas with M13 (SIN-113, shipped in v1.12.0) and admission decisions with M14 (SIN-148, shipped in v1.13.0 with SIN-110),
   printable report and waivers when those are scheduled (SIN-114, ADR 33).
 - **One decision, after M12:** whether the browser may ever promote, revoke, or re-scan
   (SIN-115). Until that ADR exists, the gap below stands.
