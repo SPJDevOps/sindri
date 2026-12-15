@@ -74,8 +74,8 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"oci package of 2,000 tags, a later page", "admin", pkg(info.HostedOCI, info.HugeTagImage) + "&cursor=v1.1000", 6},
 		{"pypi package", "admin", pkg(info.PyPIRepo, info.PyPIPackage), 6},
 		{"npm package", "admin", pkg(info.NPMRepo, info.NPMPackage), 8},
-		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 25},
-		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 19},
+		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 27},
+		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20},
 		{"npm artifact", "admin", artifact(info.NPMRepo, info.NPMPackage, info.NPMDigest), 21},
 		// A caller who is not an administrator goes through the readability
 		// filters, which an administrator skips: alice reads every seeded
@@ -87,9 +87,11 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"virtual repository, filtered", "alice", "/ui/r/" + info.VirtualOCI, 4},
 		{"oci package, filtered", "alice", pkg(info.HostedOCI, info.OCIImage), 6},
 		{"oci package of 2,000 tags, as alice", "alice", pkg(info.HostedOCI, info.HugeTagImage), 6},
-		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 24},
-		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 24},
+		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 27},
+		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 27},
 		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20},
+		{"decisions", "admin", "/ui/decisions", 4},
+		{"decisions, as a reader", "alice", "/ui/decisions", 6},
 		{"system", "admin", "/ui/system", 3},
 		{"notifications", "admin", "/ui/system/notifications", 3},
 	}
@@ -206,5 +208,33 @@ func TestScale_SeededScansAreOnesTheGateAccepts(t *testing.T) {
 	}
 	if scans == 0 || refused != 0 {
 		t.Errorf("%d seeded Sindri scans, %d of them ones the gate refuses", scans, refused)
+	}
+}
+
+// The decisions rows measure a page over a populated log only if the seed
+// wrote one.
+func TestScale_SeededDecisionsExist(t *testing.T) {
+	e, _, info := seededEnv(t)
+	var n int
+	if err := e.pool.QueryRow(t.Context(), `SELECT count(*) FROM admission_decisions`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != info.Decisions || n < 70000 {
+		t.Errorf("admission_decisions holds %d rows, seed reports %d, want at least 70000", n, info.Decisions)
+	}
+	// The artifact pages measure the Deployments section only over a history.
+	var hot, clusters int
+	if err := e.pool.QueryRow(t.Context(), `SELECT count(*), count(DISTINCT cluster) FROM admission_decisions
+		WHERE digest = $1 AND placed_in IS NOT NULL AND cardinality(placed_in) > 0`, info.OCIDigest).Scan(&hot, &clusters); err != nil {
+		t.Fatal(err)
+	}
+	if hot < 20000 || clusters < 3 {
+		t.Errorf("the seeded OCI artifact has %d placed decisions from %d clusters, want at least 20000 from 3", hot, clusters)
+	}
+	if r := e.get("admin", "/ui/r/"+info.HostedOCI+"/-/artifact?"+url.Values{"digest": {info.OCIDigest}, "image": {info.OCIImage}}.Encode()); !strings.Contains(r.body, "cluster-0") {
+		t.Error("the seeded OCI artifact page does not list its clusters under Deployments")
+	}
+	if r := e.get("alice", "/ui/decisions"); !strings.Contains(r.body, "<tr") {
+		t.Error("alice's decisions page lists no rows over the seeded log")
 	}
 }

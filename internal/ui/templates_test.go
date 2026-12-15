@@ -361,6 +361,19 @@ func TestTemplates_Golden(t *testing.T) {
 			Document: "{\n  \"schemaVersion\": 2\n}",
 			Use:      panelFor("Pull", "/ui/r/team/app/-/artifact", pullIn, PullCommands(pullIn), nil),
 			Manage:   manage, TokenDocs: "https://docs.example.test/sindri/quickstart.html"}},
+		"artifact-deployments": {"artifact", artifactPage{chrome: base, Repo: "team/app", RepoHref: "/ui/r/team/app",
+			Name:   "web:2.0",
+			Digest: digest, Size: 480, MediaType: "application/vnd.oci.image.manifest.v1+json", Kind: "oci-manifest",
+			HasIdentity: true, Owners: []string{"repository:team/app"}, CreatedAt: long,
+			Deployments: &deploymentsPanel{
+				Admitted: []admittedLine{
+					{Environment: "prod", Where: "kind-a", LastAt: long},
+					{Environment: "prod", Where: "a cluster", LastAt: long},
+					{Environment: "staging", Subject: "CI", LastAt: long},
+				},
+				Refused:     []refusedLine{{Environment: "prod", Count: 4, Message: "sindri: sha256:abc is not approved for prod"}, {Environment: "dev", Count: 1, Message: "sindri: sha256:abc is not approved for dev"}},
+				HistoryHref: "/ui/decisions?digest=" + digest,
+			}}},
 		"artifact-signature-present": {"artifact", artifactPage{chrome: base, Repo: "team/app", RepoHref: "/ui/r/team/app",
 			Name:    "web:2.0",
 			Verdict: &verdictView{Stage: "dev", Signature: signatureView{State: signaturePresent}},
@@ -439,6 +452,17 @@ func TestTemplates_Golden(t *testing.T) {
 					Status: "502", Attempts: 1, At: long, NextRetry: long.Add(time.Minute), Error: "receiver chat answered 502"},
 			}}},
 		"deliveries-empty": {"deliveries", deliveriesPage{chrome: adminBase, Limit: 100}},
+		"decisions": {"decisions", decisionsPage{chrome: base, DocsAdmission: "https://docs.example.test/sindri/kubernetes-admission.html",
+			DecisionFilters: []stateFilter{{"all", "/ui/decisions", true}, {"denied", "/ui/decisions?decision=denied", false}, {"approved", "/ui/decisions?decision=approved", false}},
+			EnvFilters:      []stateFilter{{"all", "/ui/decisions", true}, {"dev", "/ui/decisions?env=dev", false}, {"prod", "/ui/decisions?env=prod", false}},
+			Rows: []decisionRow{
+				{At: long, Caller: "kind-a / shop / checkout", Digest: digest, Href: "/ui/r/team/app/-/artifact?digest=" + digest, Environment: "prod", Answer: digest + " is approved for prod", Count: 1},
+				{At: long, Caller: "ci-bot", Digest: digest, Href: "/ui/r/team/app/-/artifact?digest=" + digest, Environment: "dev", Answer: digest + " is approved for dev", Count: 1},
+				{At: long, Caller: "kind-a / shop / cart", Digest: digest, Href: "/ui/r/team/app/-/artifact?digest=" + digest, Environment: "prod", Denied: true, Answer: digest + " is not approved for prod", Count: 12},
+				{At: long, Caller: "kind-b", Digest: digest[:7] + strings.Repeat("a", 64), Environment: "prod", Denied: true, Answer: "refused", Count: 1},
+			}, More: "/ui/decisions?before=1584198566000000000.42"}},
+		"decisions-empty": {"decisions", decisionsPage{chrome: base, DocsAdmission: "https://docs.example.test/sindri/kubernetes-admission.html",
+			DecisionFilters: []stateFilter{{"all", "/ui/decisions", true}}, EnvFilters: []stateFilter{{"all", "/ui/decisions", true}}}},
 	}
 
 	for name, tc := range cases {

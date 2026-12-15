@@ -214,6 +214,26 @@ at all, the API server refuses pods in governed namespaces. That is the point of
 and it is why the chart runs two pods with a PodDisruptionBudget and spreads them across
 nodes. Keep the release's namespace unlabelled, so you can always repair it.
 
+## See decisions in the UI
+
+Every answer the decision endpoint gives, to the webhook or to CI, is recorded. The
+Decisions page (`/ui/decisions`) lists them newest first, with filters for the decision,
+the environment and the digest. A run of identical answers collapses into one row with a
+count (for example `x12`), and "Load more" fetches older rows. A refusal is red and reads as
+the same sentence the cluster's event carries.
+
+The artifact page has a Deployments section. It lists each cluster whose latest answer
+approved the digest ("admitted to prod-eu for prod, last asked ..."), the refusals counted
+today with their sentence, and a link to every decision about that digest.
+
+A reader sees a decision only when its digest is placed in a repository they may read;
+administrators see every row. The caller (subject, cluster, namespace, workload) is shown
+only to a reader who may read every repository that places the digest now and every one that
+placed it when the decision was made, because a shared base image sits in several teams'
+repositories and one team must not learn another's cluster or workload names. Everyone else
+sees "a cluster" or "CI". Rows recorded before migration 00031 always hide their caller from
+non-administrators. Rows are kept for `worker.retention.decisions` (30 days by default).
+
 ## Harden it
 
 The webhook's TLS listener does not ask its caller for a certificate. Anyone in the cluster

@@ -760,6 +760,7 @@ func TestUI_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 		adminOnly bool // everyone but an administrator, and nobody signed in, gets 404
 	}{
 		"/":                     {path: "/ui/"},
+		"/decisions":            {path: "/ui/decisions"},
 		"/r/*":                  {path: "/ui/r/team-b/-/artifact?digest=" + d.String(), forbidden: true},
 		"/static/{version}/*":   {path: "/ui/static/" + web.Version + "/sindri.css"},
 		"/system":               {path: "/ui/system", adminOnly: true},

@@ -1,0 +1,34 @@
+{{define "content"}}
+<h1 class="page-title">Decisions</h1>
+<p class="lead">What a cluster or CI was told when it asked whether an image may run. Newest first; identical answers in a row are one line.{{if .Digest}} Showing <span class="mono">{{short .Digest}}</span>. <a href="{{.Clear}}">all digests</a>{{end}}</p>
+
+<div class="filters" role="group" aria-label="Filter by answer">{{range .DecisionFilters}}{{if .Active}}<span class="filter active" aria-current="true">{{.Label}}</span>{{else}}<a class="filter" href="{{.Href}}">{{.Label}}</a>{{end}}{{end}}</div>
+<div class="filters" role="group" aria-label="Filter by environment">{{range .EnvFilters}}{{if .Active}}<span class="filter active" aria-current="true">{{.Label}}</span>{{else}}<a class="filter" href="{{.Href}}">{{.Label}}</a>{{end}}{{end}}</div>
+
+<section class="section">
+  {{if or .Rows .Cursor}}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Decisions">
+  <table><caption class="sr-only">Decisions</caption>
+    <thead><tr><th scope="col">When</th><th scope="col">Caller</th><th scope="col">Digest</th><th scope="col">Environment</th><th scope="col">Answer</th></tr></thead>
+    <tbody id="decisions">
+    {{template "decision-rows" .}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <div class="rows"><div class="row empty">{{if .Filtered}}No decisions match this filter.{{else}}No decisions recorded yet. They appear when a cluster or CI asks <code>GET /api/v1/decisions</code>.{{if .DocsAdmission}} <a href="{{.DocsAdmission}}" rel="noreferrer noopener">Kubernetes admission guide</a>{{end}}{{end}}</div></div>
+  {{end}}
+</section>
+{{end}}
+
+{{define "decision-rows"}}{{range .Rows}}
+    <tr{{if .Denied}} class="denied"{{end}}>
+      <td>{{ago .At}}</td>
+      <td class="mono">{{.Caller}}</td>
+      <td class="mono">{{if .Href}}<a href="{{.Href}}" title="{{.Digest}}">{{short .Digest}}</a>{{else}}<span title="{{.Digest}}">{{short .Digest}}</span>{{end}}<button class="copy" type="button" data-copy="{{.Digest}}" aria-label="Copy digest">Copy</button></td>
+      <td class="mono">{{.Environment}}</td>
+      <td>{{if .Denied}}<span class="dot bad" aria-hidden="true"></span>{{else}}<span class="dot ok" aria-hidden="true"></span>{{end}}{{.Answer}}{{if gt .Count 1}} <span class="count" title="{{.Count}} identical answers in a row">×{{.Count}}</span>{{end}}</td>
+    </tr>
+{{end}}{{if .More}}
+    <tr><td class="more-row" colspan="5"><div class="more"><button type="button" data-more="decisions" hx-get="{{.More}}" hx-target="closest tr" hx-swap="outerHTML">Load more</button></div></td></tr>
+{{end}}{{end}}

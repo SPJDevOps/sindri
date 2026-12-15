@@ -413,6 +413,31 @@ func TestDecisions_RejectsMalformedContext(t *testing.T) {
 	}
 }
 
+func TestDecisions_RejectsMalformedEnvironment(t *testing.T) {
+	env := newIdentityEnv(t)
+	d := "sha256:" + strings.Repeat("0", 64)
+	for name, tc := range map[string]struct {
+		environment string
+		want        int
+	}{
+		"WithSpace":    {"a%20b", http.StatusBadRequest},
+		"WithHTML":     {"%3Cb%3Ex%3C/b%3E", http.StatusBadRequest},
+		"TooLong":      {strings.Repeat("a", 254), http.StatusBadRequest},
+		"StageNameOK":  {"prod-eu_1.a", http.StatusOK},
+		"LongestStage": {strings.Repeat("a", 63), http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := env.do(t, http.MethodGet, "/api/v1/decisions?digest="+d+"&environment="+tc.environment, "")
+			if res.StatusCode != tc.want {
+				t.Fatalf("%d %s, want %d", res.StatusCode, res.Body, tc.want)
+			}
+			if tc.want == http.StatusBadRequest && !strings.Contains(res.Body, "INVALID_ARGUMENT") {
+				t.Fatalf("body %s, want INVALID_ARGUMENT", res.Body)
+			}
+		})
+	}
+}
+
 // TestDecisions_UsesIndex: the decision query is on the hot path of every
 // deployment, so it must be answerable from lifecycle_events_current_idx.
 // Sequential scans are disabled so a tiny test table cannot hide a plan that
@@ -550,7 +575,7 @@ func newIdentityEnv(t *testing.T) *identityEnv {
 	resolver := resolve.New(reg, remote.New(remote.Options{Registry: reg}))
 
 	lifecycleSvc := lifecycle.New(database)
-	decisionLog := lifecycle.NewDecisionLog(t.Context(), lifecycle.NewDecisionSink(database), lifecycle.DecisionLogOptions{
+	decisionLog := lifecycle.NewDecisionLog(t.Context(), lifecycle.NewDecisionSink(database, nil), lifecycle.DecisionLogOptions{
 		FlushEvery: 20 * time.Millisecond,
 	})
 	lifecycleSvc.SetDecisionRecorder(decisionLog)

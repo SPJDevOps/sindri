@@ -539,6 +539,8 @@ code.command { display: inline-block; margin-top: var(--space-1); overflow-wrap:
 
 /* Numeric columns align right; a proxy's row keeps the upstream accent. */
 th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.denied td:first-child { box-shadow: inset 2px 0 0 var(--revoked); }
+.count { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 tr.upstream td:first-child { box-shadow: inset 2px 0 0 var(--upstream); }
 
 /* Package rows: columns drop in a fixed order as the screen narrows, size

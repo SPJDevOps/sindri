@@ -9,8 +9,148 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const admissionDecisionSummaryAdmitted = `-- name: AdmissionDecisionSummaryAdmitted :many
+WITH w AS (
+    SELECT d.cluster, d.environment, d.subject, d.decision, d.placed_in, d.at, d.id
+    FROM admission_decisions d
+    WHERE d.digest = $1::text
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT 5000
+)
+SELECT coalesce((array_agg(w.cluster ORDER BY w.at DESC, w.id DESC))[1], '')::text AS cluster,
+       ((array_agg(w.cluster ORDER BY w.at DESC, w.id DESC))[1] IS NOT NULL)::bool AS has_cluster,
+       w.environment::text AS environment,
+       (array_agg(w.subject ORDER BY w.at DESC, w.id DESC))[1]::text AS subject,
+       max(w.at)::timestamptz AS at,
+       bool_or(w.placed_in IS NULL OR cardinality(w.placed_in) = 0)::bool AS placed_unknown,
+       coalesce(array_agg(DISTINCT u) FILTER (WHERE u IS NOT NULL), '{}')::uuid[] AS placed_ids
+FROM w
+LEFT JOIN LATERAL unnest(w.placed_in) AS u ON true
+GROUP BY coalesce(w.cluster, ''), w.environment,
+         CASE WHEN w.cluster IS NULL THEN w.subject END
+HAVING (array_agg(w.decision ORDER BY w.at DESC, w.id DESC))[1] = 'approved'
+ORDER BY max(w.at) DESC, w.environment,
+         (array_agg(w.cluster ORDER BY w.at DESC, w.id DESC))[1] NULLS LAST,
+         (array_agg(w.subject ORDER BY w.at DESC, w.id DESC))[1]
+`
+
+type AdmissionDecisionSummaryAdmittedRow struct {
+	Cluster       string      `json:"cluster"`
+	HasCluster    bool        `json:"has_cluster"`
+	Environment   string      `json:"environment"`
+	Subject       string      `json:"subject"`
+	At            time.Time   `json:"at"`
+	PlacedUnknown bool        `json:"placed_unknown"`
+	PlacedIds     []uuid.UUID `json:"placed_ids"`
+}
+
+// The latest answer per caller group (cluster, or subject when the caller
+// named no cluster) and environment, kept when it is an approval. With each
+// group, whether any of its rows has no recorded placement, and the union of
+// the recorded placements, so the reader's scope can decide who is shown.
+//
+// One grouped pass over the digest's newest 5000 decisions, served by the
+// (digest, at DESC) index. A busy digest (a DaemonSet base image asked on
+// every pod create) has millions of rows, so the page may not read them all.
+// The cost: a caller group absent from the digest's last 5000 decisions drops
+// out of "admitted to", and the hiding rule is computed over that window.
+func (q *Queries) AdmissionDecisionSummaryAdmitted(ctx context.Context, digest string) ([]AdmissionDecisionSummaryAdmittedRow, error) {
+	rows, err := q.db.Query(ctx, admissionDecisionSummaryAdmitted, digest)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AdmissionDecisionSummaryAdmittedRow{}
+	for rows.Next() {
+		var i AdmissionDecisionSummaryAdmittedRow
+		if err := rows.Scan(
+			&i.Cluster,
+			&i.HasCluster,
+			&i.Environment,
+			&i.Subject,
+			&i.At,
+			&i.PlacedUnknown,
+			&i.PlacedIds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const admissionDecisionSummaryRefused = `-- name: AdmissionDecisionSummaryRefused :many
+WITH w AS (
+    SELECT d.environment, d.reason, d.decision, d.at, d.id
+    FROM admission_decisions d
+    WHERE d.digest = $2::text
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT 5000
+)
+SELECT coalesce(CASE WHEN w.reason = 'unknown_environment' THEN NULL ELSE w.environment END, '')::text AS environment,
+       (w.reason = 'unknown_environment')::bool AS collapsed,
+       w.reason, count(*)::bigint AS n, max(w.at)::timestamptz AS last_at
+FROM w
+WHERE w.decision = 'denied'
+  AND w.at >= $1::timestamptz
+GROUP BY CASE WHEN w.reason = 'unknown_environment' THEN NULL ELSE w.environment END, w.reason
+ORDER BY max(w.at) DESC, 1, w.reason
+LIMIT 20
+`
+
+type AdmissionDecisionSummaryRefusedParams struct {
+	Since  time.Time `json:"since"`
+	Digest string    `json:"digest"`
+}
+
+type AdmissionDecisionSummaryRefusedRow struct {
+	Environment string    `json:"environment"`
+	Collapsed   bool      `json:"collapsed"`
+	Reason      string    `json:"reason"`
+	N           int64     `json:"n"`
+	LastAt      time.Time `json:"last_at"`
+}
+
+// Today's denials of a digest grouped by environment and reason, read like the
+// admitted query: from the digest's newest 5000 decisions only, so a flooded
+// digest costs a bounded read.
+//
+// Every unknown_environment denial collapses into one group whose environment
+// is empty and `collapsed` is set. That environment is whatever string a caller typed, so it is never
+// shown to another reader and never multiplies the page: thousands of distinct
+// strings are one row. The result is capped at 20 groups.
+func (q *Queries) AdmissionDecisionSummaryRefused(ctx context.Context, arg AdmissionDecisionSummaryRefusedParams) ([]AdmissionDecisionSummaryRefusedRow, error) {
+	rows, err := q.db.Query(ctx, admissionDecisionSummaryRefused, arg.Since, arg.Digest)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AdmissionDecisionSummaryRefusedRow{}
+	for rows.Next() {
+		var i AdmissionDecisionSummaryRefusedRow
+		if err := rows.Scan(
+			&i.Environment,
+			&i.Collapsed,
+			&i.Reason,
+			&i.N,
+			&i.LastAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const deleteAdmissionDecisionsBefore = `-- name: DeleteAdmissionDecisionsBefore :execrows
 DELETE FROM admission_decisions
@@ -37,6 +177,72 @@ func (q *Queries) DeleteAdmissionDecisionsBefore(ctx context.Context, arg Delete
 	return result.RowsAffected(), nil
 }
 
+const firstPlacingRepositoryForDigests = `-- name: FirstPlacingRepositoryForDigests :many
+SELECT x.digest::text AS digest, min(x.name)::text AS repo_name
+FROM (
+    SELECT f.blob_digest AS digest, r.name, r.id
+    FROM files f
+    JOIN versions v ON v.id = f.version_id
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE f.blob_digest = ANY($1::text[])
+      AND f.upstream_gone_at IS NULL
+    UNION ALL
+    SELECT t.target_digest, r.name, r.id
+    FROM tags t
+    JOIN repositories r ON r.id = t.repo_id
+    WHERE t.target_digest = ANY($1::text[])
+    UNION ALL
+    SELECT rb.digest, r.name, r.id
+    FROM repository_blobs rb
+    JOIN repositories r ON r.id = rb.repo_id
+    WHERE rb.digest = ANY($1::text[])
+    UNION ALL
+    SELECT v.manifest_digest, r.name, r.id
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE v.manifest_digest = ANY($1::text[])
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+) x
+WHERE NOT $2::bool OR x.id = ANY($3::uuid[])
+GROUP BY x.digest
+`
+
+type FirstPlacingRepositoryForDigestsParams struct {
+	Digests []string    `json:"digests"`
+	Scoped  bool        `json:"scoped"`
+	RepoIds []uuid.UUID `json:"repo_ids"`
+}
+
+type FirstPlacingRepositoryForDigestsRow struct {
+	Digest   string `json:"digest"`
+	RepoName string `json:"repo_name"`
+}
+
+// For each digest, the first repository by name, among those @repo_ids names
+// when @scoped is set, that places it. A digest nothing places is absent.
+func (q *Queries) FirstPlacingRepositoryForDigests(ctx context.Context, arg FirstPlacingRepositoryForDigestsParams) ([]FirstPlacingRepositoryForDigestsRow, error) {
+	rows, err := q.db.Query(ctx, firstPlacingRepositoryForDigests, arg.Digests, arg.Scoped, arg.RepoIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FirstPlacingRepositoryForDigestsRow{}
+	for rows.Next() {
+		var i FirstPlacingRepositoryForDigestsRow
+		if err := rows.Scan(&i.Digest, &i.RepoName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 type InsertAdmissionDecisionsParams struct {
 	At          time.Time   `json:"at"`
 	Digest      string      `json:"digest"`
@@ -47,4 +253,230 @@ type InsertAdmissionDecisionsParams struct {
 	Cluster     pgtype.Text `json:"cluster"`
 	Namespace   pgtype.Text `json:"namespace"`
 	Workload    pgtype.Text `json:"workload"`
+	PlacedIn    []uuid.UUID `json:"placed_in"`
+}
+
+const listAdmissionDecisionRuns = `-- name: ListAdmissionDecisionRuns :many
+WITH scoped AS (
+    SELECT d.id, d.at, d.digest, d.environment, d.decision, d.reason, d.subject, d.cluster, d.namespace, d.workload, d.placed_in FROM admission_decisions d
+    WHERE ($2::text IS NULL OR d.digest = $2::text)
+      AND ($3::text IS NULL OR d.decision = $3::text)
+      AND ($4::text IS NULL OR d.environment = $4::text)
+      -- A scoped reader sees an unknown environment's name replaced by a label,
+      -- because the name is another caller's input. Filtering by that name must
+      -- not match those rows either, or a guessed name would be confirmed
+      -- (a filter oracle). Done here so ` + "`" + `more` + "`" + ` and the cursor stay consistent.
+      AND (NOT $5::bool OR $4::text IS NULL
+           OR d.reason <> 'unknown_environment')
+      AND ($6::timestamptz IS NULL
+           OR (d.at, d.id) < ($6::timestamptz, $7::bigint))
+      AND (NOT $5::bool OR EXISTS (
+            SELECT 1
+            FROM files f
+            JOIN versions v ON v.id = f.version_id
+            JOIN packages p ON p.id = v.package_id
+            WHERE p.repo_id = ANY($8::uuid[])
+              AND f.blob_digest = d.digest
+              AND f.upstream_gone_at IS NULL
+            UNION ALL
+            SELECT 1
+            FROM tags t
+            WHERE t.repo_id = ANY($8::uuid[])
+              AND t.target_digest = d.digest
+            UNION ALL
+            SELECT 1
+            FROM repository_blobs rb
+            WHERE rb.repo_id = ANY($8::uuid[])
+              AND rb.digest = d.digest
+            UNION ALL
+            SELECT 1
+            FROM versions v
+            JOIN packages p ON p.id = v.package_id
+            JOIN repositories r ON r.id = p.repo_id
+            WHERE p.repo_id = ANY($8::uuid[])
+              AND r.type = 'hosted'
+              AND r.protocol = 'huggingface'
+              AND v.manifest_digest = d.digest
+      ))
+    ORDER BY d.at DESC, d.id DESC
+    LIMIT $9::int
+), keyed AS (
+    SELECT s.id, s.at, s.digest, s.environment, s.decision, s.reason, s.subject, s.cluster, s.namespace, s.workload, s.placed_in,
+           jsonb_build_array(s.digest, s.environment, s.decision, s.reason, s.subject,
+                             s.cluster, s.namespace, s.workload) AS run_key,
+           count(*) OVER () AS scanned
+    FROM scoped s
+), marked AS (
+    SELECT k.id, k.at, k.digest, k.environment, k.decision, k.reason, k.subject, k.cluster, k.namespace, k.workload, k.placed_in, k.run_key, k.scanned,
+           CASE WHEN k.run_key IS NOT DISTINCT FROM
+                     lag(k.run_key) OVER (ORDER BY k.at DESC, k.id DESC)
+                THEN 0 ELSE 1 END AS brk
+    FROM keyed k
+), grouped AS (
+    SELECT m.id, m.at, m.digest, m.environment, m.decision, m.reason, m.subject, m.cluster, m.namespace, m.workload, m.placed_in, m.run_key, m.scanned, m.brk, sum(m.brk) OVER (ORDER BY m.at DESC, m.id DESC) AS grp FROM marked m
+), placed AS (
+    -- The union of the repositories recorded as placing the run's digest.
+    SELECT g.grp, array_agg(DISTINCT u) AS ids
+    FROM grouped g CROSS JOIN LATERAL unnest(g.placed_in) AS u
+    GROUP BY g.grp
+)
+SELECT g.grp::bigint AS grp, g.digest, g.environment, g.decision, g.reason, g.subject,
+       g.cluster, g.namespace, g.workload,
+       count(*)::bigint AS n, min(g.at)::timestamptz AS first_at, max(g.at)::timestamptz AS last_at,
+       (array_agg(g.at ORDER BY g.at, g.id))[1]::timestamptz AS oldest_at,
+       (array_agg(g.id ORDER BY g.at, g.id))[1]::bigint AS oldest_id,
+       max(g.scanned)::bigint AS scanned,
+       bool_or(g.placed_in IS NULL OR cardinality(g.placed_in) = 0)::bool AS placed_unknown,
+       coalesce(p.ids, '{}'::uuid[])::uuid[] AS placed_ids
+FROM grouped g
+LEFT JOIN placed p ON p.grp = g.grp
+GROUP BY g.grp, g.digest, g.environment, g.decision, g.reason, g.subject,
+         g.cluster, g.namespace, g.workload, p.ids
+ORDER BY g.grp
+LIMIT $1::int
+`
+
+type ListAdmissionDecisionRunsParams struct {
+	RunLimit    int32              `json:"run_limit"`
+	Digest      pgtype.Text        `json:"digest"`
+	Decision    pgtype.Text        `json:"decision"`
+	Environment pgtype.Text        `json:"environment"`
+	Scoped      bool               `json:"scoped"`
+	BeforeAt    pgtype.Timestamptz `json:"before_at"`
+	BeforeID    pgtype.Int8        `json:"before_id"`
+	RepoIds     []uuid.UUID        `json:"repo_ids"`
+	ScanLimit   int32              `json:"scan_limit"`
+}
+
+type ListAdmissionDecisionRunsRow struct {
+	Grp           int64       `json:"grp"`
+	Digest        string      `json:"digest"`
+	Environment   string      `json:"environment"`
+	Decision      string      `json:"decision"`
+	Reason        string      `json:"reason"`
+	Subject       string      `json:"subject"`
+	Cluster       pgtype.Text `json:"cluster"`
+	Namespace     pgtype.Text `json:"namespace"`
+	Workload      pgtype.Text `json:"workload"`
+	N             int64       `json:"n"`
+	FirstAt       time.Time   `json:"first_at"`
+	LastAt        time.Time   `json:"last_at"`
+	OldestAt      time.Time   `json:"oldest_at"`
+	OldestID      int64       `json:"oldest_id"`
+	Scanned       int64       `json:"scanned"`
+	PlacedUnknown bool        `json:"placed_unknown"`
+	PlacedIds     []uuid.UUID `json:"placed_ids"`
+}
+
+// Collapses consecutive identical decisions (same digest, environment, answer,
+// reason and caller) into runs, newest first. At most @scan_limit rows are
+// examined, and `scanned` says how many were, so the caller can tell a scan
+// that ran out from one that reached the end. When @scoped is set a row is
+// visible only when its digest is placed in a repository of @repo_ids, by the
+// same definition as CheckPlacement (invariant I2).
+func (q *Queries) ListAdmissionDecisionRuns(ctx context.Context, arg ListAdmissionDecisionRunsParams) ([]ListAdmissionDecisionRunsRow, error) {
+	rows, err := q.db.Query(ctx, listAdmissionDecisionRuns,
+		arg.RunLimit,
+		arg.Digest,
+		arg.Decision,
+		arg.Environment,
+		arg.Scoped,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.RepoIds,
+		arg.ScanLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAdmissionDecisionRunsRow{}
+	for rows.Next() {
+		var i ListAdmissionDecisionRunsRow
+		if err := rows.Scan(
+			&i.Grp,
+			&i.Digest,
+			&i.Environment,
+			&i.Decision,
+			&i.Reason,
+			&i.Subject,
+			&i.Cluster,
+			&i.Namespace,
+			&i.Workload,
+			&i.N,
+			&i.FirstAt,
+			&i.LastAt,
+			&i.OldestAt,
+			&i.OldestID,
+			&i.Scanned,
+			&i.PlacedUnknown,
+			&i.PlacedIds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const placingRepositoryIDsForDigests = `-- name: PlacingRepositoryIDsForDigests :many
+SELECT DISTINCT x.digest::text AS digest, x.id::text AS repo_id
+FROM (
+    SELECT f.blob_digest AS digest, r.id
+    FROM files f
+    JOIN versions v ON v.id = f.version_id
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE f.blob_digest = ANY($1::text[])
+      AND f.upstream_gone_at IS NULL
+    UNION ALL
+    SELECT t.target_digest, r.id
+    FROM tags t
+    JOIN repositories r ON r.id = t.repo_id
+    WHERE t.target_digest = ANY($1::text[])
+    UNION ALL
+    SELECT rb.digest, r.id
+    FROM repository_blobs rb
+    JOIN repositories r ON r.id = rb.repo_id
+    WHERE rb.digest = ANY($1::text[])
+    UNION ALL
+    SELECT v.manifest_digest, r.id
+    FROM versions v
+    JOIN packages p ON p.id = v.package_id
+    JOIN repositories r ON r.id = p.repo_id
+    WHERE v.manifest_digest = ANY($1::text[])
+      AND r.type = 'hosted'
+      AND r.protocol = 'huggingface'
+) x
+`
+
+type PlacingRepositoryIDsForDigestsRow struct {
+	Digest string `json:"digest"`
+	RepoID string `json:"repo_id"`
+}
+
+// Every repository, unscoped, that places each digest by the same four
+// branches as FirstPlacingRepositoryForDigests. It decides whether a reader
+// may see who asked about a digest: only when they read all of these.
+func (q *Queries) PlacingRepositoryIDsForDigests(ctx context.Context, digests []string) ([]PlacingRepositoryIDsForDigestsRow, error) {
+	rows, err := q.db.Query(ctx, placingRepositoryIDsForDigests, digests)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PlacingRepositoryIDsForDigestsRow{}
+	for rows.Next() {
+		var i PlacingRepositoryIDsForDigestsRow
+		if err := rows.Scan(&i.Digest, &i.RepoID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

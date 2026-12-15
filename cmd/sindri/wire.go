@@ -242,7 +242,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 		database.Close()
 		return nil, nil, fmt.Errorf("registering decision log metrics: %w", err)
 	}
-	decisionLog := lifecycle.NewDecisionLog(ctx, lifecycle.NewDecisionSink(database), lifecycle.DecisionLogOptions{
+	decisionLog := lifecycle.NewDecisionLog(ctx, lifecycle.NewDecisionSink(database, logger), lifecycle.DecisionLogOptions{
 		Logger: logger,
 		OnDrop: func(n int) { droppedDecisions.Add(float64(n)) },
 	})

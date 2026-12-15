@@ -60,7 +60,8 @@ The worker runs inside `serve` and does two different jobs, configured under
 `retention.uploadMaxIdle` and evicts stale proxy cache entries after
 `retention.proxyStaleAfter`. It also deletes recorded admission decisions (every answer
 of `GET /api/v1/decisions`, with the caller and the optional `cluster`, `namespace` and
-`workload` query parameters) after `retention.decisions`, 30 days by default. They are
+`workload` query parameters; the `environment` and those three are each at most 253
+characters of letters, digits, `-`, `_`, `.`, `:` or `/`, or the call is a 400) after `retention.decisions`, 30 days by default. They are
 written in batches and lost on a crash; `sindri_decision_records_dropped_total` counts
 the records lost to a full buffer or a failed write ([ADR 40](adr/0040-admission-decisions-are-recorded.md)).
 

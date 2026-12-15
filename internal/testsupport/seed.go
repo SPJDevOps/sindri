@@ -33,6 +33,7 @@ type SeedInfo struct {
 	Subjects     int
 	Evidence     int
 	Events       int
+	Decisions    int
 
 	// Repositories by type, for the OCI protocol.
 	HostedOCI  string
@@ -86,6 +87,14 @@ const (
 	seedSubjectEveryNth    = 4
 	seedRevokeEveryNth     = 7
 	seedRestrictedEveryNth = 5
+	seedDecisions          = 50000
+	seedDecisionMaxRun     = 20
+	// seedHotDecisions is the history of the OCI artifact the scale pages
+	// load: a base image asked about on every pod create, across
+	// seedHotClusters clusters and two environments. It is more than the
+	// artifact page reads (the newest 5000), as a busy digest's is.
+	seedHotDecisions = 20000
+	seedHotClusters  = 3
 )
 
 // seedProtocols lists, per protocol, how many proxy and virtual repositories
@@ -141,6 +150,9 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) (SeedInfo, error) {
 	if err := s.copyAll(ctx, tx); err != nil {
 		return SeedInfo{}, err
 	}
+	if err := recordSeedPlacements(ctx, tx); err != nil {
+		return SeedInfo{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return SeedInfo{}, fmt.Errorf("committing the seed: %w", err)
 	}
@@ -188,6 +200,7 @@ type seeder struct {
 	provenance [][]any
 	evidence   [][]any
 	events     [][]any
+	decisions  [][]any
 	stageRows  [][]any
 
 	blobSeen map[string]bool
@@ -326,6 +339,64 @@ func (s *seeder) generate() {
 	s.info.Subjects = len(s.subjects)
 	s.info.Evidence = len(s.evidence)
 	s.info.Events = len(s.events)
+	s.genDecisions()
+	s.info.Decisions = len(s.decisions)
+}
+
+// genDecisions writes the admission decision log: seedDecisions rows over the
+// seeded digests, newest first in time, in runs of 1 to seedDecisionMaxRun
+// identical answers (a webhook re-asking on every pod). About one run in five
+// is a denial, and half carry a cluster, namespace, and workload.
+func (s *seeder) genDecisions() {
+	if len(s.subjects) == 0 {
+		return
+	}
+	envs := make([]string, 0, len(s.stages))
+	for _, st := range s.stages {
+		envs = append(envs, st.name)
+	}
+	at := s.now
+	for run := 0; len(s.decisions) < seedDecisions; run++ {
+		digest := s.subjects[(run*7919)%len(s.subjects)][0].(string)
+		env := envs[run%len(envs)]
+		decision, reason := "approved", "approved"
+		if run%5 == 0 {
+			decision, reason = "denied", "not_approved"
+		}
+		subject := fmt.Sprintf("svc-%d", run%13)
+		var cluster, namespace, workload any
+		if run%2 == 0 {
+			cluster, namespace, workload = fmt.Sprintf("cluster-%d", run%4), fmt.Sprintf("ns-%d", run%9), fmt.Sprintf("deploy-%d", run%17)
+		}
+		for i := 0; i < 1+run%seedDecisionMaxRun && len(s.decisions) < seedDecisions; i++ {
+			at = at.Add(-time.Second)
+			s.decisions = append(s.decisions, []any{at, digest, env, decision, reason, subject, cluster, namespace, workload})
+		}
+	}
+	s.genHotDecisions(envs)
+}
+
+// genHotDecisions gives the seeded OCI artifact a realistic admission history:
+// seedHotDecisions rows from seedHotClusters clusters in two environments,
+// about one in ten denied, all within the last day. Each cluster and
+// environment ends on an approval, so the artifact page lists them as admitted.
+func (s *seeder) genHotDecisions(envs []string) {
+	if s.info.OCIDigest == "" || len(envs) == 0 {
+		return
+	}
+	if len(envs) > 2 {
+		envs = envs[:2]
+	}
+	for i := 0; i < seedHotDecisions; i++ {
+		decision, reason := "approved", "approved"
+		if i%10 == 9 {
+			decision, reason = "denied", "not_approved"
+		}
+		c := i % seedHotClusters
+		at := s.now.Add(-time.Duration(i+1) * time.Second)
+		s.decisions = append(s.decisions, []any{at, s.info.OCIDigest, envs[(i/seedHotClusters)%len(envs)], decision, reason,
+			fmt.Sprintf("svc-%d", c), fmt.Sprintf("cluster-%d", c), "kube-system", "node-agent"})
+	}
 }
 
 func (s *seeder) blob(digest string, size int64) {
@@ -554,6 +625,7 @@ func (s *seeder) copyAll(ctx context.Context, tx pgx.Tx) error {
 		{"provenance", []string{"digest", "source_type", "source_ref", "build_ref"}, s.provenance},
 		{"evidence", []string{"id", "subject_digest", "type", "media_type", "blob_digest", "metadata", "created_at", "created_by"}, s.evidence},
 		{"lifecycle_events", []string{"subject_digest", "repo_id", "stage_id", "action", "actor", "reason", "at"}, s.events},
+		{"admission_decisions", []string{"at", "digest", "environment", "decision", "reason", "subject", "cluster", "namespace", "workload"}, s.decisions},
 	}
 	for _, st := range steps {
 		if len(st.rows) == 0 {
@@ -562,6 +634,35 @@ func (s *seeder) copyAll(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{st.table}, st.cols, pgx.CopyFromRows(st.rows)); err != nil {
 			return fmt.Errorf("seeding %s: %w", st.table, err)
 		}
+	}
+	return nil
+}
+
+// recordSeedPlacements fills admission_decisions.placed_in the way the
+// recorder does: every repository that places the digest, by the four
+// placement branches. Without it a reader would see every seeded caller hidden.
+func recordSeedPlacements(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `
+		WITH digests AS (SELECT DISTINCT digest FROM admission_decisions),
+		plc AS (
+		    SELECT x.digest, array_agg(DISTINCT x.id) AS ids FROM (
+		        SELECT f.blob_digest AS digest, p.repo_id AS id
+		        FROM files f JOIN versions v ON v.id = f.version_id JOIN packages p ON p.id = v.package_id
+		        WHERE f.blob_digest IN (SELECT digest FROM digests) AND f.upstream_gone_at IS NULL
+		        UNION ALL
+		        SELECT t.target_digest, t.repo_id FROM tags t WHERE t.target_digest IN (SELECT digest FROM digests)
+		        UNION ALL
+		        SELECT rb.digest, rb.repo_id FROM repository_blobs rb WHERE rb.digest IN (SELECT digest FROM digests)
+		        UNION ALL
+		        SELECT v.manifest_digest, p.repo_id
+		        FROM versions v JOIN packages p ON p.id = v.package_id JOIN repositories r ON r.id = p.repo_id
+		        WHERE v.manifest_digest IN (SELECT digest FROM digests) AND r.type = 'hosted' AND r.protocol = 'huggingface'
+		    ) x GROUP BY x.digest
+		)
+		UPDATE admission_decisions d
+		SET placed_in = coalesce((SELECT ids FROM plc p WHERE p.digest = d.digest), '{}'::uuid[])`)
+	if err != nil {
+		return fmt.Errorf("recording where the seeded decisions' digests are placed: %w", err)
 	}
 	return nil
 }

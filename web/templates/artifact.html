@@ -60,8 +60,21 @@
   {{end}}
   </div>{{end}}
 </section>
-
-<section class="section" id="vulnerabilities">
+{{end}}
+{{with .Deployments}}<section class="section" id="deployments">
+  <h2 class="section-title">Deployments</h2>
+  <div class="rows">
+  {{range .Admitted}}
+    <div class="row"><span class="primary"><span class="dot ok" aria-hidden="true"></span>{{if .Where}}admitted to <strong>{{.Where}}</strong> for <strong>{{.Environment}}</strong>{{else}}approved for <strong>{{.Environment}}</strong> to <strong>{{.Subject}}</strong>{{end}}, last asked {{ago .LastAt}}</span></div>
+  {{end}}
+  {{range .Refused}}
+    <div class="row"><span class="primary"><span class="dot bad" aria-hidden="true"></span>refused {{.Count}} {{if eq .Count 1}}time{{else}}times{{end}} today for <strong>{{.Environment}}</strong>: {{.Message}}</span></div>
+  {{end}}
+  </div>
+  <p class="hint"><a href="{{.HistoryHref}}">All decisions about this digest</a></p>
+</section>
+{{end}}
+{{if .HasIdentity}}<section class="section" id="vulnerabilities">
   <h2 class="section-title">Vulnerabilities</h2>
   {{range .Vulns}}
   <div class="vuln-panel">
