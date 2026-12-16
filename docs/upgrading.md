@@ -390,7 +390,8 @@ differently:
   created was refused because that call failed. On Kubernetes 1.30 or later, each webhook
   pod now keeps answering for `shutdownDelaySeconds` (10 by default) while it is taken out of
   the Service. Nothing to configure; on Kubernetes 1.29 and earlier the chart cannot render
-  the delay.
+  the delay. The upgrade to 1.14 itself still stops the old pods without it, so a pod
+  created at that moment may be refused once more.
 - **Releases are signed and attested.** From 1.14.0, `checksums.txt`, both images, and
   the Helm chart carry a keyless Sigstore signature from the release workflow, and a build
   provenance attestation. Nothing changes for a running server. To check what you

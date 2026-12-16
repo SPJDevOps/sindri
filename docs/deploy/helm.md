@@ -217,8 +217,9 @@ when the Deployment rolls; a single pod that stops first has no other pod to han
 traffic to.
 
 The admission webhook stops the same way, with the same delay. It has no volume, so it
-drains on every storage setting, and a rollout of it (an upgrade, or `kubectl rollout
-restart`) does not make the API server fail a pod that is being created. Its grace period is
+drains on every storage setting. With the delay in place (Kubernetes 1.30 or later, and not
+set to 0), a rollout of it does not make the API server refuse a pod that is being
+created. Its grace period is
 never lower than `shutdownDelaySeconds` plus 20 seconds, even when you set
 `terminationGracePeriodSeconds` lower.
 

@@ -84,7 +84,7 @@ for tool in docker kind kubectl helm git go openssl jq curl; do
   command -v "${tool}" >/dev/null || fail "${tool} is required"
 done
 for port in "${FORWARD_PORT}" "${GIT_PORT}"; do
-  if curl -s -o /dev/null --max-time 2 "http://localhost:${port}/"; then
+  if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
     fail "something is listening on localhost:${port}; stop it, or move the port with SINDRI_GATE_FORWARD_PORT or SINDRI_GATE_GIT_PORT"
   fi
 done
@@ -295,8 +295,13 @@ read_access() { # NAME: the read groups of a repository, comma separated
 drop_repo() { # NAME: a change made behind Sindri's back, in its database
   kubectl -n deps exec deploy/postgres -- psql -q -U sindri -d sindri -c "DELETE FROM repositories WHERE name = '$1'" >/dev/null
 }
-no_repo() { ! has_repo "$1"; }
+no_repo() { # NAME: the list was read, and the repository is not in it
+  local list
+  list="$(api GET /repositories)" || return 1
+  jq -e --arg n "$1" '(.items | type == "array") and ([.items[].name] | index($n) == null)' <<<"${list}" >/dev/null
+}
 sindri_pod() { kubectl -n sindri get pods -l app.kubernetes.io/name=sindri -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null)] | sort_by(.metadata.creationTimestamp) | last | .metadata.uid'; }
+pod_changed() { local now; now="$(sindri_pod)" && [ "${now}" != null ] && [ "${now}" != "$1" ]; }
 
 echo "== 1. route 1: the short form in the chart's values"
 cp blocks/app "${WORK}/app.yaml"
@@ -318,7 +323,7 @@ mv "${WORK}/r.yaml" "${REPO}/sindri/repositories.yaml"
 push "route 1: add the notes repository"
 wait_synced "${COMMIT}"
 kubectl -n sindri rollout status deployment/sindri --timeout=180s >/dev/null
-retry 60 2 test "$(sindri_pod)" != "${before_pod}" || fail "route 1: the pod did not restart after the values changed"
+retry 60 2 pod_changed "${before_pod}" || fail "route 1: the pod did not restart after the values changed"
 forward
 retry 30 2 has_repo notes || fail "route 1: the new repository did not reach Sindri; have: $(repos)"
 echo "  a values change in git restarted the pod, and notes reached Sindri"
@@ -476,6 +481,10 @@ printf '%s\n' "${good_values}" > "${REPO}/sindri/repositories.yaml"
 push "route 1: remove the clash"
 # The sync stays Running, waiting for the Deployment to become healthy, and a
 # newer commit is not synced until it ends. Ending it is `argocd app terminate-op`.
+for _ in 1 2 3 4 5 6; do refresh; sleep 5; done
+app_json | jq -e --arg c "${COMMIT}" '.status.operationState.phase == "Running" and ((.status.operationState.operation.sync.revisions // []) | index($c) == null)' >/dev/null ||
+  fail "the sync of the clashing commit is not Running: $(app_json | jq -c '.status.operationState | {phase, message}')"
+echo "  the sync of the clash stays Running, and the fixing commit waits for it"
 argo patch application sindri --type merge -p '{"status":{"operationState":{"phase":"Terminating"}}}' >/dev/null
 wait_synced "${COMMIT}"
 kubectl -n sindri rollout status deployment/sindri --timeout=180s >/dev/null
@@ -484,10 +493,13 @@ echo "  removing the name restored the rollout"
 
 echo "  drift made on the server"
 SINDRI_SERVER="${SINDRI_SERVER}" SINDRI_TOKEN="${BOOTSTRAP_TOKEN}" sindri diff -f "${REPO}/sindri-apply/manifests" >/dev/null 2>&1 || fail "before the drift, diff reports a difference"
-drop_repo search/internal-npm
-no_repo search/internal-npm || fail "could not remove search/internal-npm behind Sindri's back"
+# Someone applies another copy of the manifests by hand.
+mkdir -p "${WORK}/byhand"
+sed 's/, team:platform\]/]/' "${REPO}/sindri-apply/manifests/search.yaml" > "${WORK}/byhand/search.yaml"
+SINDRI_SERVER="${SINDRI_SERVER}" SINDRI_TOKEN="${BOOTSTRAP_TOKEN}" sindri apply -f "${WORK}/byhand" >/dev/null || fail "the apply by hand failed"
+[ "$(read_access search/internal-npm)" = "team:search" ] || fail "the apply by hand changed nothing"
 out="$(SINDRI_SERVER="${SINDRI_SERVER}" SINDRI_TOKEN="${BOOTSTRAP_TOKEN}" sindri diff -f "${REPO}/sindri-apply/manifests" 2>"${WORK}/diff.err")" && fail "diff exited 0 although the server drifted"
-grep -q 'create     search/internal-npm' <<<"${out}" || fail "diff does not print the change: ${out}"
+grep -q '^update     search/internal-npm' <<<"${out}" || fail "diff does not print the change: ${out}"
 grep -qx 'drift detected' "${WORK}/diff.err" || fail "diff's standard error is not 'drift detected': $(cat "${WORK}/diff.err")"
 echo "  diff exits 1 and prints: $(grep -m1 'search/internal-npm' <<<"${out}")"
 refresh
@@ -495,8 +507,15 @@ sleep 5
 app_json | jq -e '.status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null || fail "Argo CD saw the change made in Sindri"
 echo "  Argo CD still reports Synced and Healthy"
 manual_sync
-retry 60 3 has_repo search/internal-npm || fail "a manual sync did not restore the repository"
-echo "  a manual sync ran the Job, and the repository is back"
+restored() { [ "$(read_access search/internal-npm)" = "team:search,team:platform" ]; }
+retry 60 3 restored || fail "a manual sync did not restore the repository"
+echo "  a manual sync ran the Job, and the manifest's access is back"
+# Route 1 has no drift check: diff is refused for what the chart's values own.
+mkdir -p "${WORK}/route1"
+printf 'kind: Repository\nmetadata: {name: shop}\nspec: {type: hosted, protocol: oci}\n' > "${WORK}/route1/shop.yaml"
+if out="$(SINDRI_SERVER="${SINDRI_SERVER}" SINDRI_TOKEN="${BOOTSTRAP_TOKEN}" sindri diff -f "${WORK}/route1" 2>&1)"; then fail "diff accepted a repository the chart's values own"; fi
+grep -q 'MANAGED_ELSEWHERE' <<<"${out}" || fail "diff on route 1's repository does not say MANAGED_ELSEWHERE: ${out}"
+echo "  diff is refused for a repository of route 1"
 # An automated sync with nothing to do runs no hook: no operation starts on a refresh.
 started="$(op_started)"
 refresh
@@ -527,11 +546,16 @@ script_out="$(bash -euo pipefail ../blocks/ci-diff-script)"
 [ "${script_out}" = "in sync" ] || fail "the diff script said: ${script_out}"
 # A server-side change: someone deletes the repository.
 drop_repo payments/internal-py
-script_out="$(bash -euo pipefail ../blocks/ci-diff-script)"
+no_repo payments/internal-py || fail "could not remove payments/internal-py behind Sindri's back"
+status=0
+script_out="$(bash -euo pipefail ../blocks/ci-diff-script)" || status=$?
+[ "${status}" = 1 ] || fail "the diff script exited ${status} on drift, want 1"
 grep -q '^DRIFT:' <<<"${script_out}" && grep -q 'create     payments/internal-py' <<<"${script_out}" || fail "the diff script did not report the drift: ${script_out}"
 echo "  the script reports drift: $(grep -m1 payments <<<"${script_out}")"
 # A wrong token is an error, and standard output stays empty.
-script_out="$(SINDRI_TOKEN=wrong bash -euo pipefail ../blocks/ci-diff-script 2>&1)" && fail "the script exited 0 with a wrong token"
+status=0
+script_out="$(SINDRI_TOKEN=wrong bash -euo pipefail ../blocks/ci-diff-script 2>&1)" || status=$?
+[ "${status}" = 2 ] || fail "the diff script exited ${status} with a wrong token, want 2"
 grep -q '^diff failed:' <<<"${script_out}" || fail "a wrong token was not reported as a failure: ${script_out}"
 SINDRI_TOKEN=wrong sindri diff -f manifests/ >diff.out 2>diff.err && fail "diff exited 0 with a wrong token"
 [ ! -s diff.out ] || fail "diff printed on standard output with a wrong token: $(cat diff.out)"
@@ -563,7 +587,6 @@ for _ in $(seq 1 20); do
   sleep 3
 done
 grep -q 'created    payments/internal-py' <<<"${out}" || fail "the container form failed: ${out}"
-grep -q 'created    payments/internal-py' <<<"${out}" || fail "the container form did not apply: ${out}"
 has_repo payments/internal-py || fail "the container form did not recreate payments/internal-py"
 echo "  the container image form applied: $(head -1 <<<"${out}")"
 # Removing a file from git: orphaned until --prune.
@@ -579,5 +602,12 @@ grep -q 'pruned     payments/internal-py' prune.out || fail "prune output: $(cat
 no_repo payments/internal-py || fail "--prune did not delete payments/internal-py"
 has_repo search/internal-npm || fail "--prune in the payments namespace deleted another namespace's repository"
 echo "  without --prune the repository stays orphaned; with it, it is deleted, and search/internal-npm is untouched"
+# The last repository of a namespace goes unnoticed: nothing names payments any more.
+rm manifests/other.yaml
+cp "${REPO}/sindri-apply/manifests/search.yaml" manifests/search.yaml
+SINDRI_TOKEN="${BOOTSTRAP_TOKEN}" bash -euo pipefail ../blocks/ci-prune > prune.out || fail "apply --prune of another namespace failed"
+has_repo payments/other || fail "--prune deleted the last repository of a namespace the manifests do not name"
+grep -q payments prune.out && fail "apply reported a namespace the manifests do not name: $(cat prune.out)"
+echo "  the last repository of a namespace is neither reported nor pruned, as the page says"
 
 echo "PASS: both Argo CD routes delivered configuration, the controls held, and the CI commands worked"

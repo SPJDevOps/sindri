@@ -411,8 +411,8 @@ Keep these in mind:
   `client-ca.crt` and update the ConfigMap:
   `kubectl -n sindri create configmap sindri-admission-client-ca --from-file=ca.crt=client-ca.crt --dry-run=client -o yaml | kubectl apply -f -`.
   Restart the webhook with `kubectl -n sindri rollout restart deployment/sindri-admission`
-  and wait for it, so that both pods surely trust the new CA. On Kubernetes 1.30 or later
-  the restart refuses no pod. Only then renew the API server's certificate from the new CA, as above. When every API server has it, drop the old
+  and wait for it, so that both pods surely trust the new CA. With the chart's
+  shutdown delay (on by default, Kubernetes 1.30 or later) the restart refuses no pod. Only then renew the API server's certificate from the new CA, as above. When every API server has it, drop the old
   CA from the ConfigMap.
 - **A removed CA stops at once.** The webhook reads the file again when it changes, and
   checks every call against the current contents, so connections that are already open stop

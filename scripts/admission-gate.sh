@@ -396,6 +396,7 @@ for _ in $(seq 1 60); do
   [ "${n}" = 0 ] && break
   sleep 1
 done
+[ "${n}" = 0 ] || fail "${n} old admission pods are still terminating, so the rollout was not covered"
 sleep 3
 ended="$(date +%s)"
 touch probes/stop

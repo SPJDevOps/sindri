@@ -95,6 +95,14 @@ curl -fsS -X POST -H "Authorization: Bearer $SINDRI_TOKEN" \
 
 ## From CI
 
+**Whoever can merge a manifest acts with the pipeline's token.** With an organisation-wide
+token, one file can change any team's repositories, the `OrgPolicy` and the stages. And
+`sindri` replaces `${NAME}` in a manifest with that variable from its own environment, so a
+manifest can read `SINDRI_TOKEN` and send it elsewhere, for example inside an upstream URL.
+Require a review for every change to the manifests, and give the job no secret it does not
+need. If you do not trust every team with the whole server, run one job per team, each with
+a token scoped to that team's namespace.
+
 Keep the manifests in a directory, for example `manifests/`. Each `.yaml` file may hold
 several documents. This is the whole of one team's file:
 
@@ -152,7 +160,7 @@ Run these three steps:
    cannot be reached, a manifest that does not validate. The exit status alone does not
    tell them apart. On drift, the changes are on standard output and the last line of
    standard error is `drift detected`. On an error, standard output is empty. A job that
-   must tell the two apart reads the output:
+   must tell the two apart reads the output. This one exits 1 for drift and 2 for an error:
 
    <!-- gitops:ci-diff-script -->
    ```bash
@@ -161,7 +169,7 @@ Run these three steps:
    if [ "$status" -eq 0 ]; then
      echo "in sync"
    elif grep -qx 'drift detected' diff.err; then
-     echo "DRIFT:"; cat diff.out
+     echo "DRIFT:"; cat diff.out; exit 1
    else
      echo "diff failed:"; cat diff.err; exit 2
    fi
@@ -179,15 +187,30 @@ sindri apply -f manifests/ --prune
 ```
 <!-- /gitops:ci-prune -->
 
-`--prune` deletes every repository that an earlier `sindri apply` created in the
-namespaces your manifests speak for and your manifests no longer list. A namespace your
-manifests do not name is never touched. A repository with promotion history cannot be
-deleted, and the apply fails with `HAS_HISTORY`. Leave `--prune` out of the merge job if
-you want a person to decide, and run it by hand.
+`--prune` deletes every repository that an earlier `sindri apply` created, that your
+manifests no longer list, and that is in a namespace your manifests speak for. They speak
+for:
 
-Repositories in the same namespace that another `sindri apply` caller created count too.
-CI and the Argo CD Job below are both `sindri apply`, so give them different namespaces,
-or one of them prunes the other's repositories.
+- the namespace of each repository they list;
+- the organisation's own repositories, those with no namespace, as soon as they hold a
+  repository with no namespace, a `Lifecycle`, or an `OrgPolicy`;
+- each namespace the `OrgPolicy` names.
+
+Two things follow from that:
+
+- **The last repository of a namespace is not noticed.** When you remove it, nothing in the
+  manifests names the namespace any more, so `apply` and `diff` report nothing and
+  `--prune` deletes nothing. Keep the namespace listed in `OrgPolicy.spec.namespaces`, or
+  keep another repository in it while you prune. With no manifest file left, the client
+  stops with an error.
+- **Two callers can delete each other's repositories.** CI and the Argo CD Job below are both
+  `sindri apply`, and Sindri does not tell them apart. Give them different namespaces, and
+  keep the `Lifecycle`, the `OrgPolicy` and the organisation's repositories with one of
+  them only.
+
+A repository with promotion history cannot be deleted, and the apply fails with
+`HAS_HISTORY`. Leave `--prune` out of the merge job if you want a person to decide. Run
+`sindri diff` first and read its `orphaned` lines: they are what `--prune` would delete.
 
 ## With Argo CD
 
@@ -207,6 +230,10 @@ platform-config/
     apply-job.yaml
     manifests/search.yaml
 ```
+
+If you turn on the admission webhook (`admission.enabled`), use cert-manager for its
+certificate. The chart otherwise makes a new one each time it is rendered, and Argo CD renders
+it on every check. [Kubernetes admission](kubernetes-admission.md) says how.
 
 Put the secrets the values name (`sindri-env` on the Helm page) into the cluster outside
 git, with a tool such as External Secrets or sealed secrets. Argo CD does not touch a
@@ -281,13 +308,18 @@ startup. No reloader is needed.
 with its packages, and each start logs it as orphaned. There is no command that deletes it
 today: `sindri apply --prune` deletes only what `sindri apply` created, and the API refuses
 to delete a repository that came from configuration. If you expect to remove repositories,
-use route 2.
+use route 2, and run `sindri apply --prune` by hand when you remove one.
 
 ### Route 2: long-form manifests and a hook Job
 
-Use this route when several teams each keep their own manifests, with namespaces and an
+Use this route when you need what the short form leaves out: team namespaces and an
 `OrgPolicy`. The manifests are long-form documents, so they cannot go in the chart's
 values. A Job runs `sindri apply` after every sync and reads them from a ConfigMap.
+
+The Job's token can change everything on the server, and a manifest can read it, as
+[From CI](#from-ci) explains. So review every change to this directory. For teams you do not
+trust with the whole server, make one directory, one Job and one Secret per team, with a
+namespace-scoped token in each, and give every Job and ConfigMap its own name.
 
 First install Sindri, so there is a server to ask for a token. Then issue the admin token
 from [A token for the pipeline](#a-token-for-the-pipeline) and keep it in a Secret in
@@ -462,7 +494,9 @@ after an upgrade too.
 
 A change to a manifest now takes this path. Argo CD renders a new ConfigMap name, so the
 Application is out of sync, and it syncs. The old ConfigMap is pruned, the Job runs
-against the new one, and `apply` converges Sindri.
+against the new one, and `apply` converges Sindri. The Job does not prune. To delete a
+repository you removed, run [`sindri apply --prune`](#removing-a-repository) by hand with
+the same manifests.
 
 ### What Argo CD does and does not see
 
@@ -475,11 +509,14 @@ against the new one, and `apply` converges Sindri.
   Without it, Argo CD 3.6 still retried five times with growing delays. After the last
   try the sync stays `Failed`, and Argo CD does not start another for the same commit. Fix
   the manifest and push, or sync by hand.
-- **Changes made in Sindri are invisible to it.** Argo CD compares Kubernetes objects. A
-  stage list that someone changes through the API leaves the Application `Synced` and
-  `Healthy`. Only `sindri diff` sees it. Run it on a schedule,
-  as above, with the same manifests, and have a failed run raise an alert. A manual sync
-  then puts Sindri back.
+- **Changes made in Sindri are invisible to it.** Argo CD compares Kubernetes objects. If
+  someone runs `sindri apply` by hand with other manifests, or changes the stages through
+  the API, the Application stays `Synced` and `Healthy`.
+  - For route 2, `sindri diff` sees it. Run it on a schedule, as above, with the same
+    manifests, and have a failed run raise an alert. A manual sync then puts Sindri back.
+  - For route 1 there is no drift check: `sindri diff` does not read the chart's values, and
+    it is refused for repositories they own. A restart reconciles them again:
+    `kubectl -n sindri rollout restart deployment/sindri`.
 
 ## Two routes, two owners
 
@@ -494,16 +531,18 @@ namespaces, is fine. Declaring one name in both is an error:
   Job.
 - A chart value that names a repository `sindri apply` created stops the new pod from
   starting. Its log says `repository "claimed" is managed by sindri apply, not by serve
-  --config`. The old pod keeps serving, so Sindri stays up. Argo CD's sync stays
-  `Running`, waiting for a Deployment that never becomes healthy, and it does not start
-  the sync of the commit that fixes the values until that one ends. End it with
-  `argocd app terminate-op sindri`.
+  --config`. With S3 storage the old pod keeps serving, so Sindri stays up. With the
+  filesystem backend on a volume the old pod stops first, so **Sindri is down** until you fix
+  the values. If route 2's Job is in the same Application, the sync stays `Running`, because
+  the Job waits for a healthy Deployment, and Argo CD does not sync the commit that fixes
+  the values meanwhile. End that sync with `argocd app terminate-op sindri`.
 
 The lifecycle stages are one list for the whole server. Set them in one place only.
 
 A repository cannot change routes and keep its packages. From `sindri apply` to the chart's
-values, remove it from the manifests, delete it with `--prune`, and then declare it in the
-values. The other direction is not supported, because route 1 never deletes. Decide the
+values, remove it from the manifests, delete it with `--prune` (see
+[Removing a repository](#removing-a-repository) if it is the last in its namespace), and
+then declare it in the values. The other direction is not supported, because route 1 never deletes. Decide the
 route before you publish into a repository
 ([ADR 17](adr/0017-config-kinds-namespaces-and-reconciliation.md)).
 

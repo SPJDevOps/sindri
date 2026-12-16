@@ -40,7 +40,8 @@ some of them, ownership and deletion above all, are hard to change once people r
 
 4. **The same reconciler, a third source.** Objects are turned into the manifests the loader
    already produces and sent to the existing endpoint, so there is no second
-   validator. Rows record the source `kubernetes`, beside `file` and `apply`, and the name
+   validator. That endpoint records `apply` for every caller today, so it has to learn to take
+   the source. Rows record the source `kubernetes`, beside `file` and `apply`, and the name
    of the cluster. Each source refuses the others' rows (`MANAGED_ELSEWHERE`), and so does
    one cluster another's. Reusing `apply` was rejected: a CI job with `--prune` and a
    controller would each delete what the other created. The source guards against
@@ -57,7 +58,7 @@ some of them, ownership and deletion above all, are hard to change once people r
 6. **Kubernetes RBAC decides who, the mapping decides where.** The controller sees an object,
    not the person who wrote it, so the groups in `OrgPolicy.namespaces` cannot be checked on
    this route. Kubernetes RBAC on the kind replaces them. The controller applies each mapped
-   namespace with that namespace's scope only, so a team's object still cannot touch a
+   namespace with a token scoped to that namespace, never with one organisation-wide token, so a team's object still cannot touch a
    `locked` repository or another team's. The documentation has to say that write access to
    the kind in a mapped namespace is administration of that Sindri namespace.
 
