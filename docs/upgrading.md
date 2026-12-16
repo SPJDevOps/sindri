@@ -52,6 +52,10 @@ chart still stops the old pod first.
    ```
    <!-- /upgrade:steps -->
 
+   The `sindri` binary is also the client of `sindri apply` and `sindri diff`. Keep the
+   one a pipeline uses at the server's version, or one minor release older; see
+   [Configuration from git](gitops.md#the-client).
+
 3. Check the log for `database schema is up to date`. Its `applied` field
    counts the migrations this start ran.
 

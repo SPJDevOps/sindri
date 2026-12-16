@@ -16,6 +16,8 @@ with the code they describe.
 - Deploying: [Docker Compose](deploy/compose.md),
   [Kubernetes with Helm](deploy/helm.md), and
   [TLS behind a reverse proxy](deploy/reverse-proxy.md).
+- [Configuration from git](gitops.md): `sindri apply` and `diff` from CI, and Argo CD
+  with the Helm chart or a hook Job.
 - [Operating Sindri](operations.md): backup and restore, garbage collection, metrics and
   alerts, and sizing.
 - [Configuration reference](configuration.md): every key `sindri.yaml` accepts, in short

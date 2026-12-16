@@ -22,6 +22,7 @@
 - [Docker Compose](deploy/compose.md)
 - [Kubernetes with Helm](deploy/helm.md)
 - [Kubernetes admission](kubernetes-admission.md)
+- [Configuration from git: CI and Argo CD](gitops.md)
 - [TLS behind a reverse proxy](deploy/reverse-proxy.md)
 - [Operating Sindri](operations.md)
 
