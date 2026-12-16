@@ -34,7 +34,8 @@ start. Sindri parses tarballs with its own strict grammar, which accepts the for
 and tar-stream write and refuses the rest, because a second parser that disagrees with an
 installer is how manifest confusion returns. A filename with a colon, or ending in a dot or a
 space, is refused at publish, since Windows reads it differently, and so is any other spelling
-of `package.json` at depth one or less, in any case or as the NTFS short name `PACKAG~1.JSO`.
+of `package.json` at depth one or less, in any case, as the NTFS short name `PACKAG~1.JSO`, or as
+a name pnpm cleans into it on Windows, such as `package.json?`.
 
 The manifest is stored in jsonb, so publish also refuses nesting past 64 levels, a number
 longer than 1000 bytes, and an exponent past ±64. jsonb writes out every digit on read, so
@@ -493,10 +494,63 @@ parser refuses, because an installer takes the decoy, sent to the clients anyway
 | manifest under another top directory | DISAGREE | DISAGREE | DISAGREE |
 | manifest in upper case | DISAGREE | agree | DISAGREE |
 
-Not tested (SIN-58): Windows name handling. Drive roots, 8.3 short names, trailing dots and spaces,
-UNC roots and backslashes cannot be exercised on this platform, so those refusals rest on
-reasoning and Unix reproductions only. The "upper case" control also depends on the
-filesystem: this run was on macOS, whose default filesystem folds case.
+The "upper case" control depends on the filesystem: the recorded run was on macOS, whose
+default filesystem folds case.
+
+### Checked on Windows (SIN-58)
+
+`.github/workflows/npm-windows.yml` runs the same harness on a Windows runner, on demand and on
+a pull request that changes the parser or the harness. The recorded run, on 2026-12-16, used npm
+11.21.3, pnpm 10.34.9 and yarn 1.22.22 on a volume with 8.3 names on. Forty-six shapes were
+accepted and compared: all 138 client rows agree, and none is a client error.
+
+**The first complete run found a hole, fixed in 1.13.1 (GHSA-v9h2-gc6c-27f2).** The parser
+accepted `package/package.json?`. Windows cannot create that name. When any file of a package
+cannot be created, pnpm imports all of them again and passes every path segment through the npm
+package `sanitize-filename`, which removes `? < > \ : * | "` and control characters, trims
+trailing dots and spaces, and turns a device name such as `con` into nothing. The file then
+landed on `package.json`. The parser now applies the same rule to every name, and refuses one
+that comes out as the manifest. It refuses `con/package.json` for the same reason, although no
+client installed that one over the manifest. Refusing every reserved character was rejected:
+`what?.js` is a legal name that other platforms install, and it cannot become the manifest.
+
+Names the parser refuses on Windows grounds were sent to the clients too, to see which refusals
+are needed. Of 46 such names, all three clients kept the real manifest for 25. The others:
+
+| Refused name | npm | pnpm | yarn |
+|---|---|---|---|
+| decoy under a backslash name | variant installed | variant installed | client error |
+| decoy under a drive-letter name | variant installed | manifest kept | manifest kept |
+| drive root: c:package/package.json | variant installed | variant installed | variant installed |
+| `drive root: C:\package\package.json` | manifest kept | manifest kept | client error |
+| drive root: package/c:package.json | variant installed | manifest kept | manifest kept |
+| `UNC root: \\server\share\package\package.json` | manifest kept | manifest kept | client error |
+| `backslash: package/sub\..\package.json` | manifest kept | variant installed | variant installed |
+| `backslash: package\package.json ` | manifest kept | manifest kept | client error |
+| 8.3 name: package/PACKAG~1.JSO | variant installed | manifest kept | variant installed |
+| 8.3 name: package/packag~1.jso | variant installed | manifest kept | variant installed |
+| 8.3 name of a directory: package/PACKAG~1.JSO/ | manifest kept | manifest kept | client error |
+| cleaned name: "package/package.json?" | manifest kept | variant installed | manifest kept |
+| `cleaned name: "package/package.json*"` | manifest kept | variant installed | client error |
+| cleaned name: "package/package.json\|" | manifest kept | variant installed | manifest kept |
+| cleaned name: "package/package.json<" | manifest kept | variant installed | manifest kept |
+| cleaned name: "package/package.json>" | manifest kept | variant installed | manifest kept |
+| `cleaned name: "package/package.json\""` | manifest kept | variant installed | client error |
+| cleaned name: "package/pack?age.json" | manifest kept | variant installed | manifest kept |
+| `cleaned name: "package/package.json\x01"` | manifest kept | variant installed | client error |
+| `cleaned name: "package/package.json\u0085"` | manifest kept | variant installed | manifest kept |
+| `cleaned name: "package/nul/*/package.json"` | manifest kept | manifest kept | client error |
+
+A client error is not agreement: yarn gave no answer within 90 seconds for the backslash names,
+and failed to extract the rest. The refusals that no client needed stay. The filesystem control
+in the same run shows Windows itself writing `package.json` when asked for `package.json.`,
+`package.json ` and `package.json::$DATA`, so another client, or a later version of these, could.
+For the same reason the parser now also refuses a stream of `package.json` as the header name
+under a pax path.
+
+The 9 informational names the parser accepts (device names such as `package/con`, names such as
+`package/what?.json`, and two 8.3 look-alikes) left the manifest alone in every client. If one
+ever does not, the run fails.
 
 ## Consequences
 
