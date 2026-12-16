@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ import (
 // .github/workflows/npm-windows.yml runs it on a Windows runner (SIN-58), where the
 // shapes below that only Windows reads differently can show a client disagreeing.
 
-const installTimeout = 3 * time.Minute
+const installTimeout = 90 * time.Second
 
 // differentialClient installs one dependency, given as a file: spec in the project's
 // package.json, into the current directory. Each client gets its own cache and store
@@ -549,6 +550,7 @@ func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 		}
 		paths[c.name] = p
 	}
+	requireClientsInstallAnOrdinaryPackage(t, workDir, paths)
 	onWindows := runtime.GOOS == "windows"
 	probe := probeShortNames(workDir)
 	var fsControl map[string]bool
@@ -806,6 +808,48 @@ func markdownCell(s string) string {
 	return s
 }
 
+// killClient ends a client and every process it started.
+func killClient(p *os.Process) error {
+	if runtime.GOOS != "windows" {
+		return p.Kill()
+	}
+	if err := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run(); err != nil { //nolint:gosec,noctx // G204: the argument is a process id; the caller's context has already ended
+		return p.Kill()
+	}
+	return nil
+}
+
+// requireClientsInstallAnOrdinaryPackage runs each client once, alone, on a tarball
+// nobody disputes. A client that cannot install that says nothing about the shapes,
+// and would take its full timeout on every one of them.
+func requireClientsInstallAnOrdinaryPackage(t *testing.T, workDir string, paths map[string]string) {
+	t.Helper()
+	const manifest = `{"name":"ordinary","version":"1.0.0","description":"ordinary"}`
+	dir := filepath.Join(workDir, "ordinary")
+	tarballPath := filepath.Join(dir, "tarball", "ordinary.tgz")
+	if err := os.MkdirAll(filepath.Dir(tarballPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tarballPath, rawTarball(t, rawEntry("package/package.json", manifest, '0')), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fields, doc, err := parseManifest([]byte(manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range differentialClients {
+		start := time.Now()
+		row := runClient(t, c, paths[c.name], dir, tarballPath, fields, doc, "ordinary package", "")
+		fmt.Printf("Ordinary package: %s: %s in %s\n", c.name, row.verdict, time.Since(start).Round(time.Millisecond))
+		if row.verdict != verdictAgree {
+			t.Errorf("%s cannot install an ordinary package: %s", c.name, row.installed)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
 // runClient installs the tarball with one client in a fresh project and reports
 // what landed in node_modules. A package the client placed under the decoy's name
 // is a disagreement, not a missing install.
@@ -849,7 +893,15 @@ func runClient(t *testing.T, c differentialClient, bin, shapeDir, tarballPath st
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, c.args(filepath.Join(shapeDir, c.name))...) //nolint:gosec // G204: a client path chosen by the script that runs this test
 	cmd.Dir = project
+	// On Windows the client is a .cmd shim, and killing the shim leaves the node
+	// process it started holding the output open. The whole tree is ended instead, and
+	// WaitDelay bounds the wait if something still holds it.
+	cmd.Cancel = func() error { return killClient(cmd.Process) }
+	cmd.WaitDelay = 10 * time.Second
 	if output, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("no answer within %s: %w", installTimeout, err)
+		}
 		return clientError(fmt.Sprintf("%v: %s", err, output))
 	}
 

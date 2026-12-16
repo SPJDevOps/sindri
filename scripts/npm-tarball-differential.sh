@@ -85,6 +85,6 @@ SINDRI_DIFF_WORK="$(native_path "${WORK}/runs")"
 mkdir -p "${WORK}/runs"
 
 cd "${ROOT}"
-go test -tags differential -count=1 -v -parallel 4 -run '^TestDifferential_' ./internal/proto/npm/ |
+go test -tags differential -count=1 -timeout 25m -v -parallel 4 -run '^TestDifferential_' ./internal/proto/npm/ |
   grep -Ev '^(=== (RUN|PAUSE|CONT|NAME)|\s*--- PASS)'
 exit "${PIPESTATUS[0]}"
