@@ -61,8 +61,9 @@ section 2):
 - **A package that is not what Sindri read.** Any upload Sindri accepts whose
   name, version, or manifest a real client then reads differently.
 - **A gate that says yes when it should not.** Any way an artifact is promoted
-  past a missing approval, missing evidence, or a failed signature check, or a
-  pod runs an unapproved image in a namespace the admission webhook governs.
+  past missing evidence, a scan above the severity ceiling, or a failed
+  signature check, or a pod runs an unapproved image in a namespace the
+  admission webhook governs.
 - **Garbage collection data loss.** Any way the collector deletes a blob that
   a tag, file, cache entry, evidence, ledger event, or in-flight push still
   needs.
