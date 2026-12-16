@@ -61,6 +61,9 @@ jobs:
           version: v2.18.3
           args: release --clean
         env:
+          # The tag that started this run. Without it goreleaser picks one of
+          # the commit's tags, and a final tag can share a commit with its rc.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # goreleaser writes dist/digests.txt: "<64 hex>  <image>:<tag>" for every
       # tag it pushed, with no sha256: prefix. The plain and the -trivy image
@@ -86,8 +89,8 @@ jobs:
         with:
           subject-checksums: dist/checksums.txt
           create-storage-record: false
-      # push-to-registry stores the attestation beside the image, so it travels
-      # with a mirrored copy.
+      # push-to-registry stores the attestation beside the image, so a tool that
+      # copies referrers (oras copy -r) takes it along.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ghcr.io/spjdevops/sindri

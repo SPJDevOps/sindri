@@ -37,8 +37,9 @@ there), so the signing scheme has to cover them without a per-platform step.
 
 3. **Build provenance is attested, in addition.** `actions/attest` writes a SLSA
    provenance attestation for `checksums.txt` (so for each file it lists), for each image
-   digest, and for the chart, with `push-to-registry` so provenance travels with a
-   mirrored image. `actions/attest-build-provenance` is now only a wrapper around it.
+   digest, and for the chart. `push-to-registry` also stores it beside the image, so a
+   mirror made with a tool that copies referrers (`oras copy -r`) keeps it. A plain copy of
+   the image leaves the signature and the provenance behind. `actions/attest-build-provenance` is now only a wrapper around it.
    Provenance answers a different question from the signature: not "who signed this" but
    "which repository, workflow, and commit built it", which `gh attestation verify`
    checks against GitHub's record.
@@ -73,12 +74,15 @@ there), so the signing scheme has to cover them without a per-platform step.
   Rekor is down, the release job fails. goreleaser signs the checksum list before it
   uploads the archives, but it pushes an image before it signs it, so a failure there
   can leave an unsigned image tag in the registry, `latest` included for a final release.
+  The GitHub release is published before its provenance is attested, so a failure there
+  leaves a signed release without provenance, and without its chart.
   The failed job is the signal. A release that failed to sign is repaired by a new patch
   tag, not by re-running the old one.
 - **Verification needs trust in the workflow, not in a person.** Anyone who can change
   `release.yml` on a tag, or merge to the default branch and tag it, can produce a valid
-  signature. Branch protection and tag protection are therefore part of the control. The
-  signature proves what built the file, not that the source was reviewed.
+  signature. Restricting who may push `v*` tags and change `main` is therefore part of the
+  control. It is a repository setting, not something this workflow can enforce, and it
+  was not enabled when this was written. The signature proves what built the file, not that the source was reviewed.
 - **Each tag gets its own signature.** goreleaser signs once per pushed tag, so a digest
   published as `1.14.0` and `latest` has two signatures. Both verify.
 - **Releases before 1.14.0 stay unsigned.** Nothing can be added to them honestly: a

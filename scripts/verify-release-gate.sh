@@ -131,7 +131,7 @@ expect_fail "an archive with one byte added has no attestation" "${WORK}/tampere
 
 copy_run tampered-checksums
 printf '%s  %s\n' "$(printf 'tampered' | (sha256sum 2>/dev/null || shasum -a 256) | cut -d' ' -f1)" "extra-file.tar.gz" >> "${WORK}/tampered-checksums/checksums.txt"
-expect_fail "a changed checksums.txt fails its signature" "${WORK}/tampered-checksums" "${CHECKSUMS}" 'signature|verif'
+expect_fail "a changed checksums.txt fails its signature" "${WORK}/tampered-checksums" "${CHECKSUMS}" 'invalid signature'
 
 # The wrong identity is the right tag's signature checked against another
 # release's identity: the block runs unchanged after setup sets IDENTITY.

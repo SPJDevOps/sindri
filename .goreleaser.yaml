@@ -9,6 +9,13 @@ version: 2
 
 project_name: sindri
 
+# A final release lists its changes since the last final release, not since its
+# own release candidate. The tag being built is never ignored: the workflow
+# names it in GORELEASER_CURRENT_TAG.
+git:
+  ignore_tags:
+    - "v*-*"
+
 before:
   hooks:
     - go mod download

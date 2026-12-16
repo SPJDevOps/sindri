@@ -22,8 +22,9 @@ and `config`. `sindri serve` is not supported on Windows.
   provenance checks
 - `curl`, and either `sha256sum` or `shasum`
 
-The blocks below run in bash on Linux and macOS. On Windows, use Git Bash or WSL. Set the
-version you want to check, without the `v`, then run the setup block once in the same shell:
+The blocks below run in bash on Linux and macOS. On Windows, use Git Bash, which
+picks the Windows archive; WSL picks the Linux one. Set the version you want to check,
+without the `v`, then run the setup block once in the same shell:
 
 ```bash
 VERSION=1.14.0
@@ -33,7 +34,9 @@ VERSION=1.14.0
 ```bash
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 case "$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; *) ARCH=arm64 ;; esac
-ARCHIVE="sindri_${VERSION}_${OS}_${ARCH}.tar.gz"
+EXT=tar.gz
+case "${OS}" in mingw*|msys*|cygwin*) OS=windows EXT=zip ;; esac
+ARCHIVE="sindri_${VERSION}_${OS}_${ARCH}.${EXT}"
 RELEASE="https://github.com/SPJDevOps/sindri/releases/download/v${VERSION}"
 REPO="SPJDevOps/sindri"
 WORKFLOW="SPJDevOps/sindri/.github/workflows/release.yml"
@@ -137,13 +140,13 @@ for tag in "${VERSION}" "${VERSION}-trivy"; do
   cosign verify \
     --certificate-identity "${IDENTITY}" \
     --certificate-oidc-issuer "${ISSUER}" \
-    "ghcr.io/spjdevops/sindri:${tag}" > /dev/null
+    "ghcr.io/spjdevops/sindri:${tag}"
 done
 ```
 <!-- /verify:images -->
 
-Each run prints the checks it made on stderr and the signature payload on stdout. Leave
-off `> /dev/null` to read it. The provenance of the image checks the same way as an
+Each run prints the checks it made, then the signed payload. The digest to pin is its
+`docker-manifest-digest`. The provenance of the image checks the same way as an
 archive's:
 
 <!-- verify:image-provenance -->
@@ -164,14 +167,21 @@ version or a digest, not `latest` ([Upgrading](upgrading.md#pinning)).
 The image's SBOM is built into it. BuildKit writes it as an attestation manifest beside
 each platform's image, inside the same index the signature covers, so the signature on the
 image covers the SBOM too. There is no separate SBOM signature to verify. This needs Docker
-with `buildx`:
+with `buildx`, and prints one line per platform:
 
 <!-- verify:sbom-image -->
 ```bash
 docker buildx imagetools inspect "ghcr.io/spjdevops/sindri:${VERSION}" \
-  --format '{{ json .SBOM }}' | grep -q '"spdxVersion"'
+  --format '{{ json .SBOM }}' | grep '"spdxVersion"'
 ```
 <!-- /verify:sbom-image -->
+
+## Mirroring into an air-gapped network
+
+On ghcr.io the signature and the provenance are stored beside the image, not inside it. A
+tool that copies only the image leaves them behind. Use one that copies referrers too, such
+as `oras copy -r`. `gh attestation verify` asks GitHub's API by default; with
+`--bundle-from-oci` it reads the attestation from the registry instead.
 
 ## The Helm chart
 
