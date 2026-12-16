@@ -677,6 +677,15 @@ func TestInspectManifest_RefusesReplacedNamesWindowsReadsAsTheManifest(t *testin
 		`package\PACKAG~1.JSO`,
 		"package/c:/PACKAG~1.JSO",
 		"package/PACKAG~1.JSO.",
+		// Streams of package.json, the first of which is the file itself.
+		"package/package.json::$DATA",
+		"package/package.json:stream",
+		"package/package.json:stream:$DATA",
+		"package/PACKAG~1.JSO::$DATA",
+		// Names pnpm cleans into package.json on Windows.
+		"package/package.json?",
+		"package/pack:age.json",
+		"package/con/package.json",
 		// Trailing dots and spaces on the base name.
 		"package/package.json.",
 		"package/package.json ",
@@ -816,6 +825,29 @@ func TestInspectManifest_RefusesManifestAliases(t *testing.T) {
 		{name: "8.3 alias in its hashed form", reason: "install over", entries: []tarEntry{manifest, alias("package/PA1B2C~1.JSO")}},
 		{name: "8.3 alias under another first component", reason: "install over", entries: []tarEntry{manifest, alias("other/PACKAG~1.JSO")}},
 		{name: "8.3 alias at the archive root", reason: "install over", entries: []tarEntry{manifest, alias("PACKAG~1.JSO")}},
+		// pnpm on Windows, once any file of a package cannot be created, imports every
+		// file again with reserved characters, control characters and device names
+		// taken out of each path segment.
+		{name: "question mark", reason: "install over", entries: []tarEntry{manifest, alias("package/package.json?")}},
+		{name: "question mark alone", reason: "install over", entries: []tarEntry{alias("package/package.json?")}},
+		{name: "asterisk", reason: "install over", entries: []tarEntry{manifest, alias("package/package.json*")}},
+		{name: "pipe", reason: "install over", entries: []tarEntry{manifest, alias("package/package.json|")}},
+		{name: "less-than sign", reason: "install over", entries: []tarEntry{manifest, alias("package/package.json<")}},
+		{name: "greater-than sign", reason: "install over", entries: []tarEntry{manifest, alias("package/package.json>")}},
+		{name: "double quote", reason: "install over", entries: []tarEntry{manifest, alias(`package/package.json"`)}},
+		{name: "reserved character inside the name", reason: "install over", entries: []tarEntry{manifest, alias("package/pack?age.json")}},
+		{name: "several reserved characters and upper case", reason: "install over", entries: []tarEntry{manifest, alias("package/<PACK|AGE>.JSON*")}},
+		{name: "trailing dot behind a reserved character", reason: "install over", entries: []tarEntry{manifest, alias("package/package.json.?")}},
+		{name: "control character", reason: "install over", entries: []tarEntry{manifest, alias("package/package.json\x01")}},
+		{name: "reserved character in an 8.3 alias", reason: "install over", entries: []tarEntry{manifest, alias("package/PACKAG~1.JSO?")}},
+		{name: "reserved character at the archive root", reason: "install over", entries: []tarEntry{manifest, alias("package.json?")}},
+		{name: "directory of one reserved character", reason: "install over", entries: []tarEntry{manifest, alias("package/?/package.json")}},
+		{name: "directory named as a device", reason: "install over", entries: []tarEntry{manifest, alias("package/con/package.json")}},
+		{name: "directory named as a device with an ending", reason: "install over", entries: []tarEntry{manifest, alias("package/AUX.d/package.json")}},
+		{name: "directory named as a numbered device", reason: "install over", entries: []tarEntry{manifest, alias("package/lpt1/package.json")}},
+		{name: "device name behind a reserved character", reason: "install over", entries: []tarEntry{manifest, alias("package/c?on/package.json")}},
+		{name: "dots behind a reserved character", reason: "install over", entries: []tarEntry{manifest, alias("package/..?/package.json")}},
+		{name: "two directories that both vanish", reason: "install over", entries: []tarEntry{manifest, alias("package/nul/*/package.json")}},
 		{name: "backslash alone", reason: "entry name", entries: []tarEntry{alias(`package\package.json`)}},
 		{name: "backslash after the manifest", reason: "entry name", entries: []tarEntry{manifest, alias(`package\package.json`)}},
 		{name: "backslash and uppercase", reason: "entry name", entries: []tarEntry{manifest, alias(`package\PACKAGE.JSON`)}},
@@ -844,6 +876,14 @@ func TestInspectManifest_RefusesManifestAliases(t *testing.T) {
 		"package/PACKAG1.JSO",
 		"package/README~1.JSO",
 		"package/x-PACKAG~1.JSO",
+		"package/what?.js",
+		"package/con",
+		"package/con/index.js",
+		"package/console/package.json",
+		"package/com/package.json",
+		"package/lib?/package.json",
+		"package/nested/con/package.json",
+		"package/package.json?.js",
 	} {
 		t.Run("not an alias: "+name, func(t *testing.T) {
 			t.Parallel()
@@ -852,5 +892,17 @@ func TestInspectManifest_RefusesManifestAliases(t *testing.T) {
 				t.Fatalf("inspectManifest: %v", err)
 			}
 		})
+	}
+}
+
+// archive/tar writes a pax header for a name that is not ASCII, so this one is built
+// by hand.
+func TestInspectManifest_RefusesAManifestAliasWithAC1ControlCharacter(t *testing.T) {
+	t.Parallel()
+	const manifest = `{"name":"a","version":"1.0.0"}`
+	tarball := rawTarball(t, rawEntry("package/package.json", manifest, '0'), rawEntry("package/package.json\u0085", manifest, '0'))
+	_, err := inspectManifest(bytes.NewReader(tarball))
+	if !errors.Is(err, errTarballRefused) || !strings.Contains(err.Error(), "install over") {
+		t.Fatalf("err = %v, want a refusal for installing over package.json", err)
 	}
 }

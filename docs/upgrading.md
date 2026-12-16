@@ -367,6 +367,18 @@ differently:
   noisy and safe: it deletes nothing it should keep. Those blobs are not reclaimed until you
   upgrade again.
 
+## Behaviour changes in 1.13.1
+
+- **Security: npm publish refuses more file names that would install over
+  `package.json`.** pnpm on Windows removes characters such as `?`, `*`, `|`, `<`, `>` and
+  `"` from file names it cannot create, so a file named `package.json?` was installed as
+  the package's manifest, while Sindri showed the real one. A tarball holding such a name
+  now gets `400 Bad Request`. So does one with a `package.json` directly inside a
+  top-level directory named after a Windows device, such as `con/` or `aux/`.
+- **Versions published before the upgrade are not checked again.** The security advisory
+  says how to find an affected one.
+- **Rolling back to 1.13.0** needs no configuration change. There is no migration.
+
 ## Rolling back
 
 Every migration stays backward compatible for one release, so the previous
