@@ -150,6 +150,9 @@ func Parse(raw []byte, name string) (*Config, error) {
 		return &cfg, nil
 	}
 
+	if err := refuseClientTokenInShortForm(doc.Content[0]); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
 	if err := expandNode(doc.Content[0], os.LookupEnv); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
