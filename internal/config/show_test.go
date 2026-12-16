@@ -130,6 +130,8 @@ var plainServerFields = []string{
 	"Admission.MetricsListen",
 	"Admission.Registries[0]",
 	"Admission.TLS.CertFile",
+	"Admission.TLS.ClientCAFile",
+	"Admission.TLS.ClientNames[0]",
 	"Admission.TLS.KeyFile",
 	"Admission.TokenFile",
 	"Auth.Admins[0]",

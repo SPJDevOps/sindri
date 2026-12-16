@@ -35,8 +35,9 @@ type Admission struct {
 	EnvironmentLabel string `yaml:"environmentLabel"`
 	// Address the webhook serves TLS on.
 	Listen string `yaml:"listen"`
-	// The certificate and key the webhook serves. Both are re-read when
-	// either file changes, so a rotated certificate needs no restart.
+	// The certificate and key the webhook serves, and optionally the CA that
+	// identifies its caller. Each file is re-read when it changes, so a
+	// rotated certificate needs no restart.
 	TLS AdmissionTLS `yaml:"tls"`
 	// Address the plain-HTTP `/metrics` endpoint is served on.
 	MetricsListen string `yaml:"metricsListen"`
@@ -48,6 +49,20 @@ type AdmissionTLS struct {
 	CertFile string `yaml:"certFile"`
 	// Path to the PEM private key. Required by `sindri admission`.
 	KeyFile string `yaml:"keyFile"`
+	// Path to a PEM file with the certificate of the CA that signs the
+	// Kubernetes API server's client certificate. When set, the webhook
+	// refuses `/mutate` and `/validate` calls that do not present a
+	// certificate from this CA, with a 403. `/healthz` stays open for
+	// kubelet probes. The file is re-read when it changes, so a CA can be
+	// rotated by holding the old and the new certificate together. Unset
+	// means every caller is accepted. Optional.
+	ClientCAFile string `yaml:"clientCAFile"`
+	// Names a client certificate must carry, as its common name or one of
+	// its DNS names, exactly and without wildcards. Set it when the CA signs
+	// more than the API server's certificate: any certificate from the CA
+	// passes otherwise. Needs `clientCAFile`. Empty means any certificate
+	// from the CA. Optional.
+	ClientNames []string `yaml:"clientNames"`
 }
 
 // Defaults of the admission section.
@@ -105,6 +120,14 @@ func (a *Admission) validate() error {
 	for _, r := range a.Registries {
 		if r == "" || strings.ContainsAny(r, "/@ \t\r\n") {
 			return fmt.Errorf("admission.registries: %q is not a host or host:port", r)
+		}
+	}
+	if len(a.TLS.ClientNames) > 0 && a.TLS.ClientCAFile == "" {
+		return errors.New("admission.tls.clientNames: needs admission.tls.clientCAFile, because names are checked on certificates from that CA")
+	}
+	for _, n := range a.TLS.ClientNames {
+		if n == "" || strings.ContainsAny(n, " \t\r\n") {
+			return fmt.Errorf("admission.tls.clientNames: %q is not a name; it must be non-empty and contain no whitespace", n)
 		}
 	}
 	return validateCluster(a.Cluster)

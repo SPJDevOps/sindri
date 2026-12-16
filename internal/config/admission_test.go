@@ -74,3 +74,35 @@ func TestAdmission_LoadRejectsAMalformedValue(t *testing.T) {
 		})
 	}
 }
+
+func TestAdmission_ClientAuthenticationSettings(t *testing.T) {
+	const base = "admission:\n  sindriUrl: http://s:5000\n  tls:\n"
+	for _, tc := range []struct {
+		name    string
+		tls     string
+		wantErr string
+	}{
+		{"OffByDefault", "", ""},
+		{"CAFileAlone", "    clientCAFile: /ca/ca.crt\n", ""},
+		{"CAFileWithNames", "    clientCAFile: /ca/ca.crt\n    clientNames: [kube-apiserver-sindri, other]\n", ""},
+		{"NamesWithoutCAFile", "    clientNames: [kube-apiserver-sindri]\n", "admission.tls.clientNames"},
+		{"EmptyName", "    clientCAFile: /ca/ca.crt\n    clientNames: [\"\"]\n", "admission.tls.clientNames"},
+		{"NameWithSpace", "    clientCAFile: /ca/ca.crt\n    clientNames: [\"a b\"]\n", "admission.tls.clientNames"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Parse([]byte(base+tc.tls), "x.yaml")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Parse = %v, want an error naming %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if (cfg.Admission.TLS.ClientCAFile != "") != strings.Contains(tc.tls, "clientCAFile") {
+				t.Errorf("ClientCAFile = %q", cfg.Admission.TLS.ClientCAFile)
+			}
+		})
+	}
+}

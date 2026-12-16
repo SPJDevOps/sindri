@@ -61,6 +61,8 @@ admission:
   tls:
     certFile: /etc/sindri/tls/tls.crt
     keyFile: /etc/sindri/tls/tls.key
+    clientCAFile: /var/run/sindri-admission/client-ca/ca.crt
+    clientNames: [kube-apiserver-sindri]
   metricsListen: ":9090"
 
 # Used only by pypi-mirror below, which exists so that the golden tests cover
