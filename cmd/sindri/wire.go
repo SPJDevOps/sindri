@@ -408,7 +408,8 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 
 // reconcileFile converges the database onto the desired state of a
 // sindri.yaml. It never prunes: removing a repository from the file reports
-// it as orphaned, and deleting it takes an explicit `sindri apply --prune`.
+// it as orphaned. `sindri apply --prune` does not delete it either: each trigger
+// prunes only the rows it owns.
 func (a *app) reconcileFile(ctx context.Context, cfg *config.Config) error {
 	if cfg.Desired == nil {
 		return nil
@@ -432,7 +433,7 @@ func (a *app) reconcileFile(ctx context.Context, cfg *config.Config) error {
 		"stages_changed", res.Stages != nil,
 	)
 	if len(ch.Orphaned) > 0 {
-		a.logger.WarnContext(ctx, "config-managed repositories are no longer in the configuration; delete them with sindri apply --prune",
+		a.logger.WarnContext(ctx, "repositories are no longer in the configuration file; they stay on the server with their packages",
 			"orphaned", strings.Join(ch.Orphaned, ","))
 	}
 	return nil

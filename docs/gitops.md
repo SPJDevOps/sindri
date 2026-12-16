@@ -275,9 +275,13 @@ spec:
 Apply it with `kubectl apply -f`. A change to `repositories.yaml` then takes this path:
 Argo CD renders the chart, the ConfigMap changes, its checksum is in the pod template
 (`checksum/config`), so the Deployment rolls, and the new pod reconciles the file on
-startup. No reloader is needed. Nothing is deleted on the way: a repository you remove
-from the file is reported as orphaned in the log, and `sindri apply --prune` deletes it
-([ADR 17](adr/0017-config-kinds-namespaces-and-reconciliation.md)).
+startup. No reloader is needed.
+
+**This route never deletes a repository.** One you remove from the file stays on the server
+with its packages, and each start logs it as orphaned. There is no command that deletes it
+today: `sindri apply --prune` deletes only what `sindri apply` created, and the API refuses
+to delete a repository that came from configuration. If you expect to remove repositories,
+use route 2.
 
 ### Route 2: long-form manifests and a hook Job
 
@@ -472,8 +476,8 @@ against the new one, and `apply` converges Sindri.
   try the sync stays `Failed`, and Argo CD does not start another for the same commit. Fix
   the manifest and push, or sync by hand.
 - **Changes made in Sindri are invisible to it.** Argo CD compares Kubernetes objects. A
-  repository that someone deletes through the API, or a stage list changed by hand, leaves
-  the Application `Synced` and `Healthy`. Only `sindri diff` sees it. Run it on a schedule,
+  stage list that someone changes through the API leaves the Application `Synced` and
+  `Healthy`. Only `sindri diff` sees it. Run it on a schedule,
   as above, with the same manifests, and have a failed run raise an alert. A manual sync
   then puts Sindri back.
 
@@ -497,15 +501,19 @@ namespaces, is fine. Declaring one name in both is an error:
 
 The lifecycle stages are one list for the whole server. Set them in one place only.
 
-To move a repository from one route to the other, delete it and let the new route create
-it ([ADR 17](adr/0017-config-kinds-namespaces-and-reconciliation.md)).
+A repository cannot change routes and keep its packages. From `sindri apply` to the chart's
+values, remove it from the manifests, delete it with `--prune`, and then declare it in the
+values. The other direction is not supported, because route 1 never deletes. Decide the
+route before you publish into a repository
+([ADR 17](adr/0017-config-kinds-namespaces-and-reconciliation.md)).
 
 ## Not supported
 
 - **`kubectl apply` of the manifests.** They have the shape of Kubernetes documents, but
   they are not Kubernetes objects: the cluster has no CRD for them, and the API server
-  would refuse them. A Kubernetes-native resource waits for someone who needs it; see
-  ADR 42, "Kubernetes CRDs when an adopter asks".
+  would refuse them. Custom resources are accepted in principle and will be built when
+  someone needs them. If you do, open an issue and say why
+  ([ADR 42](adr/0042-kubernetes-crds-when-an-adopter-asks.md)).
 - **`serve` reading long-form manifests, or pulling from git.** `serve --config` reads one
   `sindri.yaml`, in the short form. Long-form manifests reach a server only through
   `sindri apply`.
