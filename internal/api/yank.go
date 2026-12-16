@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"unicode/utf8"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/spj/sindri/internal/auth"
 	"github.com/spj/sindri/internal/model"
 )
@@ -21,7 +19,7 @@ const maxYankReason = 1024
 // SIN-121). twine has no yank command, so the management API is where a
 // publisher does it. The body is optional: {"reason": "..."}.
 func (a *api) yankVersion(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleWrite); !ok {
+	if _, ok := a.requireRepo(w, r, repoName(r), auth.RoleWrite); !ok {
 		return
 	}
 	var body struct {
@@ -48,7 +46,7 @@ func (a *api) yankVersion(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "reason must not contain control characters")
 		return
 	}
-	err = a.reg.YankVersion(r.Context(), chi.URLParam(r, "repo"), packageName(r), chi.URLParam(r, "version"), body.Reason, actor(r))
+	err = a.reg.YankVersion(r.Context(), repoName(r), packageName(r), versionName(r), body.Reason, actor(r))
 	if err != nil {
 		a.writeRegistryError(w, r, err)
 		return
@@ -58,10 +56,10 @@ func (a *api) yankVersion(w http.ResponseWriter, r *http.Request) {
 
 // unyankVersion clears what yankVersion set.
 func (a *api) unyankVersion(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleWrite); !ok {
+	if _, ok := a.requireRepo(w, r, repoName(r), auth.RoleWrite); !ok {
 		return
 	}
-	err := a.reg.UnyankVersion(r.Context(), chi.URLParam(r, "repo"), packageName(r), chi.URLParam(r, "version"))
+	err := a.reg.UnyankVersion(r.Context(), repoName(r), packageName(r), versionName(r))
 	if err != nil {
 		a.writeRegistryError(w, r, err)
 		return

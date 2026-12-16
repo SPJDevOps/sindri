@@ -401,6 +401,13 @@ differently:
   `sindri serve` is not supported on Windows.
 - **Each archive has an SBOM.** `sindri_<version>_<os>_<arch>.<ext>.sbom.json` is listed in
   `checksums.txt`, so the signature on that file covers it.
+- **The management API finds repositories with a slash in the name.** Write the slash as
+  `%2F`: `/api/v1/repositories/payments%2Fpython/packages`. Before 1.14 every route for one
+  repository answered 404 for such a name, blocking a digest included. Versions, filenames
+  and digests in those paths are now decoded too, and publishing a file through this API is
+  a 400 if its version or filename contains a slash. Before, an escaped character that did
+  not need escaping, such as `%2B` for `+`, could be stored as the three characters `%2B`.
+  To address such an old entry, escape its percent sign: `1.0%252Blocal`.
 - **A pre-release no longer moves `latest`.** Tags such as `v1.14.0-rc.1` publish a
   GitHub pre-release and images tagged by version only. `latest` and `latest-trivy` move
   for a final release alone. Before 1.14 the first pre-release tag would have moved them.

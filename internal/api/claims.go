@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
 )
@@ -36,7 +34,7 @@ func (a *api) releaseClaim(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "request body must be JSON with an optional reason")
 		return
 	}
-	rel, err := a.reg.ReleaseClaim(r.Context(), chi.URLParam(r, "repo"), packageName(r), actor(r), body.Reason)
+	rel, err := a.reg.ReleaseClaim(r.Context(), repoName(r), packageName(r), actor(r), body.Reason)
 	if err != nil {
 		a.writeRegistryError(w, r, err)
 		return
@@ -61,7 +59,7 @@ func (a *api) deleteHFRepoID(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "the name must be models/<org>/<name> or datasets/<org>/<name>")
 		return
 	}
-	n, err := a.reg.DeleteHFRepoID(r.Context(), chi.URLParam(r, "repo"), kind, id, actor(r))
+	n, err := a.reg.DeleteHFRepoID(r.Context(), repoName(r), kind, id, actor(r))
 	if err != nil {
 		a.writeRegistryError(w, r, err)
 		return

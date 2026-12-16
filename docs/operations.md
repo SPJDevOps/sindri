@@ -75,6 +75,22 @@ the records lost to a full buffer or a failed write ([ADR 40](adr/0040-admission
 Blobs seen within `worker.gc.grace` (24 hours by default) are always kept, which protects
 uploads in progress.
 
+## Repository names in API paths
+
+A repository in a team namespace has a slash in its name, such as `payments/python`. In a
+path under `/api/v1/repositories/`, write the slash as `%2F`, so the name stays one path
+segment:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "localhost:8080/api/v1/repositories/payments%2Fpython/packages"
+```
+
+This holds for every route there, the ones below included. A plain slash does not work. A
+reverse proxy in front of Sindri must pass `%2F` on without decoding it. Request bodies,
+query parameters and client URLs such as `/pypi/payments/python/simple/` take the plain
+name.
+
 ## Stopping one bad digest
 
 An OCI proxy keeps serving a cached digest after upstream drops it. To stop one digest in
