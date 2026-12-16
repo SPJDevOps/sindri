@@ -397,6 +397,13 @@ differently:
   so an upgrade changes nothing. To turn it on, set `admission.clientCA` in the chart, after
   the API server presents a client certificate. See
   [Authenticate the API server](kubernetes-admission.md#authenticate-the-api-server).
+- **`sindri apply -f <dir>` and `sindri diff -f <dir>` skip hidden directories.** A
+  directory below the one you name, whose name starts with a dot, is no longer read: `.git`,
+  and the `..2026_...` directory the kubelet keeps inside a mounted ConfigMap. Before 1.14,
+  `apply -f` on a mounted ConfigMap failed with `repository "shop" is declared twice`,
+  because each file was read through its link and again in that directory. A directory
+  you name yourself may start with a dot, and `-f .` works. If you kept manifests in a
+  hidden subdirectory on purpose, move them.
 
 ## Rolling back
 
