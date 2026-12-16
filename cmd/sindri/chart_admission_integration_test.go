@@ -283,3 +283,124 @@ func TestChartAdmission_PodDisruptionBudgetNeedsMoreThanOneReplica(t *testing.T)
 		})
 	}
 }
+
+// admissionPodSpec renders the chart and returns the webhook's pod spec and
+// its configuration section.
+func admissionPodSpec(t *testing.T, extra ...string) (spec map[string]any, cfg config.Admission) {
+	t.Helper()
+	_, out, err := renderChart(t, append(append([]string{"--namespace", "sindri"}, admissionArgs...), extra...)...)
+	if err != nil {
+		t.Fatalf("render: %v\n%s", err, out)
+	}
+	docs := renderDocs(t, out)
+	spec, _ = field(docs["Deployment/s-sindri-admission"], "spec", "template", "spec").(map[string]any)
+	data, _ := field(docs["ConfigMap/s-sindri-admission"], "data", "sindri.yaml").(string)
+	file := filepath.Join(t.TempDir(), "sindri.yaml")
+	if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(file)
+	if err != nil {
+		t.Fatalf("config.Load: %v\n%s", err, data)
+	}
+	return spec, loaded.Admission
+}
+
+func volumeNamed(spec map[string]any, name string) map[string]any {
+	vols, _ := spec["volumes"].([]any)
+	for _, v := range vols {
+		if vm, _ := v.(map[string]any); vm["name"] == name {
+			return vm
+		}
+	}
+	return nil
+}
+
+func mountNamed(spec map[string]any, name string) map[string]any {
+	cs, _ := spec["containers"].([]any)
+	c, _ := cs[0].(map[string]any)
+	ms, _ := c["volumeMounts"].([]any)
+	for _, m := range ms {
+		if mm, _ := m.(map[string]any); mm["name"] == name {
+			return mm
+		}
+	}
+	return nil
+}
+
+func TestChartAdmission_ClientCA(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		sourceKind string // "secret", "configMap" or "" for off
+		sourceName string
+		key        string
+		names      []string
+	}{
+		{"SecretSource", []string{"--set", "admission.clientCA.secretName=apiserver-ca"}, "secret", "apiserver-ca", "ca.crt", nil},
+		{"ConfigMapSource", []string{"--set", "admission.clientCA.configMapName=apiserver-ca"}, "configMap", "apiserver-ca", "ca.crt", nil},
+		{"CustomKeyAndNames", []string{"--set", "admission.clientCA.configMapName=apiserver-ca", "--set", "admission.clientCA.key=root.pem",
+			"--set", "admission.clientCA.names={kube-apiserver-sindri,second}"}, "configMap", "apiserver-ca", "root.pem", []string{"kube-apiserver-sindri", "second"}},
+		{"OffByDefault", nil, "", "", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, cfg := admissionPodSpec(t, tc.args...)
+			vol, mount := volumeNamed(spec, "client-ca"), mountNamed(spec, "client-ca")
+			if tc.sourceKind == "" {
+				if vol != nil || mount != nil {
+					t.Errorf("client-ca volume %v mount %v rendered with the setting off", vol, mount)
+				}
+				if cfg.TLS.ClientCAFile != "" || len(cfg.TLS.ClientNames) != 0 {
+					t.Errorf("config sets %q %v with the setting off", cfg.TLS.ClientCAFile, cfg.TLS.ClientNames)
+				}
+				return
+			}
+			if vol == nil || mount == nil {
+				t.Fatalf("volume %v mount %v, want both", vol, mount)
+			}
+			if mount["mountPath"] != "/var/run/sindri-admission/client-ca" || mount["readOnly"] != true {
+				t.Errorf("mount = %v, want read-only at /var/run/sindri-admission/client-ca", mount)
+			}
+			if _, has := mount["subPath"]; has {
+				t.Error("the mount uses subPath, so a rotated CA would never reach the pod")
+			}
+			src, _ := vol[tc.sourceKind].(map[string]any)
+			nameKey := "name"
+			if tc.sourceKind == "secret" {
+				nameKey = "secretName"
+			}
+			if src[nameKey] != tc.sourceName {
+				t.Errorf("source = %v, want %s %s", vol, tc.sourceKind, tc.sourceName)
+			}
+			want := []any{map[string]any{"key": tc.key, "path": tc.key}}
+			if !reflect.DeepEqual(src["items"], want) {
+				t.Errorf("items = %v, want only %v, so a Secret that also holds a CA key does not expose it", src["items"], want)
+			}
+			if cfg.TLS.ClientCAFile != "/var/run/sindri-admission/client-ca/"+tc.key {
+				t.Errorf("clientCAFile = %q", cfg.TLS.ClientCAFile)
+			}
+			if !reflect.DeepEqual(cfg.TLS.ClientNames, tc.names) {
+				t.Errorf("clientNames = %v, want %v", cfg.TLS.ClientNames, tc.names)
+			}
+		})
+	}
+}
+
+func TestChartAdmission_ClientCARefusesWhatIsAmbiguous(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"both sources", []string{"--set", "admission.clientCA.secretName=a", "--set", "admission.clientCA.configMapName=b"}, "admission.clientCA"},
+		{"names without a source", []string{"--set", "admission.clientCA.names={x}"}, "admission.clientCA.names"},
+		{"a misspelled value", []string{"--set", "admission.clientCA.secret=a"}, "schema"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, out, err := renderChart(t, append(append([]string{}, admissionArgs...), tc.args...)...)
+			if err == nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("render err = %v, want a refusal mentioning %q:\n%s", err, tc.want, out)
+			}
+		})
+	}
+}

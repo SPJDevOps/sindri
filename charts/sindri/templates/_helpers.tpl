@@ -181,6 +181,13 @@ the same release name in two namespaces must not collide.
 {{- if and (default dict $a.certManager).enabled (not (default dict $a.certManager.issuerRef).name) -}}
 {{- fail "admission.certManager.issuerRef.name is required when admission.certManager.enabled is true: name the cert-manager Issuer or ClusterIssuer that signs the serving certificate" -}}
 {{- end -}}
+{{- $ca := default dict $a.clientCA -}}
+{{- if and $ca.secretName $ca.configMapName -}}
+{{- fail "admission.clientCA.secretName and admission.clientCA.configMapName are both set: name exactly one place the API server's client CA comes from" -}}
+{{- end -}}
+{{- if and $ca.names (not (or $ca.secretName $ca.configMapName)) -}}
+{{- fail "admission.clientCA.names needs admission.clientCA.secretName or admission.clientCA.configMapName: names are checked on certificates from that CA" -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -196,6 +203,11 @@ nothing else. Paths match the volumes in admission-deployment.yaml.
   "listen" ":8443"
   "metricsListen" ":9090"
   "tls" (dict "certFile" "/var/run/sindri-admission/tls/tls.crt" "keyFile" "/var/run/sindri-admission/tls/tls.key") -}}
+{{- $ca := default dict $a.clientCA -}}
+{{- if or $ca.secretName $ca.configMapName -}}
+{{- $_ := set $section.tls "clientCAFile" (printf "/var/run/sindri-admission/client-ca/%s" ($ca.key | default "ca.crt")) -}}
+{{- if $ca.names }}{{- $_ := set $section.tls "clientNames" $ca.names -}}{{- end -}}
+{{- end -}}
 {{- if $a.registries }}{{- $_ := set $section "registries" $a.registries -}}{{- end -}}
 {{- if $a.cluster }}{{- $_ := set $section "cluster" $a.cluster -}}{{- end -}}
 {{- toYaml (dict "admission" $section) -}}

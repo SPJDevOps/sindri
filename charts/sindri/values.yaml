@@ -148,6 +148,23 @@ admission:
       name: ""
       kind: Issuer
       group: cert-manager.io
+  # Optional. Makes the webhook refuse callers that do not present a client
+  # certificate from this CA, so only the Kubernetes API server can ask it
+  # for decisions. Name exactly one source of the CA certificate. Only `key`
+  # of it is mounted, so a Secret that also holds the CA's private key is
+  # safe to name. Configure the API server to present a certificate FIRST:
+  # turning this on before that refuses every pod in a governed namespace.
+  # See docs/kubernetes-admission.md, "Authenticate the API server".
+  clientCA:
+    secretName: ""
+    configMapName: ""
+    # The entry in that Secret or ConfigMap that holds the PEM certificate.
+    key: ca.crt
+    # Names the client certificate must carry, as its common name or a DNS
+    # name. Set it whenever the CA signs anything besides the API server's
+    # certificate (the cluster CA signs every kubelet certificate, for
+    # one). Empty accepts any certificate from the CA.
+    names: []
   resources: {}
   nodeSelector: {}
   tolerations: []
