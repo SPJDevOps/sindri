@@ -1,11 +1,20 @@
-# goreleaser v2. Snapshot locally with:
+# goreleaser v2. Snapshot locally, without signing (which needs a GitHub
+# Actions identity) and without SBOMs (which need syft), with:
 #
-#   goreleaser release --snapshot --clean
+#   goreleaser release --snapshot --clean --skip=sign,sbom
 #
-# Releases run from .github/workflows/release.yml on a v* tag.
+# Releases run from .github/workflows/release.yml on a v* tag. That workflow
+# signs and attests the artifacts; see docs/verify.md and ADR 41.
 version: 2
 
 project_name: sindri
+
+# A final release lists its changes since the last final release, not since its
+# own release candidate. The tag being built is never ignored: the workflow
+# names it in GORELEASER_CURRENT_TAG.
+git:
+  ignore_tags:
+    - "v*-*"
 
 before:
   hooks:
@@ -17,7 +26,7 @@ builds:
     binary: sindri
     env:
       - CGO_ENABLED=0
-    goos: [linux, darwin]
+    goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
     flags:
       - -trimpath
@@ -33,6 +42,11 @@ builds:
 archives:
   - id: sindri
     formats: [tar.gz]
+    # Windows users expect a zip. The Windows build is for the client commands;
+    # `serve` is not supported there (docs/verify.md).
+    format_overrides:
+      - goos: windows
+        formats: [zip]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
@@ -43,13 +57,46 @@ archives:
 checksum:
   name_template: checksums.txt
 
+# One SBOM per archive. Checksums cover them, so the signature on
+# checksums.txt covers them too.
+sboms:
+  - id: archives
+    artifacts: archive
+
+# Keyless: cosign signs with the workflow's OIDC identity and writes the
+# certificate and the log entry into one bundle. The signature on the checksum
+# file covers every archive and SBOM it lists (ADR 41).
+signs:
+  - id: checksums
+    cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+
+# Signs both images by digest, for every tag pushed. The digest is the index's,
+# so the signature covers the per-platform manifests and the BuildKit
+# attestation manifests inside it.
+docker_signs:
+  - id: images
+    cmd: cosign
+    artifacts: ""
+    args:
+      - sign
+      - "${artifact}@${digest}"
+      - "--yes"
+
 dockers_v2:
   - id: sindri
     images:
       - ghcr.io/spjdevops/sindri
     tags:
       - "{{ .Version }}"
-      - "{{ if not .IsSnapshot }}latest{{ end }}"
+      # A snapshot or a pre-release (v1.14.0-rc.1) never moves latest.
+      - "{{ if and (not .IsSnapshot) (not .Prerelease) }}latest{{ end }}"
     dockerfile: deploy/docker/Dockerfile
     platforms:
       - linux/amd64
@@ -70,7 +117,7 @@ dockers_v2:
       - ghcr.io/spjdevops/sindri
     tags:
       - "{{ .Version }}-trivy"
-      - "{{ if not .IsSnapshot }}latest-trivy{{ end }}"
+      - "{{ if and (not .IsSnapshot) (not .Prerelease) }}latest-trivy{{ end }}"
     dockerfile: deploy/docker/Dockerfile.trivy
     platforms:
       - linux/amd64
@@ -85,6 +132,11 @@ dockers_v2:
       org.opencontainers.image.version: "{{ .Version }}"
       org.opencontainers.image.revision: "{{ .FullCommit }}"
       org.opencontainers.image.created: "{{ .Date }}"
+
+# A tag with a pre-release part (v1.14.0-rc.1) is published as a GitHub
+# pre-release, which GitHub does not offer as the latest release.
+release:
+  prerelease: auto
 
 snapshot:
   version_template: "{{ incpatch .Version }}-snapshot-{{ .ShortCommit }}"

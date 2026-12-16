@@ -164,6 +164,10 @@ jobs:
             goarch: arm64
           - goos: darwin
             goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -177,3 +181,33 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: make build
+
+  # The Windows build is for the client commands (apply, diff, config check,
+  # config show). `serve` is not supported there, so only what the client needs
+  # is tested: the TestClient_ tests, which talk to an httptest server, and the
+  # configuration loader the commands share. The job also runs the built
+  # sindri.exe, because a binary that compiles can still fail to start.
+  windows:
+    name: Windows client
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      # setup-go's own cache is enough: this is the only Windows job, and the
+      # per-job cache key of ./.github/actions/setup-go exists for jobs that
+      # share an OS.
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Test the client and the configuration loader
+        run: go test -count=1 -run 'TestClient_' ./cmd/sindri && go test -count=1 ./internal/config
+      - name: Build sindri.exe
+        run: go build -trimpath -o sindri.exe ./cmd/sindri
+      - name: Run sindri.exe
+        run: |
+          ./sindri.exe version
+          ./sindri.exe config check -f testdata/config/sindri.yaml
+          ./sindri.exe config check -f testdata/manifests

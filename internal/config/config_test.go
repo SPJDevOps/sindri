@@ -353,10 +353,13 @@ func TestConfig_AbsolutePaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if err := cfg.AbsolutePaths("/etc/sindri"); err != nil {
+	// A real directory, not "/etc/sindri": on Windows that has no drive, so
+	// filepath.Abs would add the current drive and the comparison would fail.
+	dir := t.TempDir()
+	if err := cfg.AbsolutePaths(dir); err != nil {
 		t.Fatalf("AbsolutePaths: %v", err)
 	}
-	if cfg.Storage.Path != filepath.Join("/etc/sindri", "data") {
+	if cfg.Storage.Path != filepath.Join(dir, "data") {
 		t.Fatalf("storage.path = %q, want it resolved against the configuration directory", cfg.Storage.Path)
 	}
 }

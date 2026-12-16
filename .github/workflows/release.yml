@@ -1,16 +1,19 @@
 name: Release
 
 # A v* tag publishes binaries, checksums, and a multi-architecture image to
-# ghcr.io/spjdevops/sindri, plus a `-trivy` image variant (ADR 23).
-# `goreleaser release --snapshot --clean` builds the same artifacts locally
-# without publishing anything.
+# ghcr.io/spjdevops/sindri, plus a `-trivy` image variant (ADR 23). It signs
+# and attests all of it with this workflow's GitHub OIDC identity, so nothing
+# here holds a signing key (ADR 41), and the last job checks the result the
+# way a user would (docs/verify.md).
+# `goreleaser release --snapshot --clean --skip=sign,sbom` builds the same
+# artifacts locally without publishing or signing anything.
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write   # the GitHub release and its assets
-  packages: write   # the image on ghcr.io
+# Nothing is granted by default. Each job asks for what it needs, and only the
+# jobs that sign ask for id-token and attestations.
+permissions: {}
 
 # Third-party actions are pinned to commit SHAs: this job can write releases
 # and images, so a moved tag must not be able to change what it runs.
@@ -19,6 +22,14 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write        # the GitHub release and its assets
+      packages: write        # the image on ghcr.io
+      id-token: write        # the OIDC token cosign and attestations sign with
+      attestations: write    # the provenance attestations
+    outputs:
+      image-digest: ${{ steps.digests.outputs.image }}
+      trivy-digest: ${{ steps.digests.outputs.trivy }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -27,7 +38,9 @@ jobs:
         with:
           # Kept equal to ci.yml's GO_VERSION.
           go-version: "1.27.4"
-          cache: true
+          # No build cache: a cache is written by other workflows, including
+          # pull requests, and this job builds the binaries it signs.
+          cache: false
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -35,12 +48,61 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # goreleaser runs these two. cosign signs checksums.txt and each image
+      # by digest; syft writes one SBOM per archive.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.57.2
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.18.3
           args: release --clean
         env:
+          # The tag that started this run. Without it goreleaser picks one of
+          # the commit's tags, and a final tag can share a commit with its rc.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # goreleaser writes dist/digests.txt: "<64 hex>  <image>:<tag>" for every
+      # tag it pushed, with no sha256: prefix. The plain and the -trivy image
+      # share a repository, so pick each by its version tag. Both lines must
+      # be there and well formed, or the attestation would name nothing.
+      - name: Read the image digests
+        id: digests
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          pick() {
+            awk -v name="ghcr.io/spjdevops/sindri:$1" '$2 == name { print $1; exit }' dist/digests.txt
+          }
+          image="$(pick "$version")"
+          trivy="$(pick "$version-trivy")"
+          for d in "$image" "$trivy"; do
+            [[ "$d" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no valid image digest in dist/digests.txt"; cat dist/digests.txt; exit 1; }
+          done
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "trivy=$trivy" >> "$GITHUB_OUTPUT"
+      # Build provenance for what the release publishes. The archives and SBOMs
+      # are named by checksums.txt, so one attestation covers them all.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/checksums.txt
+          create-storage-record: false
+      # push-to-registry stores the attestation beside the image, so a tool that
+      # copies referrers (oras copy -r) takes it along.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/spjdevops/sindri
+          subject-digest: sha256:${{ steps.digests.outputs.image }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/spjdevops/sindri
+          subject-digest: sha256:${{ steps.digests.outputs.trivy }}
+          push-to-registry: true
+          create-storage-record: false
 
   # The Helm chart, versioned as the release tag so that it names exactly one
   # image, and pushed only once that image exists (ADR 28).
@@ -50,7 +112,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # the chart on ghcr.io
+      packages: write        # the chart on ghcr.io
+      id-token: write        # the OIDC token cosign and the attestation sign with
+      attestations: write    # the provenance attestation
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,7 +125,18 @@ jobs:
       - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
         with:
           version: 1.4.0
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      # cosign and the attestation read the Docker credential file, which
+      # `helm registry login` does not write.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Package and push
+        id: push
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
@@ -75,7 +150,22 @@ jobs:
             printf '  artifacthub.io/prerelease: "true"\n' >> charts/sindri/Chart.yaml
           fi
           helm package charts/sindri --version "$version" --app-version "$version"
-          helm push "sindri-$version.tgz" oci://ghcr.io/spjdevops/charts
+          # helm push prints "Pushed: <ref>" and "Digest: sha256:<hex>" on
+          # stdout. Read both streams, in case a later helm moves the line.
+          helm push "sindri-$version.tgz" oci://ghcr.io/spjdevops/charts 2>&1 | tee push.txt
+          digest="$(sed -n 's/^Digest: sha256:\([0-9a-f]\{64\}\)$/\1/p' push.txt | head -n 1)"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::helm push printed no chart digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign the chart by digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "ghcr.io/spjdevops/charts/sindri@sha256:$DIGEST"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/spjdevops/charts/sindri
+          subject-digest: sha256:${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
       # Artifact Hub reads the repository metadata from the `artifacthub.io`
       # tag beside the chart versions. That metadata is what makes it show the
       # repository as a Verified Publisher. Pushing it on every release keeps
@@ -90,6 +180,27 @@ jobs:
           oras push ghcr.io/spjdevops/charts/sindri:artifacthub.io \
             --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
             artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+
+  # The check a user would run: the gate runs docs/verify.md's commands, as
+  # written, against what was just published. A release that cannot be
+  # verified fails here, even though it is already out.
+  verify:
+    name: Verify the release
+    needs: [release, chart]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Run the verification gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/verify-release-gate.sh "${GITHUB_REF_NAME#v}"
 
   # The docs site, published to GitHub Pages once the release itself is out,
   # so the site never describes a version that failed to publish (ADR 26).

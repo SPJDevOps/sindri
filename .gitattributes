@@ -1,0 +1,14 @@
+# Text files are checked out with LF on every platform. Windows Git would
+# otherwise convert them to CRLF, which breaks the shell scripts, the golden
+# files tests compare byte for byte (docs/configuration.md), and the digests
+# of any fixture that is text.
+* text=auto eol=lf
+
+# Binary fixtures and assets. Git guesses most of these right; naming them
+# means a fixture whose bytes happen to look like text is never rewritten.
+*.png binary
+*.woff2 binary
+*.tgz binary
+*.gz binary
+*.zip binary
+internal/proto/huggingface/xet/testdata/** binary
