@@ -88,6 +88,18 @@ func runAdmission(parent context.Context, cfg *config.Config, hooks admissionHoo
 		return errors.New("admission.sindriUrl: is not a URL")
 	}
 	reg := prometheus.NewRegistry()
+	interval := hooks.certCheck
+	if interval <= 0 {
+		interval = certCheckInterval
+	}
+	var authenticate func(*http.Request) error
+	if a.TLS.ClientCAFile != "" {
+		cas, err := newCAReloader(a.TLS.ClientCAFile, interval, logger)
+		if err != nil {
+			return err
+		}
+		authenticate = (&clientVerifier{cas: cas, names: a.TLS.ClientNames}).Authenticate
+	}
 	webhook, err := admission.New(admission.Options{
 		SindriURL:        sindriURL,
 		Registries:       a.Registries,
@@ -96,18 +108,15 @@ func runAdmission(parent context.Context, cfg *config.Config, hooks admissionHoo
 		EnvironmentLabel: a.EnvironmentLabel,
 		// HTTPClient is left nil: New builds one that treats a redirect as an
 		// answer and gives up after five seconds.
-		Namespaces: hooks.namespaces,
-		Metrics:    admission.NewMetrics(reg),
-		Logger:     logger,
+		Namespaces:   hooks.namespaces,
+		Authenticate: authenticate,
+		Metrics:      admission.NewMetrics(reg),
+		Logger:       logger,
 	})
 	if err != nil {
 		return err
 	}
 
-	interval := hooks.certCheck
-	if interval <= 0 {
-		interval = certCheckInterval
-	}
 	certs, err := newCertReloader(a.TLS.CertFile, a.TLS.KeyFile, interval)
 	if err != nil {
 		return err
@@ -124,16 +133,29 @@ func runAdmission(parent context.Context, cfg *config.Config, hooks admissionHoo
 		return fmt.Errorf("listening on admission.metricsListen %s: %w", a.MetricsListen, err)
 	}
 
+	tlsConfig := &tls.Config{GetCertificate: certs.GetCertificate, MinVersion: tls.VersionTLS12}
+	if authenticate != nil {
+		// The certificate is asked for, not verified, here. The handler
+		// verifies it on every request against the current pool, because
+		// kubelet probes of /healthz present no certificate (so the TLS layer
+		// cannot require one), a CA that is removed must stop open keep-alive
+		// connections and resumed sessions too (so a handshake-time check is
+		// not enough), and a wrong certificate should get a readable 403 and
+		// a metric instead of a TLS alert. The handshake still proves the
+		// caller holds the key of the certificate it presents.
+		tlsConfig.ClientAuth = tls.RequestClientCert
+	}
 	tlsServer := &http.Server{
 		Handler:           webhook.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		TLSConfig:         &tls.Config{GetCertificate: certs.GetCertificate, MinVersion: tls.VersionTLS12},
+		TLSConfig:         tlsConfig,
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	metricsServer := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
-	logger.InfoContext(ctx, "admission webhook listening", "tls", tlsListener.Addr().String(), "metrics", metricsListener.Addr().String())
+	logger.InfoContext(ctx, "admission webhook listening", "tls", tlsListener.Addr().String(), "metrics", metricsListener.Addr().String(),
+		"clientAuthentication", authenticate != nil)
 	if hooks.listening != nil {
 		hooks.listening(tlsListener.Addr().String(), metricsListener.Addr().String())
 	}

@@ -51,10 +51,14 @@ type Options struct {
 	Cluster string
 	// EnvironmentLabel is the namespace label naming its environment.
 	EnvironmentLabel string
-	HTTPClient       *http.Client
-	Namespaces       NamespaceLabeler
-	Metrics          *Metrics
-	Logger           *slog.Logger
+	// Authenticate decides whether the caller of /mutate and /validate may be
+	// answered. It runs before the request body is read. Nil accepts every
+	// caller. It is never called for /healthz.
+	Authenticate func(*http.Request) error
+	HTTPClient   *http.Client
+	Namespaces   NamespaceLabeler
+	Metrics      *Metrics
+	Logger       *slog.Logger
 }
 
 // Webhook decides admission reviews.

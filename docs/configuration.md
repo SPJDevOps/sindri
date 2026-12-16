@@ -332,6 +332,8 @@ required when the command starts, and it says which one is missing.
 | `listen` | string | Address the webhook serves TLS on. | `:8443` |
 | `tls.certFile` | string | Path to the PEM certificate chain. Required by `sindri admission`. | unset |
 | `tls.keyFile` | string | Path to the PEM private key. Required by `sindri admission`. | unset |
+| `tls.clientCAFile` | string | Path to a PEM file with the certificate of the CA that signs the Kubernetes API server's client certificate. When set, the webhook refuses `/mutate` and `/validate` calls that do not present a certificate from this CA, with a 403. `/healthz` stays open for kubelet probes. The file is re-read when it changes, so a CA can be rotated by holding the old and the new certificate together. Unset means every caller is accepted. Optional. | unset |
+| `tls.clientNames` | list of strings | Names a client certificate must carry, as its common name or one of its DNS names, exactly and without wildcards. Set it when the CA signs more than the API server's certificate: any certificate from the CA passes otherwise. Needs `clientCAFile`. Empty means any certificate from the CA. Optional. | unset |
 | `metricsListen` | string | Address the plain-HTTP `/metrics` endpoint is served on. | `:9090` |
 <!-- END GENERATED: admission -->
 

@@ -11,6 +11,8 @@ const (
 	resultAllowed = "allowed"
 	resultDenied  = "denied"
 	resultError   = "error"
+	// resultUnauthenticated is a call refused before any review was read.
+	resultUnauthenticated = "unauthenticated"
 )
 
 // Metrics are the admission process's counters, served on its /metrics.

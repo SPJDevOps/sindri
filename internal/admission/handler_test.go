@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -428,4 +430,76 @@ func TestHandler_UpdateDecidesOnlyImagesThatChanged(t *testing.T) {
 			t.Error("allowed an update with no old object")
 		}
 	})
+}
+
+// failingBody fails the test if anything reads it.
+type failingBody struct{ t *testing.T }
+
+func (b failingBody) Read([]byte) (int, error) {
+	b.t.Helper()
+	b.t.Error("the request body was read before the caller was authenticated")
+	return 0, errors.New("body must not be read")
+}
+
+func TestHandler_AuthenticateRefusesBeforeReadingTheBody(t *testing.T) {
+	for _, path := range []string{"/mutate", "/validate"} {
+		t.Run(path, func(t *testing.T) {
+			var logs bytes.Buffer
+			f := newFixture(t, func(o *Options) {
+				o.Authenticate = func(*http.Request) error { return errors.New("no client certificate") }
+				o.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, failingBody{t})
+			req.RemoteAddr = "10.1.2.3:4567"
+			f.webhook.Handler().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", rec.Code)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+				t.Errorf("content type = %q, want text/plain (an AdmissionReview answer would be a 200)", ct)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, "client certificate") || !strings.Contains(body, "CA") {
+				t.Errorf("body = %q, want a sentence about client certificates from the configured CA", body)
+			}
+			if strings.Contains(body, "no client certificate") {
+				t.Errorf("body = %q repeats the reason, which is for the log", body)
+			}
+			if !strings.Contains(logs.String(), "no client certificate") || !strings.Contains(logs.String(), "10.1.2.3:4567") {
+				t.Errorf("log = %q, want the reason and the remote address", logs.String())
+			}
+			if got := testutil.ToFloat64(f.webhook.opts.Metrics.reviews.WithLabelValues(path[1:], "unauthenticated")); got != 1 {
+				t.Errorf("unauthenticated reviews = %v, want 1", got)
+			}
+			f.sindri.mu.Lock()
+			defer f.sindri.mu.Unlock()
+			if len(f.sindri.auths) != 0 {
+				t.Errorf("Sindri saw %d requests, want none", len(f.sindri.auths))
+			}
+		})
+	}
+}
+
+func TestHandler_AuthenticateAcceptingLetsTheReviewThrough(t *testing.T) {
+	calls := 0
+	f := newFixture(t, func(o *Options) {
+		o.Authenticate = func(*http.Request) error { calls++; return nil }
+	})
+	_, out := post(t, f, "/mutate", review(t, "Pod", pod("registry.example.com/team/app:v1"), "shop"))
+	if out.Response == nil || !out.Response.Allowed || calls != 1 {
+		t.Errorf("response = %+v after %d authentications, want an allowed answer after one", out.Response, calls)
+	}
+}
+
+func TestHandler_HealthzNeverAuthenticates(t *testing.T) {
+	f := newFixture(t, func(o *Options) {
+		o.Authenticate = func(*http.Request) error { return errors.New("refused") }
+	})
+	rec := httptest.NewRecorder()
+	f.webhook.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", rec.Code)
+	}
 }

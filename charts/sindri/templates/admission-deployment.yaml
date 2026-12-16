@@ -4,6 +4,9 @@
 {{- $clusterName := include "sindri.admissionClusterName" . }}
 {{- $selector := include "sindri.admissionSelectorLabels" . }}
 {{- $a := .Values.admission }}
+{{- $ca := default dict $a.clientCA }}
+{{- $caSource := or $ca.secretName $ca.configMapName }}
+{{- $caKey := $ca.key | default "ca.crt" }}
 {{- $tag := $a.image.tag | default .Values.image.tag | default .Chart.AppVersion }}
 apiVersion: v1
 kind: ConfigMap
@@ -131,6 +134,13 @@ spec:
             - name: tls
               mountPath: /var/run/sindri-admission/tls
               readOnly: true
+            {{- if $caSource }}
+            # The whole volume, never a subPath: a subPath mount never sees a
+            # rotated CA.
+            - name: client-ca
+              mountPath: /var/run/sindri-admission/client-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -141,6 +151,24 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "sindri.admissionTLSSecret" . }}
+        {{- if $caSource }}
+        # Only the CA certificate is projected, so a Secret that also holds
+        # the CA's private key does not put it in the pod.
+        - name: client-ca
+          {{- if $ca.secretName }}
+          secret:
+            secretName: {{ $ca.secretName }}
+            items:
+              - key: {{ $caKey }}
+                path: {{ $caKey }}
+          {{- else }}
+          configMap:
+            name: {{ $ca.configMapName }}
+            items:
+              - key: {{ $caKey }}
+                path: {{ $caKey }}
+          {{- end }}
+        {{- end }}
       {{- with $a.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

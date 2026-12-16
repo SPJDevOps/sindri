@@ -63,3 +63,14 @@ cert-manager in those pipelines.
 With cert-manager, set `admission.certManager.enabled=true` and
 `admission.certManager.issuerRef.name`: the chart renders a `Certificate` and annotates the
 webhooks for cainjector, and renders no `caBundle`.
+
+By default the webhook answers any caller that can reach it. To accept only the Kubernetes
+API server, name the CA that signs the API server's client certificate with
+`admission.clientCA.secretName` or `admission.clientCA.configMapName` (exactly one; the
+chart refuses both), and the entry that holds it with `admission.clientCA.key` (default
+`ca.crt`). Only that entry is mounted. Set `admission.clientCA.names` to the common names or
+DNS names the certificate carries when the CA signs anything else. Configure the API server
+to present the certificate **before** you set this, or every pod in a governed namespace is
+refused. The steps are in [Authenticate the API
+server](https://spjdevops.github.io/sindri/kubernetes-admission.html#authenticate-the-api-server).
+Needs chart 1.14.0.

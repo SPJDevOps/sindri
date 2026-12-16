@@ -27,6 +27,10 @@ func (w *Webhook) Handler() http.Handler {
 	return mux
 }
 
+// unauthenticatedMessage is what a refused caller reads. It says what is
+// needed and not which names are accepted.
+const unauthenticatedMessage = "this webhook accepts only callers with a client certificate from its configured CA"
+
 // verdict is what one webhook decided about one request.
 type verdict struct {
 	allowed bool
@@ -38,6 +42,17 @@ type verdict struct {
 func (w *Webhook) review(name string, decide func(*http.Request, *admissionv1.AdmissionRequest, *corev1.Pod, imageSkips) verdict) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		if auth := w.opts.Authenticate; auth != nil {
+			if err := auth(r); err != nil {
+				// Not an AdmissionReview answer: a non-200 makes the API server
+				// apply the webhook's failurePolicy, and nothing reaches Sindri.
+				w.opts.Metrics.review(name, resultUnauthenticated, time.Since(start))
+				w.opts.Logger.WarnContext(r.Context(), "admission caller refused", "webhook", name,
+					"remote", r.RemoteAddr, "reason", err.Error())
+				http.Error(rw, unauthenticatedMessage, http.StatusForbidden)
+				return
+			}
+		}
 		var in admissionv1.AdmissionReview
 		body, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, maxReviewBytes))
 		if err == nil {

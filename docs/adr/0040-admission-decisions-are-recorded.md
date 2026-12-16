@@ -97,14 +97,51 @@ admission webhook. It is the second half of this decision.
 
 ## Known limit
 
-The webhook's TLS listener does not authenticate its caller: it asks for no client
-certificate. Anyone in the cluster who can reach the admission Service can send it
-AdmissionReviews. That lets them learn the digest behind a tag, within the read
-token's scope, and write misleading cluster, namespace and workload values into the
-decision log. It cannot change any decision the API server makes, because the API server
-alone acts on the answer. The remedies are a namespace-scoped read token where the
-images live in one namespace, and a NetworkPolicy that limits ingress to the admission
-pods; the guide recommends both.
+Unless the operator turns on caller authentication (below), the webhook's TLS listener
+does not authenticate its caller: it asks for no client certificate. Anyone in the
+cluster who can reach the admission Service can send it AdmissionReviews. That lets them
+learn the digest behind a tag, within the read token's scope, and write misleading
+cluster, namespace and workload values into the decision log. It cannot change any
+decision the API server makes, because the API server alone acts on the answer. The
+remedies are a namespace-scoped read token where the images live in one namespace, a
+NetworkPolicy that limits ingress to the admission pods, and, where the API server's
+files can be set, the client certificate check below; the guide recommends all three.
+
+## Caller authentication
+
+An operator can set `admission.tls.clientCAFile`, and optionally
+`admission.tls.clientNames`. It is off by default, and with it off nothing about the
+webhook changes (SIN-156).
+
+- **Optional.** The API server can present a client certificate to a webhook only through
+  an admission configuration file and a kubeconfig, which managed clusters (EKS, GKE, AKS)
+  do not let an operator write. A required setting would exclude them.
+- **The handler verifies, not the TLS layer.** The listener uses `RequestClientCert`
+  and no `ClientCAs`. Each `/mutate` and `/validate` request verifies the leaf and the
+  client's intermediates against the current CA pool, then checks the names, before the
+  body is read. The handshake still proves the caller holds the certificate's key. Three
+  reasons the check is not left to the handshake. Kubelet probes of `/healthz` present no
+  certificate, and the probes must keep passing. A CA removed from the file must stop
+  connections that are already open, and sessions that were resumed, so the check cannot
+  happen only once per connection. A wrong certificate gets a readable 403 and a
+  `result="unauthenticated"` count, not a TLS alert that the API server reports as a
+  connection failure.
+- **A refusal is a plain 403, not an AdmissionReview.** A non-200 makes the API server
+  apply the webhook's `failurePolicy`, which is `Fail`. The body says that a client
+  certificate from the configured CA is needed and does not say which names are
+  accepted. The reason and the remote address go to the log as a Warn, never the body.
+  Nothing reaches Sindri, so no decision is recorded.
+- **Names.** A leaf passes when its common name or one of its DNS names equals a
+  configured name, exactly and without wildcards. An empty common name never matches.
+  Set names whenever the CA signs more than the API server's certificate, such as the
+  cluster CA, which signs every kubelet certificate.
+- **The CA file is read strictly and reloaded.** Every PEM block must be a certificate
+  that parses, at least one is required, and trailing text is an error, because
+  `AppendCertsFromPEM` skips what it cannot read and a CA file that trusts something
+  other than its author meant is not a thing to start with. Start fails on an unusable
+  file. On a later change that is unusable, or when the file goes missing, the old pool
+  stays and a Warn is logged, because a kept CA is still trusted and the operator needs
+  to see it.
 
 ## Read side
 
@@ -153,9 +190,17 @@ reads `decisions` through the same scoping rules as everything else in the UI.
 - **An informer or `client-go` for namespace labels.** More weight than one `GET` per
   review, and a cache that delays a relabel: moving a namespace to `prod` must take
   effect at once.
-- **Mutual TLS from the API server, for now.** It needs an admission kubeconfig that
-  most managed clusters do not let you write. An optional `admission.tls.clientCAFile`
-  is a follow-up.
+- **`VerifyClientCertIfGiven` in the TLS layer.** It lets a call with no certificate
+  through, so it would have to be paired with a check in the handler anyway, and a CA
+  removed from the file would not stop open connections.
+- **`RequireAndVerifyClientCert`.** It refuses the kubelet's `/healthz` probes, which
+  carry no certificate, so the pods would never become Ready.
+- **TokenReview, or a bearer token in the API server's kubeconfig.** Both need the same
+  API server access as a client certificate, a kubeconfig the operator cannot write on a
+  managed cluster, and a second mechanism to keep alongside the certificate. One
+  mechanism is enough.
+- **A separate listener or port for probes.** Not needed: the per-request check leaves
+  `/healthz` open without one.
 - **Hand-rolled AdmissionReview JSON.** The types exist, and a mistake in this
   JSON is a hole in the gate.
 

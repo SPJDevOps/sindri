@@ -12,6 +12,8 @@ on this repository. Reports there are visible only to the maintainers.
 Include what you can:
 
 - the version (`sindri version`) and the storage backend
+- the protocol and client, with its version and operating system, if one is
+  involved
 - the steps to reproduce, or a proof of concept
 - what an attacker gains, and what they need first
 
@@ -21,8 +23,20 @@ unless you ask us not to.
 
 ## Supported versions
 
-Sindri is pre-1.0. Fixes land on `main` and in the next release. There are no
-backports to earlier releases until 1.0.
+Only the newest minor release gets security fixes. A fix lands on `main`, and
+ships as a patch of that release when it cannot wait for the next one, as
+1.13.1 did for 1.13. Older minor releases get no backports, and release
+candidates are fixed only by the release that follows them.
+
+| Version | Security fixes |
+|---|---|
+| newest minor release, at its latest patch | yes |
+| any earlier release | no, upgrade |
+| release candidates | no, move to the release |
+
+Upgrade one minor release at a time, as [Upgrading](docs/upgrading.md)
+describes. Published fixes are listed under
+[Security advisories](https://github.com/SPJDevOps/sindri/security/advisories).
 
 ## Verifying a release
 
@@ -44,13 +58,23 @@ section 2):
   repository is served from a proxy member of a virtual repository.
 - **Unverified content.** Any way bytes reach a content-addressed key under a
   digest they do not hash to.
+- **A package that is not what Sindri read.** Any upload Sindri accepts whose
+  name, version, or manifest a real client then reads differently.
+- **A gate that says yes when it should not.** Any way an artifact is promoted
+  past missing evidence, a scan above the severity ceiling, or a failed
+  signature check, or a pod runs an unapproved image in a namespace the
+  admission webhook governs.
 - **Garbage collection data loss.** Any way the collector deletes a blob that
   a tag, file, cache entry, evidence, ledger event, or in-flight push still
   needs.
 - **Authentication and authorization bypass.** Any route that skips
   `auth.Authorize`, any way an expired or revoked credential keeps working,
   or any way the browser session cookie authorizes a write.
+- **Upload URLs and tokens.** Any way a Sindri-signed Hugging Face upload URL
+  or token places content, reads it, or works outside the upload it was made for.
 - **Ledger tampering.** Any way to change or delete a `lifecycle_events` row.
+- **Release integrity.** Any way a file, image, or chart that the release
+  workflow did not build passes the checks in "Verifying a release".
 
 ## Out of scope
 
@@ -59,3 +83,5 @@ section 2):
 - Denial of service through very large uploads to an authorized write
   credential. Size limits are an operator's configuration.
 - Findings that need an administrator's credential to exploit.
+- The limits [Kubernetes admission](docs/kubernetes-admission.md#harden-it)
+  documents, such as un-governing a namespace by removing its label.
