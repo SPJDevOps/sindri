@@ -216,6 +216,12 @@ flight for `config.listen.shutdownTimeout` (20 seconds by default). Keep
 when the Deployment rolls; a single pod that stops first has no other pod to hand its
 traffic to.
 
+The admission webhook stops the same way, with the same delay. It has no volume, so it
+drains on every storage setting, and a rollout of it (an upgrade, or `kubectl rollout
+restart`) does not make the API server fail a pod that is being created. Its grace period is
+never lower than `shutdownDelaySeconds` plus 20 seconds, even when you set
+`terminationGracePeriodSeconds` lower.
+
 Each process records itself in the `instances` table with its mode, version and a hash of
 its configuration, so a replica running another version or configuration shows up there.
 Administrators see them on the UI's System page, which warns about mixed versions and

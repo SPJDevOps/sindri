@@ -31,7 +31,9 @@ podDisruptionBudget:
 # a long upload is cut and its client retries. 0 turns the delay off. The delay
 # uses the preStop sleep action, so it is rendered only on Kubernetes 1.30 or
 # later, and only when the Deployment rolls (S3, no volume): with one pod that
-# stops first, there is no other pod for the traffic to move to.
+# stops first, there is no other pod for the traffic to move to. The admission
+# webhook (admission.enabled) uses the same delay and always rolls, whatever the
+# storage; its grace period is never less than the delay plus 20s.
 shutdownDelaySeconds: 10
 terminationGracePeriodSeconds: 45
 

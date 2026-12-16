@@ -136,6 +136,30 @@ needs Kubernetes 1.30 or later.
 {{- end -}}
 
 {{/*
+The admission webhook's preStop delay in seconds, or nothing (SIN-158). The
+webhook has no volume and always rolls, so unlike the API's it does not depend
+on the storage. It honours shutdownDelaySeconds, 0 included, and the sleep
+action needs Kubernetes 1.30 or later.
+*/}}
+{{- define "sindri.admissionShutdownDelaySeconds" -}}
+{{- $delay := 10 -}}
+{{- if hasKey .Values "shutdownDelaySeconds" -}}{{- $delay = int .Values.shutdownDelaySeconds -}}{{- end -}}
+{{- if and (gt $delay 0) (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}{{ $delay }}{{- end -}}
+{{- end -}}
+
+{{/*
+The webhook's grace period: the delay, plus the 15 seconds its server waits for
+requests in flight, plus 5 spare. A terminationGracePeriodSeconds set higher is
+kept; a lower one is raised, so the webhook is never killed mid-drain.
+*/}}
+{{- define "sindri.admissionTerminationGracePeriodSeconds" -}}
+{{- $floor := add 20 (int (include "sindri.admissionShutdownDelaySeconds" . | default 0)) | int -}}
+{{- $set := 0 -}}
+{{- if hasKey .Values "terminationGracePeriodSeconds" -}}{{- $set = int .Values.terminationGracePeriodSeconds -}}{{- end -}}
+{{- max $floor $set -}}
+{{- end -}}
+
+{{/*
 The admission webhook (SIN-40). Its objects carry their own selector labels so
 that neither the API Deployment's selector nor the Service's matches them.
 */}}
