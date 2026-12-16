@@ -24,6 +24,13 @@ unless you ask us not to.
 Sindri is pre-1.0. Fixes land on `main` and in the next release. There are no
 backports to earlier releases until 1.0.
 
+## Verifying a release
+
+Releases from 1.14.0 on are signed with Sigstore by the release workflow, and carry
+build provenance. Check the archives, images, and chart with the commands in
+[Verifying a release](https://spjdevops.github.io/sindri/verify.html)
+([docs/verify.md](docs/verify.md)). Earlier releases are not signed.
+
 ## What we especially want to hear about
 
 These are the properties the design exists to protect (ARCHITECTURE.md

@@ -130,7 +130,8 @@ The full documentation is at **<https://spjdevops.github.io/sindri/>**.
   [Kubernetes with Helm](https://spjdevops.github.io/sindri/deploy/helm.html), and
   [TLS behind a reverse proxy](https://spjdevops.github.io/sindri/deploy/reverse-proxy.html)
 - **Run it:** [backups, alerts, and sizing](https://spjdevops.github.io/sindri/operations.html),
-  and [upgrading](https://spjdevops.github.io/sindri/upgrading.html)
+  [upgrading](https://spjdevops.github.io/sindri/upgrading.html), and
+  [verifying a release](https://spjdevops.github.io/sindri/verify.html)
 - **Why it is built this way:** [ARCHITECTURE.md](ARCHITECTURE.md), the
   [decision records](https://spjdevops.github.io/sindri/adr/index.html), and the
   [roadmap](roadmap.md)

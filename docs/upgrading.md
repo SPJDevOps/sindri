@@ -367,6 +367,21 @@ differently:
   noisy and safe: it deletes nothing it should keep. Those blobs are not reclaimed until you
   upgrade again.
 
+## Behaviour changes in 1.14
+
+- **Releases are signed and attested.** From 1.14.0, `checksums.txt`, both images, and
+  the Helm chart carry a keyless Sigstore signature from the release workflow, and a build
+  provenance attestation. Nothing changes for a running server. To check what you
+  download, see [Verifying a release](verify.md). Earlier releases are not signed.
+- **There is a Windows build of the client.** The release has `sindri_<version>_windows_amd64.zip`
+  and `windows_arm64.zip`, with `sindri.exe`. It is for `apply`, `diff`, and `config`.
+  `sindri serve` is not supported on Windows.
+- **Each archive has an SBOM.** `sindri_<version>_<os>_<arch>.<ext>.sbom.json` is listed in
+  `checksums.txt`, so the signature on that file covers it.
+- **A pre-release no longer moves `latest`.** Tags such as `v1.14.0-rc.1` publish a
+  GitHub pre-release and images tagged by version only. `latest` and `latest-trivy` move
+  for a final release alone. Before 1.14 the first pre-release tag would have moved them.
+
 ## Rolling back
 
 Every migration stays backward compatible for one release, so the previous
@@ -400,6 +415,9 @@ under a job kind 1.5.1 does not run, and are sent if you upgrade again.
 Rolling back from 1.11 to 1.10 needs no configuration change. Xet upload stops, and a
 client with `hf_xet` fails until it sets `HF_HUB_DISABLE_XET=1`. See
 [Behaviour changes in 1.11](#behaviour-changes-in-111) for the garbage-collection errors.
+
+Rolling back from 1.14 to 1.13 needs no configuration change. The signatures stay in the
+registry and in the public log, unused.
 
 Rolling back further than one release is not supported without restoring the
 backup taken before the upgrade.

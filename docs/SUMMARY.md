@@ -15,6 +15,7 @@
 - [Notifications](notifications.md)
 - [Configuration reference](configuration.md)
 - [Upgrading](upgrading.md)
+- [Verifying a release](verify.md)
 
 # Deploying
 
@@ -73,3 +74,4 @@
   - [38. Integration tests run in four CI shards from template databases](adr/0038-integration-test-shards-and-template-databases.md)
   - [39. Shared upload sessions, split serve modes, and several replicas](adr/0039-shared-upload-sessions-split-serve-modes-and-several-replicas.md)
   - [40. Admission decisions are recorded, and the webhook that asks for them](adr/0040-admission-decisions-are-recorded.md)
+  - [41. Releases are signed keyless, with the release workflow's GitHub identity](adr/0041-keyless-release-signing.md)
