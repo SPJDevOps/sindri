@@ -37,7 +37,7 @@
 # becomes localhost:30500, a NodePort the kubelet reaches over plain HTTP.
 #
 # SINDRI_GATE_IMAGE tests an image that is already built; KEEP_CLUSTER=1 leaves
-# the cluster up.
+# the cluster up; SINDRI_GATE_FORWARD_PORT moves the local port-forward off 8080.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -53,7 +53,7 @@ SOURCE_IMAGE="alpine:3.20"
 CURL_IMAGE="curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69"
 NODE_PORT=30500
 REGISTRY="localhost:${NODE_PORT}"
-FORWARD_PORT=8080
+FORWARD_PORT="${SINDRI_GATE_FORWARD_PORT:-8080}"
 IMAGE="${SINDRI_GATE_IMAGE:-}"
 WORK="$(mktemp -d)"
 PIDS=()
