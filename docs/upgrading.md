@@ -393,6 +393,10 @@ differently:
 - **A pre-release no longer moves `latest`.** Tags such as `v1.14.0-rc.1` publish a
   GitHub pre-release and images tagged by version only. `latest` and `latest-trivy` move
   for a final release alone. Before 1.14 the first pre-release tag would have moved them.
+- **The admission webhook can authenticate the API server.** Optional, and off by default,
+  so an upgrade changes nothing. To turn it on, set `admission.clientCA` in the chart, after
+  the API server presents a client certificate. See
+  [Authenticate the API server](kubernetes-admission.md#authenticate-the-api-server).
 
 ## Rolling back
 
@@ -428,8 +432,11 @@ Rolling back from 1.11 to 1.10 needs no configuration change. Xet upload stops, 
 client with `hf_xet` fails until it sets `HF_HUB_DISABLE_XET=1`. See
 [Behaviour changes in 1.11](#behaviour-changes-in-111) for the garbage-collection errors.
 
-Rolling back from 1.14 to 1.13 needs no configuration change. The signatures stay in the
-registry and in the public log, unused.
+Rolling back from 1.14 to 1.13 needs no configuration change, with one exception. If you
+turned on admission client authentication, remove `admission.tls.clientCAFile` and
+`admission.tls.clientNames` from the webhook's configuration first (in the chart, unset
+`admission.clientCA`), because 1.13 refuses a file with keys it does not know. The
+signatures stay in the registry and in the public log, unused.
 
 Rolling back further than one release is not supported without restoring the
 backup taken before the upgrade.
