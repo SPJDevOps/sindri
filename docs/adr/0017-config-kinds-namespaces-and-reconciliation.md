@@ -1,7 +1,7 @@
 # 17. Config kinds, namespaces, and reconciliation
 
 - **Status:** Accepted
-- **Date:** 2026-10-02
+- **Date:** 2026-10-02, amended 2026-12-16 (deleting an orphan of the file)
 - **Relates to:** [ADR 5](0005-configuration-as-code.md), [ADR 7](0007-config-surface-short-and-long-form.md),
   [ADR 9](0009-one-configuration-loader-from-m1.md), [ADR 15](0015-upstream-credentials-source-deferred-to-m7.md),
   [ADR 16](0016-lifecycle-gates-and-evidence-in-v1.md), roadmap M7
@@ -90,6 +90,32 @@ backs `remote.Credentials` through an atomically swapped store. An unknown
 reference fails `config check` (when the file carries the section) and every
 reconcile. `config show` redacts secrets. A reload installs new credentials
 before reconciling and restores the old ones if the reconcile fails.
+
+## Amendment, 2026-12-16: deleting an orphan of the file
+
+`serve --config` never deletes, `--prune` deletes only what `sindri apply` created, and the
+API refused every config-managed row. So nothing could delete a repository once it had left
+`sindri.yaml` (SIN-160).
+
+**The API may delete an orphan of the file.** The reconcile that finds a repository of
+`source: file` missing from the file writes `orphaned` into `repositories.config`. Listing
+it again clears the mark. `DELETE /api/v1/repositories/{name}` then deletes it, for a global
+administrator only. This does not start a fight over the row, because the owner has let go
+of it.
+
+- **A file with no desired state orphans everything it declared before.** Otherwise removing
+  the last repository, and the section with it, would leave it undeletable.
+- **An orphan something still names is refused (`IN_USE`):** a member of a virtual
+  repository, or a mandatory repository of the stored `OrgPolicy`. Deleting it would make the
+  next reconcile fail validation, and with it the next start of the server. Ledger history
+  still refuses too (`HAS_HISTORY`).
+- **The check and the delete hold the reconcile lock,** so no replica can declare the
+  repository again in between. A replica that later reads an old file still re-creates it,
+  empty.
+- **Orphans of `sindri apply` are not included.** `--prune` deletes those.
+
+Rejected: a dedicated command, which would be a second way to do what the API does. A
+supported handover between the two triggers is planned separately (SIN-161).
 
 ## Consequences
 

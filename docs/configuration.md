@@ -540,5 +540,7 @@ Optional. Absent means every team declares freely. Only one may exist.
 
 The reconciler owns rows marked `managed_by = config`, and records which trigger owns
 each: `serve --config` or `sindri apply`. The API, the reconciler, and the two triggers
-never change a row another owns. The reconciler never deletes without `--prune`. See
+never change a row another owns, with one exception: an administrator may delete, through
+the API, a repository that `sindri.yaml` no longer lists. The reconciler never deletes
+without `--prune`. See
 [ADR 17](adr/0017-config-kinds-namespaces-and-reconciliation.md).

@@ -112,8 +112,9 @@ no manifest form and appear in `testdata/config/sindri.yaml` only.
 
 The reconciler owns rows with `managed_by = config`, and records which trigger owns
 each (`serve --config` or `sindri apply`). The API, the reconciler, and the two
-triggers never change a row another owns. The reconciler never deletes without
-`--prune` (ADR 17).
+triggers never change a row another owns, except that an administrator may delete
+through the API a repository `sindri.yaml` no longer lists. The reconciler never
+deletes without `--prune` (ADR 17).
 
 ## Security rules
 

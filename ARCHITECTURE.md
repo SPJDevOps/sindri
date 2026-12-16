@@ -763,9 +763,9 @@ trigger changes the other's.
 
 A reconcile is one transaction: policy, stages, and repositories commit together.
 `sindri diff` is the same reconcile, rolled back. A config-managed repository that the
-configuration no longer lists is reported as orphaned. Only `sindri apply --prune` deletes,
-and only what `sindri apply` created, so removing a line from a manifest never silently
-deletes packages. A repository's type and protocol are immutable. Changing either is a
+configuration no longer lists is reported as orphaned. `sindri apply --prune` deletes what
+`sindri apply` created, and an administrator deletes an orphan of `sindri.yaml` through the
+API, so removing a line from a manifest never silently deletes packages. A repository's type and protocol are immutable. Changing either is a
 deliberate delete and re-create.
 
 ### 8.5 Power without inheritance chains

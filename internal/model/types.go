@@ -80,6 +80,9 @@ type Repository struct {
 	// Source records which reconciler trigger owns a config-managed row:
 	// SourceFile (serve --config) or SourceApply (sindri apply).
 	Source string
+	// Orphaned says that sindri.yaml declared this repository once and no longer
+	// lists it. Only then may the management API delete it (ADR 17).
+	Orphaned bool
 	// Access lists the groups that may read and write. It travels on the
 	// repository row so authorizing a request needs no second lookup.
 	Access Access

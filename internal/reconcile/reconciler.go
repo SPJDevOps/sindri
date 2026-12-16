@@ -106,8 +106,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, m *config.Manifests, opts Op
 	// transaction scoped: it is released by the commit or rollback, including
 	// when the process dies, and is the first statement so that the snapshot is
 	// read after it is held.
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('sindri.reconcile'))"); err != nil {
-		return res, fmt.Errorf("taking the reconcile lock: %w", err)
+	if err := registry.LockReconcile(ctx, tx); err != nil {
+		return res, err
 	}
 	q := r.db.Queries().WithTx(tx)
 
@@ -201,6 +201,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, m *config.Manifests, opts Op
 		return res, fmt.Errorf("committing reconcile: %w", err)
 	}
 	return res, nil
+}
+
+// OrphanFileRepositories marks every repository that sindri.yaml declared as
+// orphaned and returns their names. It is the reconcile of a file with no desired
+// state at all, and validates nothing: there is nothing in the file to be wrong.
+func (r *Reconciler) OrphanFileRepositories(ctx context.Context) ([]string, error) {
+	tx, err := r.db.Pool().Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("beginning reconcile: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := registry.LockReconcile(ctx, tx); err != nil {
+		return nil, err
+	}
+	ch, err := r.reg.ApplyConfig(ctx, r.db.Queries().WithTx(tx), nil, registry.ApplyOptions{
+		Source: model.SourceFile, Namespaces: []string{""},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing reconcile: %w", err)
+	}
+	return ch.Orphaned, nil
 }
 
 func (r *Reconciler) storedPolicy(ctx context.Context, q *db.Queries) (*config.OrgPolicy, error) {

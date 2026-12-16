@@ -401,6 +401,11 @@ differently:
   `sindri serve` is not supported on Windows.
 - **Each archive has an SBOM.** `sindri_<version>_<os>_<arch>.<ext>.sbom.json` is listed in
   `checksums.txt`, so the signature on that file covers it.
+- **A repository removed from `sindri.yaml` can be deleted.** Once the server has read the
+  file without it, an administrator deletes it with `DELETE /api/v1/repositories/{name}`.
+  Before, nothing could. This includes a file whose `repos:` section is gone: everything it
+  declared before is now orphaned, still served, and deletable. See
+  [GitOps](gitops.md).
 - **A pre-release no longer moves `latest`.** Tags such as `v1.14.0-rc.1` publish a
   GitHub pre-release and images tagged by version only. `latest` and `latest-trivy` move
   for a final release alone. Before 1.14 the first pre-release tag would have moved them.

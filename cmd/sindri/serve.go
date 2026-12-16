@@ -266,9 +266,6 @@ func (a *app) reloadLoop(ctx context.Context, path string, running *config.Confi
 			}
 		}
 		a.auth.SetAdmins(next.Auth.Admins)
-		if running.Desired != nil && next.Desired == nil {
-			a.logger.WarnContext(ctx, "the configuration no longer declares repos or lifecycle; config-managed repositories are left as they are")
-		}
 		running = appliedConfig(booted, next)
 		a.setConfigHash(ctx, running)
 	}

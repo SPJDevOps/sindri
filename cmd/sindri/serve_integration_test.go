@@ -180,6 +180,43 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// The whole way out for a repository that came from sindri.yaml (SIN-160): the API
+// refuses to delete it, a reload without it allows that, and so does a file whose
+// repos section is gone.
+func TestServe_AnOrphanOfTheFileCanBeDeleted(t *testing.T) {
+	s := startServe(t, testsupport.StartPostgres(t), `
+# --- desired
+repos:
+  keep: { protocol: pypi }
+  old:  { protocol: pypi }
+`, nil)
+	remove := func(name string) int {
+		return s.request(http.MethodDelete, "/api/v1/repositories/"+name, nil, bearer(bootstrapToken)).status
+	}
+	orphaned := func(name string) func() bool {
+		return func() bool {
+			r := s.request(http.MethodGet, "/api/v1/repositories/"+name, nil, bearer(bootstrapToken))
+			return strings.Contains(string(r.body), `"orphaned":true`)
+		}
+	}
+	if got := remove("old"); got != http.StatusConflict {
+		t.Fatalf("deleting a declared repository: %d, want 409", got)
+	}
+	s.rewrite("\nrepos:\n  keep: { protocol: pypi }\n")
+	eventually(t, "the reload to orphan old", orphaned("old"))
+	if got := remove("old"); got != http.StatusNoContent {
+		t.Fatalf("deleting the orphan: %d, want 204", got)
+	}
+	if got := remove("keep"); got != http.StatusConflict {
+		t.Fatalf("deleting the repository still declared: %d, want 409", got)
+	}
+	s.rewrite("\n")
+	eventually(t, "the reload to orphan keep", orphaned("keep"))
+	if got := remove("keep"); got != http.StatusNoContent {
+		t.Fatalf("deleting the last orphan: %d, want 204", got)
+	}
+}
+
 // Gate test 3: `serve --config` creates the declared repositories before it
 // listens, with no apply step, and a reload signal re-reconciles. A reload
 // that fails to load keeps the running state.

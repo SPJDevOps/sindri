@@ -304,11 +304,27 @@ Argo CD renders the chart, the ConfigMap changes, its checksum is in the pod tem
 (`checksum/config`), so the Deployment rolls, and the new pod reconciles the file on
 startup. No reloader is needed.
 
-**This route never deletes a repository.** One you remove from the file stays on the server
-with its packages, and each start logs it as orphaned. There is no command that deletes it
-today: `sindri apply --prune` deletes only what `sindri apply` created, and the API refuses
-to delete a repository that came from configuration. If you expect to remove repositories,
-use route 2, and run `sindri apply --prune` by hand when you remove one.
+**This route never deletes a repository by itself.** One you remove from the file stays on
+the server with its packages, and goes on serving them. Each start logs it as orphaned, and
+`GET /api/v1/repositories/{name}` shows `"orphaned": true`. An administrator can then delete
+it, packages included:
+
+```bash
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "https://sindri.example.com/api/v1/repositories/old-python"
+```
+
+Write a slash in the name as `%2F`. The API answers 409 and deletes nothing when:
+
+- the file still lists the repository, or the server has not read the new file yet
+  (`CONFIG_MANAGED`),
+- a virtual repository has it as a member, or the organisation policy lists it as mandatory
+  (`IN_USE`),
+- it has promotion history (`HAS_HISTORY`).
+
+Finish the rollout first. A pod that starts later with an old file creates the repository
+again, empty. `sindri apply --prune` does not delete these repositories: it deletes only
+what `sindri apply` created.
 
 ### Route 2: long-form manifests and a hook Job
 
@@ -542,8 +558,9 @@ The lifecycle stages are one list for the whole server. Set them in one place on
 A repository cannot change routes and keep its packages. From `sindri apply` to the chart's
 values, remove it from the manifests, delete it with `--prune` (see
 [Removing a repository](#removing-a-repository) if it is the last in its namespace), and
-then declare it in the values. The other direction is not supported, because route 1 never deletes. Decide the
-route before you publish into a repository
+then declare it in the values. From the values to `sindri apply`, remove it from the values,
+delete it through the API once the server reports it as orphaned, and then apply it. Both
+lose the packages, so decide the route before you publish into a repository
 ([ADR 17](adr/0017-config-kinds-namespaces-and-reconciliation.md)).
 
 ## Not supported

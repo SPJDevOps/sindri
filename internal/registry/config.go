@@ -33,6 +33,10 @@ var (
 	// ErrConfigManaged means the management API tried to change a repository
 	// the reconciler owns. The change belongs in the configuration.
 	ErrConfigManaged = errors.New("repository is managed by configuration")
+
+	// ErrInUse means a delete would remove an orphaned repository that other
+	// configuration still names, which would make the next reconcile fail.
+	ErrInUse = errors.New("repository is still in use")
 )
 
 // repoConfig is the repositories.config column. It is read on every request
@@ -42,6 +46,9 @@ type repoConfig struct {
 	Source          string       `json:"source,omitempty"`
 	Access          model.Access `json:"access"`
 	LifecycleStages *[]string    `json:"lifecycleStages,omitempty"`
+	// Orphaned is set by the reconcile that finds a repository of SourceFile
+	// missing from the file. Declaring it again rewrites the column without it.
+	Orphaned bool `json:"orphaned,omitempty"`
 }
 
 // parseRepoConfig reads the column. A row written before M7 holds "{}", which
@@ -52,6 +59,7 @@ func parseRepoConfig(raw []byte) struct {
 	Source    string
 	Access    model.Access
 	Lifecycle *model.RepoLifecycle
+	Orphaned  bool
 } {
 	var rc repoConfig
 	_ = json.Unmarshal(raw, &rc) // a malformed column grants nothing, which is the safe reading
@@ -60,7 +68,8 @@ func parseRepoConfig(raw []byte) struct {
 		Source    string
 		Access    model.Access
 		Lifecycle *model.RepoLifecycle
-	}{Namespace: rc.Namespace, Source: rc.Source, Access: rc.Access}
+		Orphaned  bool
+	}{Namespace: rc.Namespace, Source: rc.Source, Access: rc.Access, Orphaned: rc.Orphaned}
 	if rc.LifecycleStages != nil {
 		out.Lifecycle = &model.RepoLifecycle{Stages: *rc.LifecycleStages}
 	}
@@ -283,6 +292,11 @@ func (r *Registry) ApplyConfig(ctx context.Context, q *db.Queries, desired []Des
 		}
 		ch.Orphaned = append(ch.Orphaned, row.Name)
 		if !opts.Prune {
+			if opts.Source == model.SourceFile && !rc.Orphaned {
+				if err := markOrphaned(ctx, q, row); err != nil {
+					return ch, err
+				}
+			}
 			continue
 		}
 		if _, err := q.DeleteRepositoryByName(ctx, row.Name); err != nil {
@@ -299,6 +313,72 @@ func (r *Registry) ApplyConfig(ctx context.Context, q *db.Queries, desired []Des
 	slices.Sort(ch.Pruned)
 	slices.SortFunc(ch.Updated, func(a, b RepositoryChange) int { return strings.Compare(a.Name, b.Name) })
 	return ch, nil
+}
+
+// markOrphaned records that the file no longer lists row, keeping the rest of its
+// configuration: it goes on serving with the same access until someone deletes it.
+func markOrphaned(ctx context.Context, q *db.Queries, row db.Repository) error {
+	var rc repoConfig
+	if err := json.Unmarshal(row.Config, &rc); err != nil {
+		return fmt.Errorf("reading the configuration of %s: %w", row.Name, err)
+	}
+	rc.Orphaned = true
+	cfg, err := json.Marshal(rc)
+	if err != nil {
+		return fmt.Errorf("encoding the configuration of %s: %w", row.Name, err)
+	}
+	if _, err := q.UpdateRepositoryConfig(ctx, db.UpdateRepositoryConfigParams{ID: row.ID, Config: cfg, Locked: row.Locked}); err != nil {
+		return fmt.Errorf("marking %s as orphaned: %w", row.Name, err)
+	}
+	return nil
+}
+
+// LockReconcile makes the caller's transaction the only one that reconciles, or
+// deletes a config-managed repository, across every replica. The lock goes with
+// the commit or rollback, including when the process dies.
+func LockReconcile(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('sindri.reconcile'))"); err != nil {
+		return fmt.Errorf("taking the reconcile lock: %w", err)
+	}
+	return nil
+}
+
+// deletableOrphan refuses to delete a config-managed repository unless the file
+// that declared it has stopped listing it and nothing else names it.
+func (r *Registry) deletableOrphan(ctx context.Context, q *db.Queries, repo model.Repository) error {
+	switch {
+	case repo.Source == model.SourceApply:
+		return fmt.Errorf("%w: sindri apply manages %s; remove it from the manifests and run sindri apply --prune", ErrConfigManaged, repo.Name)
+	case !repo.Orphaned:
+		return fmt.Errorf("%w: remove %s from sindri.yaml and restart or reload the server, then delete it", ErrConfigManaged, repo.Name)
+	}
+	members, err := q.ListAllRepositoryMembers(ctx)
+	if err != nil {
+		return fmt.Errorf("listing members: %w", err)
+	}
+	for _, m := range members {
+		if m.MemberName == repo.Name {
+			return fmt.Errorf("%w: %s is a member of %s; remove it there first", ErrInUse, repo.Name, m.VirtualName)
+		}
+	}
+	raw, err := r.OrgPolicyJSON(ctx, q)
+	if err != nil || raw == nil {
+		return err
+	}
+	var policy struct {
+		MandatoryRepos []struct {
+			Name string `json:"name"`
+		} `json:"mandatoryRepos"`
+	}
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		return fmt.Errorf("decoding stored organisation policy: %w", err)
+	}
+	for _, m := range policy.MandatoryRepos {
+		if m.Name == repo.Name {
+			return fmt.Errorf("%w: the organisation policy lists %s as mandatory; remove it there first", ErrInUse, repo.Name)
+		}
+	}
+	return nil
 }
 
 func (c *Changes) recordFields(name string, fields []FieldChange) {

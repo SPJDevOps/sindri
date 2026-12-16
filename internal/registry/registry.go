@@ -184,28 +184,41 @@ func (r *Registry) ListRepositories(ctx context.Context, p ListRepositoriesParam
 	return page, nil
 }
 
-// DeleteRepository removes an API-managed repository and cascades its
-// placements in the database. Blob bytes are left for garbage collection
-// (never cas.Delete). A config-managed repository is refused: removing it from
-// the configuration and pruning is the only way it goes, or the next
-// reconcile would quietly bring it back.
+// DeleteRepository removes a repository and cascades its placements in the
+// database. Blob bytes are left for garbage collection (never cas.Delete). A
+// config-managed repository goes only once sindri.yaml no longer lists it, or the
+// next reconcile would quietly bring it back. The check and the delete share the
+// reconcile lock, so a reconcile cannot declare it again in between.
 func (r *Registry) DeleteRepository(ctx context.Context, name string) error {
-	repo, err := r.GetRepository(ctx, name)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
+		return fmt.Errorf("beginning delete of %s: %w", name, err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := LockReconcile(ctx, tx); err != nil {
 		return err
 	}
-	if repo.ManagedBy == model.ManagedByConfig {
-		return fmt.Errorf("%w: %s cannot be deleted here; if sindri apply created it, remove it from the manifests and run sindri apply --prune", ErrConfigManaged, name)
+	q := r.q.WithTx(tx)
+	row, err := q.GetRepositoryByName(ctx, name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
 	}
-	n, err := r.q.DeleteRepositoryByName(ctx, name)
 	if err != nil {
+		return fmt.Errorf("looking up repository %s: %w", name, err)
+	}
+	if repo := repositoryFromRow(row); repo.ManagedBy == model.ManagedByConfig {
+		if err := r.deletableOrphan(ctx, q, repo); err != nil {
+			return err
+		}
+	}
+	if _, err := q.DeleteRepositoryByName(ctx, name); err != nil {
 		if isForeignKeyViolation(err, "lifecycle_events_repo_id_fkey") {
 			return fmt.Errorf("%w: %s has promotion events and cannot be deleted", ErrHasHistory, name)
 		}
 		return fmt.Errorf("deleting repository %s: %w", name, err)
 	}
-	if n == 0 {
-		return ErrNotFound
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing delete of %s: %w", name, err)
 	}
 	return nil
 }
@@ -857,6 +870,7 @@ func repositoryFromColumns(id uuid.UUID, name, typ, protocol string, cfg []byte,
 		CreatedAt: created,
 		Namespace: rc.Namespace,
 		Source:    rc.Source,
+		Orphaned:  rc.Orphaned,
 		Access:    rc.Access,
 		Lifecycle: rc.Lifecycle,
 	}
