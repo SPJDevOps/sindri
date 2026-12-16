@@ -254,6 +254,8 @@ func TestCAReloader_RefusesToStartWithoutAUsableFile(t *testing.T) {
 		{"OtherBlockType", []byte(notCA)},
 		{"GoodCertificateThenOtherBlock", append(good.pem(), []byte(notCA)...)},
 		{"GoodCertificateThenGarbage", append(good.pem(), []byte("garbage\n")...)},
+		{"DamagedCertificateThenGood", append([]byte("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"), good.pem()...)},
+		{"CutOffCertificateThenGood", append([]byte("-----BEGIN CERTIFICATE-----\nAAAA\n"), good.pem()...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "ca.crt")
@@ -266,6 +268,13 @@ func TestCAReloader_RefusesToStartWithoutAUsableFile(t *testing.T) {
 			}
 		})
 	}
+	t.Run("CommentBeforeACertificateIsFine", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ca.crt")
+		writeFile(t, path, append([]byte("subject=CN = good\n"), good.pem()...))
+		if _, err := newCAReloader(path, time.Second, discardLogger()); err != nil {
+			t.Errorf("newCAReloader: %v", err)
+		}
+	})
 	t.Run("TrailingWhitespaceIsFine", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "ca.crt")
 		writeFile(t, path, append(good.pem(), '\n', '\n', ' '))
@@ -532,6 +541,45 @@ func TestRunAdmission_ACARemovedFromTheFileStopsAnOpenConnection(t *testing.T) {
 	}
 	if status != http.StatusForbidden {
 		t.Errorf("call after the CA changed = %d on the same connection, want 403", status)
+	}
+}
+
+func TestRunAdmission_ACARemovedFromTheFileStopsAResumedSession(t *testing.T) {
+	oldCA, newCA := newTestCA(t, "old"), newTestCA(t, "new")
+	cert := oldCA.issue(t, leafOptions{cn: "kube-apiserver-sindri"})
+	w := startWebhook(t, oldCA.pem(), nil)
+	client := &http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true, // a new connection, and so a resumption, per call
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // the test certificate is self-signed
+			Certificates:       []tls.Certificate{cert},
+			ClientSessionCache: tls.NewLRUClientSessionCache(1),
+		},
+	}}
+	call := func() (status int, resumed bool) {
+		resp, err := do(t, client, http.MethodPost, "https://"+w.tlsAddr+"/validate", emptyReview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.TLS.DidResume
+	}
+	if status, _ := call(); status != http.StatusOK {
+		t.Fatalf("first call = %d, want 200", status)
+	}
+	if status, resumed := call(); status != http.StatusOK || !resumed {
+		t.Fatalf("second call = %d resumed=%v, want 200 on a resumed session", status, resumed)
+	}
+
+	writeFile(t, w.caFile, newCA.pem())
+	time.Sleep(100 * time.Millisecond) // past the 10ms check interval
+	status, resumed := call()
+	if !resumed {
+		t.Fatal("the session was not resumed, so the test proves nothing about resumption")
+	}
+	if status != http.StatusForbidden {
+		t.Errorf("call after the CA changed = %d on a resumed session, want 403", status)
 	}
 }
 

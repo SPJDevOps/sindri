@@ -61,9 +61,13 @@ func (r *caReloader) load() error {
 // skips what it cannot read, and a CA file that trusts less or more than its
 // author meant is not something to start with. Every block must be a
 // certificate that parses, at least one must be there, and nothing but
-// whitespace may follow.
+// whitespace may follow. Comments before a certificate, as openssl writes
+// them, are allowed.
 func parseCAPool(data []byte) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
+	// pem.Decode skips a damaged block when a good one follows it, so the
+	// blocks it returns are counted against the ones the file begins.
+	begun := bytes.Count(data, []byte("-----BEGIN"))
 	count := 0
 	for {
 		block, rest := pem.Decode(data)
@@ -86,6 +90,9 @@ func parseCAPool(data []byte) (*x509.CertPool, error) {
 	}
 	if count == 0 {
 		return nil, errors.New("holds no certificate")
+	}
+	if count != begun {
+		return nil, fmt.Errorf("begins %d PEM blocks but only %d can be read", begun, count)
 	}
 	return pool, nil
 }

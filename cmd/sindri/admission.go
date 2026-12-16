@@ -154,7 +154,8 @@ func runAdmission(parent context.Context, cfg *config.Config, hooks admissionHoo
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	metricsServer := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
-	logger.InfoContext(ctx, "admission webhook listening", "tls", tlsListener.Addr().String(), "metrics", metricsListener.Addr().String())
+	logger.InfoContext(ctx, "admission webhook listening", "tls", tlsListener.Addr().String(), "metrics", metricsListener.Addr().String(),
+		"clientAuthentication", authenticate != nil)
 	if hooks.listening != nil {
 		hooks.listening(tlsListener.Addr().String(), metricsListener.Addr().String())
 	}
