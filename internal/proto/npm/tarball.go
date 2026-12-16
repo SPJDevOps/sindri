@@ -632,7 +632,7 @@ func checkEntryName(name string, isDir bool) error {
 // folded because the filesystem installing the package may fold it, and the NTFS
 // short name counts for the same reason: where 8.3 names are on, writing
 // PACKAG~1.JSO writes package.json. The name is also read the way pnpm rewrites it
-// on Windows, where package.json? and con/package.json both become package.json.
+// on Windows, where package.json? becomes package.json and con/package.json may.
 func installsAsManifest(name string) bool {
 	clean := strings.TrimSuffix(name, "/")
 	if _, rest, ok := strings.Cut(clean, "/"); ok {
