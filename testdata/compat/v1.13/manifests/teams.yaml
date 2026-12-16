@@ -1,0 +1,32 @@
+# Namespaced repositories and an organisation policy, so the request carries
+# every top-level field the v1.13 client sent.
+kind: OrgPolicy
+spec:
+  mode: hybrid
+  mandatoryRepos:
+    - name: docker
+      locked: false
+  namespaces:
+    - name: payments
+      admins: [team:payments]
+---
+kind: Repository
+metadata:
+  name: internal
+  namespace: payments
+spec:
+  type: hosted
+  protocol: pypi
+  access:
+    read: [team:payments]
+    write: [team:payments]
+---
+kind: Repository
+metadata:
+  name: index
+  namespace: payments
+spec:
+  type: virtual
+  protocol: pypi
+  members:
+    - ref: hosted/internal

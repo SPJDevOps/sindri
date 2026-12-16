@@ -260,7 +260,8 @@ const (
 )
 
 // LoadManifests reads the long form from a file or a directory of *.yaml and
-// *.yml files. Each file may hold several documents separated by ---.
+// *.yml files. Directories below the root whose names start with a dot are
+// skipped. Each file may hold several documents separated by ---.
 func LoadManifests(path string) (*Manifests, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -314,6 +315,13 @@ func manifestFiles(dir string) ([]string, error) {
 			return err
 		}
 		if d.IsDir() {
+			// A hidden directory below the root is never manifests: the
+			// kubelet keeps a mounted ConfigMap's data in a timestamped
+			// "..2026_..." directory and links each key to it, and a
+			// checkout keeps .git. The root itself may start with a dot.
+			if p != dir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		switch strings.ToLower(filepath.Ext(p)) {

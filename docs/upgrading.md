@@ -52,6 +52,10 @@ chart still stops the old pod first.
    ```
    <!-- /upgrade:steps -->
 
+   The `sindri` binary is also the client of `sindri apply` and `sindri diff`. Keep the
+   one a pipeline uses at the server's version, or one minor release older; see
+   [Configuration from git](gitops.md#the-client).
+
 3. Check the log for `database schema is up to date`. Its `applied` field
    counts the migrations this start ran.
 
@@ -403,6 +407,13 @@ differently:
   so an upgrade changes nothing. To turn it on, set `admission.clientCA` in the chart, after
   the API server presents a client certificate. See
   [Authenticate the API server](kubernetes-admission.md#authenticate-the-api-server).
+- **`sindri apply -f <dir>` and `sindri diff -f <dir>` skip hidden directories.** A
+  directory below the one you name, whose name starts with a dot, is no longer read: `.git`,
+  and the `..2026_...` directory the kubelet keeps inside a mounted ConfigMap. Before 1.14,
+  `apply -f` on a mounted ConfigMap failed with `repository "shop" is declared twice`,
+  because each file was read through its link and again in that directory. A directory
+  you name yourself may start with a dot, and `-f .` works. If you kept manifests in a
+  hidden subdirectory on purpose, move them.
 
 ## Rolling back
 

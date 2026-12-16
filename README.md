@@ -127,7 +127,8 @@ The full documentation is at **<https://spjdevops.github.io/sindri/>**.
   [cosign and oras](https://spjdevops.github.io/sindri/clients/referrers.html), and the
   [configuration reference](https://spjdevops.github.io/sindri/configuration.html)
 - **Deploy it:** [Docker Compose](https://spjdevops.github.io/sindri/deploy/compose.html),
-  [Kubernetes with Helm](https://spjdevops.github.io/sindri/deploy/helm.html), and
+  [Kubernetes with Helm](https://spjdevops.github.io/sindri/deploy/helm.html),
+  [configuration from git, CI and Argo CD](https://spjdevops.github.io/sindri/gitops.html), and
   [TLS behind a reverse proxy](https://spjdevops.github.io/sindri/deploy/reverse-proxy.html)
 - **Run it:** [backups, alerts, and sizing](https://spjdevops.github.io/sindri/operations.html),
   [upgrading](https://spjdevops.github.io/sindri/upgrading.html), and

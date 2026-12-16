@@ -235,6 +235,12 @@ version side by side for a moment. A chunked push in flight at that moment may n
 retry; [Upgrading](../upgrading.md#chunked-pushes-during-the-v111-to-v112-upgrade) explains
 why.
 
+## Repositories from git
+
+The chart's `config` is `sindri.yaml`, so `repos:` and `lifecycle:` in your values declare
+repositories, and a change rolls the pods. To keep them in git and have Argo CD or a CI
+job deliver them, see [Configuration from git](../gitops.md).
+
 ## Scanning
 
 Vulnerability scanning is off by default. It needs the image variant that ships Trivy, so

@@ -1,0 +1,40 @@
+# The long form of the Hugging Face repositories in testdata/config/sindri.yaml,
+# with every inference and default written out.
+kind: Repository
+metadata:
+  name: internal-models
+spec:
+  type: hosted
+  protocol: huggingface
+  access:
+    read: [team:platform, team:payments]
+    write: [team:platform]
+  lifecycle:
+    stages: [dev, integration]
+---
+kind: Repository
+metadata:
+  name: hf
+spec:
+  type: proxy
+  protocol: huggingface
+  upstream:
+    url: https://huggingface.co
+    ttl: 30m
+    negativeTtl: 5m
+    credentials: hf-read
+    allowGated: true
+  access:
+    read: [authenticated]
+---
+kind: Repository
+metadata:
+  name: models
+spec:
+  type: virtual
+  protocol: huggingface
+  members:
+    - ref: hosted/internal-models
+    - ref: proxy/hf
+  access:
+    read: [team:platform, team:payments]
