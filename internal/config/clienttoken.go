@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -31,7 +32,9 @@ func walkClientToken(node *yaml.Node, seen map[*yaml.Node]bool) error {
 		// A malformed reference is for expandNode to report. Every name is
 		// answered, so the scan reaches the end of a well-formed string.
 		_, _ = expandString(node.Value, func(name string) (string, bool) {
-			found = found || name == clientTokenVar
+			// Windows ignores the case of a variable's name. Doing so everywhere
+			// lets `config check` on Linux catch what would leak there.
+			found = found || strings.EqualFold(name, clientTokenVar)
 			return "", true
 		})
 		if found {
@@ -55,12 +58,19 @@ func walkClientToken(node *yaml.Node, seen map[*yaml.Node]bool) error {
 // refuseClientTokenInShortForm checks the sections of a sindri.yaml that are
 // desired state. The rest is the server's own settings, where
 // `auth: ${SINDRI_TOKEN}` is how the bootstrap token is set.
-func refuseClientTokenInShortForm(root *yaml.Node) error {
+//
+// Keys are expanded like values, so a section counts as what its key expands
+// to: `${X:-repos}:` is repos.
+func refuseClientTokenInShortForm(root *yaml.Node, lookup func(string) (string, bool)) error {
 	if root.Kind != yaml.MappingNode {
 		return nil
 	}
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		switch root.Content[i].Value {
+		section, err := expandString(root.Content[i].Value, lookup)
+		if err != nil {
+			return fmt.Errorf("line %d: %w", root.Content[i].Line, err)
+		}
+		switch section {
 		case sectionRepos, sectionLifecycle, sectionDefaults:
 			if err := refuseClientToken(root.Content[i+1]); err != nil {
 				return err
