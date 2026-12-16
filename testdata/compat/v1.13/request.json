@@ -1,0 +1,902 @@
+{
+    "orgPolicy": {
+        "mode": "hybrid",
+        "mandatoryRepos": [
+            {
+                "name": "docker"
+            }
+        ],
+        "namespaces": [
+            {
+                "name": "payments",
+                "admins": [
+                    "team:payments"
+                ]
+            }
+        ],
+        "source": {
+            "file": "testdata/compat/v1.13/manifests/teams.yaml",
+            "line": 3,
+            "path": "OrgPolicy.spec",
+            "fields": {
+                "mandatoryRepos": {
+                    "line": 6,
+                    "path": "OrgPolicy.spec.mandatoryRepos"
+                },
+                "mandatoryRepos[0]": {
+                    "line": 7,
+                    "path": "OrgPolicy.spec.mandatoryRepos[0]"
+                },
+                "mode": {
+                    "line": 5,
+                    "path": "OrgPolicy.spec.mode"
+                },
+                "namespaces": {
+                    "line": 9,
+                    "path": "OrgPolicy.spec.namespaces"
+                },
+                "namespaces[0]": {
+                    "line": 10,
+                    "path": "OrgPolicy.spec.namespaces[0]"
+                }
+            }
+        }
+    },
+    "lifecycle": {
+        "stages": [
+            {
+                "name": "dev"
+            },
+            {
+                "name": "integration",
+                "gates": [
+                    {
+                        "evidence": "signature"
+                    }
+                ]
+            },
+            {
+                "name": "prod",
+                "gates": [
+                    {
+                        "evidence": "sbom"
+                    },
+                    {
+                        "signature": {
+                            "identities": [
+                                {
+                                    "issuer": "https://token.actions.githubusercontent.com",
+                                    "subjectRegExp": "https://github.com/acme/.*/\\.github/workflows/release\\.yml@refs/tags/.*"
+                                },
+                                {
+                                    "issuer": "https://accounts.example.invalid",
+                                    "subject": "release@example.invalid"
+                                }
+                            ],
+                            "keys": [
+                                "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkRuTKHDnH0V8pZ0fuYI0zGNZeOQx\nRZsibAOg7+meNN2FzUkKIAytob2DTSlOpxiXlcVXIAXeADyjQY2+3ykgCw==\n-----END PUBLIC KEY-----"
+                            ]
+                        }
+                    },
+                    {
+                        "scan": {
+                            "maxSeverity": "high"
+                        }
+                    }
+                ]
+            }
+        ],
+        "source": {
+            "file": "testdata/compat/v1.13/manifests/lifecycle.yaml",
+            "line": 3,
+            "path": "Lifecycle.spec",
+            "fields": {
+                "stages[0]": {
+                    "line": 6,
+                    "path": "Lifecycle.spec.stages[0]"
+                },
+                "stages[1]": {
+                    "line": 7,
+                    "path": "Lifecycle.spec.stages[1]"
+                },
+                "stages[2]": {
+                    "line": 10,
+                    "path": "Lifecycle.spec.stages[2]"
+                }
+            }
+        }
+    },
+    "repositories": [
+        {
+            "name": "docker",
+            "spec": {
+                "type": "hosted",
+                "protocol": "oci",
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ],
+                    "write": [
+                        "team:platform"
+                    ]
+                },
+                "lifecycle": {
+                    "stages": [
+                        "dev",
+                        "prod"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/containers.yaml",
+                "line": 4,
+                "path": "Repository[docker]",
+                "fields": {
+                    "access": {
+                        "line": 8,
+                        "path": "Repository[docker].spec.access"
+                    },
+                    "access.read": {
+                        "line": 9,
+                        "path": "Repository[docker].spec.access.read"
+                    },
+                    "access.write": {
+                        "line": 10,
+                        "path": "Repository[docker].spec.access.write"
+                    },
+                    "lifecycle": {
+                        "line": 11,
+                        "path": "Repository[docker].spec.lifecycle"
+                    },
+                    "protocol": {
+                        "line": 7,
+                        "path": "Repository[docker].spec.protocol"
+                    },
+                    "type": {
+                        "line": 6,
+                        "path": "Repository[docker].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "name": "dockerhub",
+            "spec": {
+                "type": "proxy",
+                "protocol": "oci",
+                "upstream": {
+                    "url": "https://registry-1.docker.io",
+                    "ttl": "30m",
+                    "negativeTtl": "5m"
+                },
+                "access": {
+                    "read": [
+                        "authenticated"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/containers.yaml",
+                "line": 16,
+                "path": "Repository[dockerhub]",
+                "fields": {
+                    "access": {
+                        "line": 24,
+                        "path": "Repository[dockerhub].spec.access"
+                    },
+                    "access.read": {
+                        "line": 25,
+                        "path": "Repository[dockerhub].spec.access.read"
+                    },
+                    "protocol": {
+                        "line": 19,
+                        "path": "Repository[dockerhub].spec.protocol"
+                    },
+                    "type": {
+                        "line": 18,
+                        "path": "Repository[dockerhub].spec.type"
+                    },
+                    "upstream": {
+                        "line": 20,
+                        "path": "Repository[dockerhub].spec.upstream"
+                    },
+                    "upstream.negativeTtl": {
+                        "line": 23,
+                        "path": "Repository[dockerhub].spec.upstream.negativeTtl"
+                    },
+                    "upstream.ttl": {
+                        "line": 22,
+                        "path": "Repository[dockerhub].spec.upstream.ttl"
+                    },
+                    "upstream.url": {
+                        "line": 21,
+                        "path": "Repository[dockerhub].spec.upstream.url"
+                    }
+                }
+            }
+        },
+        {
+            "name": "hf",
+            "spec": {
+                "type": "proxy",
+                "protocol": "huggingface",
+                "upstream": {
+                    "url": "https://huggingface.co",
+                    "ttl": "30m",
+                    "negativeTtl": "5m",
+                    "credentials": "hf-read",
+                    "allowGated": true
+                },
+                "access": {
+                    "read": [
+                        "authenticated"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/huggingface.yaml",
+                "line": 17,
+                "path": "Repository[hf]",
+                "fields": {
+                    "access": {
+                        "line": 27,
+                        "path": "Repository[hf].spec.access"
+                    },
+                    "access.read": {
+                        "line": 28,
+                        "path": "Repository[hf].spec.access.read"
+                    },
+                    "protocol": {
+                        "line": 20,
+                        "path": "Repository[hf].spec.protocol"
+                    },
+                    "type": {
+                        "line": 19,
+                        "path": "Repository[hf].spec.type"
+                    },
+                    "upstream": {
+                        "line": 21,
+                        "path": "Repository[hf].spec.upstream"
+                    },
+                    "upstream.allowGated": {
+                        "line": 26,
+                        "path": "Repository[hf].spec.upstream.allowGated"
+                    },
+                    "upstream.credentials": {
+                        "line": 25,
+                        "path": "Repository[hf].spec.upstream.credentials"
+                    },
+                    "upstream.negativeTtl": {
+                        "line": 24,
+                        "path": "Repository[hf].spec.upstream.negativeTtl"
+                    },
+                    "upstream.ttl": {
+                        "line": 23,
+                        "path": "Repository[hf].spec.upstream.ttl"
+                    },
+                    "upstream.url": {
+                        "line": 22,
+                        "path": "Repository[hf].spec.upstream.url"
+                    }
+                }
+            }
+        },
+        {
+            "name": "internal-js",
+            "spec": {
+                "type": "hosted",
+                "protocol": "npm",
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ],
+                    "write": [
+                        "team:platform"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/npm.yaml",
+                "line": 5,
+                "path": "Repository[internal-js]",
+                "fields": {
+                    "access": {
+                        "line": 9,
+                        "path": "Repository[internal-js].spec.access"
+                    },
+                    "access.read": {
+                        "line": 10,
+                        "path": "Repository[internal-js].spec.access.read"
+                    },
+                    "access.write": {
+                        "line": 11,
+                        "path": "Repository[internal-js].spec.access.write"
+                    },
+                    "protocol": {
+                        "line": 8,
+                        "path": "Repository[internal-js].spec.protocol"
+                    },
+                    "type": {
+                        "line": 7,
+                        "path": "Repository[internal-js].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "name": "internal-models",
+            "spec": {
+                "type": "hosted",
+                "protocol": "huggingface",
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ],
+                    "write": [
+                        "team:platform"
+                    ]
+                },
+                "lifecycle": {
+                    "stages": [
+                        "dev",
+                        "integration"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/huggingface.yaml",
+                "line": 5,
+                "path": "Repository[internal-models]",
+                "fields": {
+                    "access": {
+                        "line": 9,
+                        "path": "Repository[internal-models].spec.access"
+                    },
+                    "access.read": {
+                        "line": 10,
+                        "path": "Repository[internal-models].spec.access.read"
+                    },
+                    "access.write": {
+                        "line": 11,
+                        "path": "Repository[internal-models].spec.access.write"
+                    },
+                    "lifecycle": {
+                        "line": 12,
+                        "path": "Repository[internal-models].spec.lifecycle"
+                    },
+                    "protocol": {
+                        "line": 8,
+                        "path": "Repository[internal-models].spec.protocol"
+                    },
+                    "type": {
+                        "line": 7,
+                        "path": "Repository[internal-models].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "name": "internal-py",
+            "spec": {
+                "type": "hosted",
+                "protocol": "pypi",
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ],
+                    "write": [
+                        "team:platform"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/python.yaml",
+                "line": 5,
+                "path": "Repository[internal-py]",
+                "fields": {
+                    "access": {
+                        "line": 9,
+                        "path": "Repository[internal-py].spec.access"
+                    },
+                    "access.read": {
+                        "line": 10,
+                        "path": "Repository[internal-py].spec.access.read"
+                    },
+                    "access.write": {
+                        "line": 11,
+                        "path": "Repository[internal-py].spec.access.write"
+                    },
+                    "protocol": {
+                        "line": 8,
+                        "path": "Repository[internal-py].spec.protocol"
+                    },
+                    "type": {
+                        "line": 7,
+                        "path": "Repository[internal-py].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "name": "javascript",
+            "spec": {
+                "type": "virtual",
+                "protocol": "npm",
+                "members": [
+                    {
+                        "ref": "hosted/internal-js"
+                    },
+                    {
+                        "ref": "proxy/npm"
+                    }
+                ],
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/npm.yaml",
+                "line": 28,
+                "path": "Repository[javascript]",
+                "fields": {
+                    "access": {
+                        "line": 35,
+                        "path": "Repository[javascript].spec.access"
+                    },
+                    "access.read": {
+                        "line": 36,
+                        "path": "Repository[javascript].spec.access.read"
+                    },
+                    "members": {
+                        "line": 32,
+                        "path": "Repository[javascript].spec.members"
+                    },
+                    "members[0]": {
+                        "line": 33,
+                        "path": "Repository[javascript].spec.members[0]"
+                    },
+                    "members[1]": {
+                        "line": 34,
+                        "path": "Repository[javascript].spec.members[1]"
+                    },
+                    "protocol": {
+                        "line": 31,
+                        "path": "Repository[javascript].spec.protocol"
+                    },
+                    "type": {
+                        "line": 30,
+                        "path": "Repository[javascript].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "name": "models",
+            "spec": {
+                "type": "virtual",
+                "protocol": "huggingface",
+                "members": [
+                    {
+                        "ref": "hosted/internal-models"
+                    },
+                    {
+                        "ref": "proxy/hf"
+                    }
+                ],
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/huggingface.yaml",
+                "line": 32,
+                "path": "Repository[models]",
+                "fields": {
+                    "access": {
+                        "line": 39,
+                        "path": "Repository[models].spec.access"
+                    },
+                    "access.read": {
+                        "line": 40,
+                        "path": "Repository[models].spec.access.read"
+                    },
+                    "members": {
+                        "line": 36,
+                        "path": "Repository[models].spec.members"
+                    },
+                    "members[0]": {
+                        "line": 37,
+                        "path": "Repository[models].spec.members[0]"
+                    },
+                    "members[1]": {
+                        "line": 38,
+                        "path": "Repository[models].spec.members[1]"
+                    },
+                    "protocol": {
+                        "line": 35,
+                        "path": "Repository[models].spec.protocol"
+                    },
+                    "type": {
+                        "line": 34,
+                        "path": "Repository[models].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "name": "npm",
+            "spec": {
+                "type": "proxy",
+                "protocol": "npm",
+                "upstream": {
+                    "url": "https://registry.npmjs.org",
+                    "ttl": "30m",
+                    "negativeTtl": "5m"
+                },
+                "access": {
+                    "read": [
+                        "authenticated"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/npm.yaml",
+                "line": 15,
+                "path": "Repository[npm]",
+                "fields": {
+                    "access": {
+                        "line": 23,
+                        "path": "Repository[npm].spec.access"
+                    },
+                    "access.read": {
+                        "line": 24,
+                        "path": "Repository[npm].spec.access.read"
+                    },
+                    "protocol": {
+                        "line": 18,
+                        "path": "Repository[npm].spec.protocol"
+                    },
+                    "type": {
+                        "line": 17,
+                        "path": "Repository[npm].spec.type"
+                    },
+                    "upstream": {
+                        "line": 19,
+                        "path": "Repository[npm].spec.upstream"
+                    },
+                    "upstream.negativeTtl": {
+                        "line": 22,
+                        "path": "Repository[npm].spec.upstream.negativeTtl"
+                    },
+                    "upstream.ttl": {
+                        "line": 21,
+                        "path": "Repository[npm].spec.upstream.ttl"
+                    },
+                    "upstream.url": {
+                        "line": 20,
+                        "path": "Repository[npm].spec.upstream.url"
+                    }
+                }
+            }
+        },
+        {
+            "name": "oci",
+            "spec": {
+                "type": "virtual",
+                "protocol": "oci",
+                "members": [
+                    {
+                        "ref": "hosted/docker"
+                    },
+                    {
+                        "ref": "proxy/dockerhub"
+                    }
+                ],
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/containers.yaml",
+                "line": 29,
+                "path": "Repository[oci]",
+                "fields": {
+                    "access": {
+                        "line": 36,
+                        "path": "Repository[oci].spec.access"
+                    },
+                    "access.read": {
+                        "line": 37,
+                        "path": "Repository[oci].spec.access.read"
+                    },
+                    "members": {
+                        "line": 33,
+                        "path": "Repository[oci].spec.members"
+                    },
+                    "members[0]": {
+                        "line": 34,
+                        "path": "Repository[oci].spec.members[0]"
+                    },
+                    "members[1]": {
+                        "line": 35,
+                        "path": "Repository[oci].spec.members[1]"
+                    },
+                    "protocol": {
+                        "line": 32,
+                        "path": "Repository[oci].spec.protocol"
+                    },
+                    "type": {
+                        "line": 31,
+                        "path": "Repository[oci].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "namespace": "payments",
+            "name": "index",
+            "spec": {
+                "type": "virtual",
+                "protocol": "pypi",
+                "members": [
+                    {
+                        "ref": "hosted/internal"
+                    }
+                ],
+                "access": {}
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/teams.yaml",
+                "line": 26,
+                "path": "Repository[payments/index]",
+                "fields": {
+                    "members": {
+                        "line": 31,
+                        "path": "Repository[payments/index].spec.members"
+                    },
+                    "members[0]": {
+                        "line": 32,
+                        "path": "Repository[payments/index].spec.members[0]"
+                    },
+                    "protocol": {
+                        "line": 30,
+                        "path": "Repository[payments/index].spec.protocol"
+                    },
+                    "type": {
+                        "line": 29,
+                        "path": "Repository[payments/index].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "namespace": "payments",
+            "name": "internal",
+            "spec": {
+                "type": "hosted",
+                "protocol": "pypi",
+                "access": {
+                    "read": [
+                        "team:payments"
+                    ],
+                    "write": [
+                        "team:payments"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/teams.yaml",
+                "line": 15,
+                "path": "Repository[payments/internal]",
+                "fields": {
+                    "access": {
+                        "line": 20,
+                        "path": "Repository[payments/internal].spec.access"
+                    },
+                    "access.read": {
+                        "line": 21,
+                        "path": "Repository[payments/internal].spec.access.read"
+                    },
+                    "access.write": {
+                        "line": 22,
+                        "path": "Repository[payments/internal].spec.access.write"
+                    },
+                    "protocol": {
+                        "line": 19,
+                        "path": "Repository[payments/internal].spec.protocol"
+                    },
+                    "type": {
+                        "line": 18,
+                        "path": "Repository[payments/internal].spec.type"
+                    }
+                }
+            }
+        },
+        {
+            "name": "pypi",
+            "spec": {
+                "type": "proxy",
+                "protocol": "pypi",
+                "upstream": {
+                    "url": "https://pypi.org/simple",
+                    "ttl": "30m",
+                    "negativeTtl": "5m"
+                },
+                "access": {
+                    "read": [
+                        "authenticated"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/python.yaml",
+                "line": 15,
+                "path": "Repository[pypi]",
+                "fields": {
+                    "access": {
+                        "line": 23,
+                        "path": "Repository[pypi].spec.access"
+                    },
+                    "access.read": {
+                        "line": 24,
+                        "path": "Repository[pypi].spec.access.read"
+                    },
+                    "protocol": {
+                        "line": 18,
+                        "path": "Repository[pypi].spec.protocol"
+                    },
+                    "type": {
+                        "line": 17,
+                        "path": "Repository[pypi].spec.type"
+                    },
+                    "upstream": {
+                        "line": 19,
+                        "path": "Repository[pypi].spec.upstream"
+                    },
+                    "upstream.negativeTtl": {
+                        "line": 22,
+                        "path": "Repository[pypi].spec.upstream.negativeTtl"
+                    },
+                    "upstream.ttl": {
+                        "line": 21,
+                        "path": "Repository[pypi].spec.upstream.ttl"
+                    },
+                    "upstream.url": {
+                        "line": 20,
+                        "path": "Repository[pypi].spec.upstream.url"
+                    }
+                }
+            }
+        },
+        {
+            "name": "pypi-mirror",
+            "spec": {
+                "type": "proxy",
+                "protocol": "pypi",
+                "upstream": {
+                    "url": "https://pypi.mirror.invalid/simple",
+                    "ttl": "30m",
+                    "negativeTtl": "5m",
+                    "credentials": "mirror"
+                },
+                "access": {
+                    "read": [
+                        "authenticated"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/python.yaml",
+                "line": 43,
+                "path": "Repository[pypi-mirror]",
+                "fields": {
+                    "access": {
+                        "line": 52,
+                        "path": "Repository[pypi-mirror].spec.access"
+                    },
+                    "access.read": {
+                        "line": 53,
+                        "path": "Repository[pypi-mirror].spec.access.read"
+                    },
+                    "protocol": {
+                        "line": 46,
+                        "path": "Repository[pypi-mirror].spec.protocol"
+                    },
+                    "type": {
+                        "line": 45,
+                        "path": "Repository[pypi-mirror].spec.type"
+                    },
+                    "upstream": {
+                        "line": 47,
+                        "path": "Repository[pypi-mirror].spec.upstream"
+                    },
+                    "upstream.credentials": {
+                        "line": 51,
+                        "path": "Repository[pypi-mirror].spec.upstream.credentials"
+                    },
+                    "upstream.negativeTtl": {
+                        "line": 50,
+                        "path": "Repository[pypi-mirror].spec.upstream.negativeTtl"
+                    },
+                    "upstream.ttl": {
+                        "line": 49,
+                        "path": "Repository[pypi-mirror].spec.upstream.ttl"
+                    },
+                    "upstream.url": {
+                        "line": 48,
+                        "path": "Repository[pypi-mirror].spec.upstream.url"
+                    }
+                }
+            }
+        },
+        {
+            "name": "python",
+            "spec": {
+                "type": "virtual",
+                "protocol": "pypi",
+                "members": [
+                    {
+                        "ref": "hosted/internal-py"
+                    },
+                    {
+                        "ref": "proxy/pypi"
+                    }
+                ],
+                "access": {
+                    "read": [
+                        "team:platform",
+                        "team:payments"
+                    ]
+                }
+            },
+            "source": {
+                "file": "testdata/compat/v1.13/manifests/python.yaml",
+                "line": 28,
+                "path": "Repository[python]",
+                "fields": {
+                    "access": {
+                        "line": 35,
+                        "path": "Repository[python].spec.access"
+                    },
+                    "access.read": {
+                        "line": 36,
+                        "path": "Repository[python].spec.access.read"
+                    },
+                    "members": {
+                        "line": 32,
+                        "path": "Repository[python].spec.members"
+                    },
+                    "members[0]": {
+                        "line": 33,
+                        "path": "Repository[python].spec.members[0]"
+                    },
+                    "members[1]": {
+                        "line": 34,
+                        "path": "Repository[python].spec.members[1]"
+                    },
+                    "protocol": {
+                        "line": 31,
+                        "path": "Repository[python].spec.protocol"
+                    },
+                    "type": {
+                        "line": 30,
+                        "path": "Repository[python].spec.type"
+                    }
+                }
+            }
+        }
+    ]
+}
