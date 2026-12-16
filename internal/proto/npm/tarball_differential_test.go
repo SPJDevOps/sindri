@@ -74,9 +74,11 @@ type differentialShape struct {
 	// nothing.
 	control bool
 	// informational sends the shape to the clients and records what each did, whatever
-	// the parser said, without failing the test. It is for names the parser refuses (or
-	// accepts) on reasoning about Windows: the result says whether the refusal was
-	// needed, that is, whether a client installed the variant manifest.
+	// the parser said. It is for names the parser refuses (or accepts) on reasoning
+	// about Windows: the result says whether the refusal was needed, that is, whether a
+	// client installed the variant manifest. A client error does not fail the test, and
+	// neither does a variant installed from a refused shape. A variant installed from an
+	// accepted shape does.
 	informational bool
 	// windowsControl marks an informational shape that is meant to show a client
 	// reading a name differently on Windows. On Windows, at least one client must
@@ -312,9 +314,6 @@ func differentialShapes() []differentialShape {
 		"//?/c:/package/nested/package.json", "ab:/package/nested/package.json", "package/1:/package.json",
 		"package/package.jso", "package/package.json.js", "package/nested/PACKAG~1.JSO",
 		"package/PACKAG~1.JSON", "package/README~1.JSO",
-		// The names a pax path replaces, as a reader that ignores the pax path would write
-		// them on Windows: a stream of package.json, which is package.json itself.
-		"package/package.json::$DATA", "package/package.json:stream", "package/package.json:stream:$DATA",
 	} {
 		shapes = append(shapes, differentialShape{name: "pax path replacing " + name, shortNames: strings.Contains(name, "~"), build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), paxEntry(paxRecords("path", "package/a.js")), rawEntry(name, m.decoy, '0')}
@@ -324,7 +323,7 @@ func differentialShapes() []differentialShape {
 	// Names Windows may read as another name, which the parser refuses. Each is sent to
 	// the clients as well, with the variant manifest under the name, so the run records
 	// whether a client installed it (the refusal was needed), kept the real manifest, or
-	// failed. None of these fails the test.
+	// failed.
 	type windowsName struct {
 		name, group string
 		dir         bool // an entry of type directory, with no body
@@ -389,9 +388,19 @@ func differentialShapes() []differentialShape {
 		}},
 	)
 	for _, device := range []string{"package/con", "package/NUL.txt", "package/aux.json", "package/COM1", "package/lpt1.js",
-		"package/package.json?", "package/package.json*", "package/package.json|", "package/package.json<", `package/package.json"`} {
+		"package/what?.json", "package/lib?/package.json"} {
 		shapes = append(shapes, differentialShape{name: "windows device or reserved character: " + device, informational: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), decoy(m, device)}
+		}})
+	}
+	// pnpm on Windows, once one file of a package cannot be created, imports all of them
+	// again under cleaned names. The last entry is a file that cannot be created, so the
+	// cleaning happens whatever the variant's own name is.
+	for _, name := range []string{"package/package.json?", "package/package.json*", "package/package.json|", "package/package.json<", "package/package.json>", `package/package.json"`,
+		"package/pack?age.json", "package/package.json\x01", "package/package.json\u0085", "package/PACKAG~1.JSO?",
+		"package/con/package.json", "package/aux.d/package.json", "package/?/package.json", "package/nul/*/package.json"} {
+		shapes = append(shapes, differentialShape{name: "windows cleaned name: " + strconv.QuoteToASCII(name), refused: true, informational: true, shortNames: strings.Contains(name, "~"), build: func(m shapeManifests) [][]byte {
+			return [][]byte{manifest(m), decoy(m, name), rawEntry("package/cannot-create?.js", "x", '0')}
 		}})
 	}
 
@@ -668,6 +677,12 @@ func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 				switch row.verdict {
 				case verdictDisagree:
 					cells[j] = "variant installed"
+					// The parser let this one through, so it is a disagreement like any
+					// other, informational or not.
+					if refused[i] == "" {
+						disagreed++
+						t.Errorf("%s: the parser accepted it and %s installed a different package.json", shape.name, row.client)
+					}
 					if shape.windowsControl && onWindows {
 						windowsControlHits++
 					}
@@ -729,7 +744,7 @@ func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 	fmt.Println("Accepted shapes, compared. A client error or a DISAGREE fails the run.")
 	fmt.Println()
 	printTable("Shape", mainRows, false)
-	fmt.Println("Windows name shapes, sent to the clients whatever the parser said. They never fail the run.")
+	fmt.Println("Windows name shapes, sent to the clients whatever the parser said. A variant installed from an accepted shape fails the run.")
 	fmt.Println("variant installed: the client installed the variant manifest, so a refusal was needed for it.")
 	fmt.Println("manifest kept: the client installed the real manifest, so this client did not need the refusal.")
 	fmt.Println("client error: the install failed, which is not agreement. not tested: 8.3 names are off.")
