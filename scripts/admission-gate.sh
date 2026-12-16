@@ -9,9 +9,10 @@
 #
 # The story, in order. The kind API server is configured from the start by the
 # page's "Authenticate the API server" blocks (a client certificate for the
-# Service, the admission configuration, the kubeadm patch), so every step but 6
-# runs with the chart setting off and shows that an API server that presents a
-# certificate is harmless.
+# Service, the admission configuration, the kubeadm patch). Steps 1 to 5 run with
+# the chart setting off and show that configuring the API server first changes
+# nothing. Step 7 runs with it on. Not covered: applying the kubeadm block to a
+# cluster that is already running.
 #   1. Install Sindri from this checkout's chart and image, push an image to a
 #      hosted repository, issue the read token, and turn admission on. Both
 #      admission pods must become Ready (the HTTPS probe works).
@@ -92,7 +93,7 @@ block "${HELM_DOC}" values > values.yaml
 block "${HELM_DOC}" install > install.sh
 for name in admission-token admission-values admission-install admission-label \
   admission-deployment admission-events admission-promote admission-pinned \
-  admission-client-pki admission-client-config admission-client-kubeadm admission-client-configmap \
+  admission-client-pki admission-client-config admission-client-kubeadm admission-client-check admission-client-configmap \
   admission-client-values admission-client-install; do
   block "${DOC}" "${name}" > "${name}.txt"
   [ -s "${name}.txt" ] || fail "docs/kubernetes-admission.md has no ${name} block"
@@ -118,16 +119,17 @@ fi
 docker tag "${IMAGE}" sindri:gate
 
 echo "== making the API server's client certificate, and configuring the API server with it"
-# The page's blocks write their files into the current directory, which the page
-# says to copy to /etc/kubernetes/sindri-admission on the control-plane node. Here
-# that directory is mounted into the kind node instead.
-mkdir apiserver
+# The page says to copy four files, and never the CA's key, to
+# /etc/kubernetes/sindri-admission on the control-plane node. Here a directory
+# with those four is mounted into the kind node instead.
+mkdir pki apiserver
 chmod 755 apiserver
-(cd apiserver && bash -euo pipefail ../admission-client-pki.txt >/dev/null 2>&1 && bash -euo pipefail ../admission-client-config.txt)
-for f in client-ca.crt client.crt client.key admission-config.yaml kubeconfig.yaml; do
-  [ -s "apiserver/${f}" ] || fail "the page's blocks did not make ${f}"
+(cd pki && bash -euo pipefail ../admission-client-pki.txt >/dev/null 2>&1 && bash -euo pipefail ../admission-client-config.txt)
+[ -s pki/client-ca.crt ] || fail "the page's blocks did not make client-ca.crt"
+for f in client.crt client.key admission-config.yaml kubeconfig.yaml; do
+  [ -s "pki/${f}" ] || fail "the page's blocks did not make ${f}"
+  cp "pki/${f}" apiserver/
 done
-chmod 644 apiserver/*
 {
   cat <<YAML
 kind: Cluster
@@ -311,8 +313,11 @@ settle() { # wait until the admission rollout is over and its old pods are gone
 code="$(direct_call direct-off)"
 [ "${code}" = 200 ] || fail "with the setting off a call without a certificate got ${code}, want 200"
 echo "  setting off: a direct call without a certificate gets ${code}"
+checked="$(bash -euo pipefail admission-client-check.txt)" || fail "the page's check found no API server with the flag"
+grep -Eq "^kube-apiserver-${NODE} +true " <<<"${checked}" || fail "the page's check does not list a ready API server with the flag"
+echo "  the page's check finds the API server Ready with the flag"
 # The page's block reads client-ca.crt from the current directory, where the pki block put it.
-(cd apiserver && bash -euo pipefail ../admission-client-configmap.txt >/dev/null)
+(cd pki && bash -euo pipefail ../admission-client-configmap.txt >/dev/null)
 bash -euo pipefail admission-client-install.txt >/dev/null
 settle
 ready="$(kubectl -n sindri get deployment sindri-admission -o jsonpath='{.status.readyReplicas}')"

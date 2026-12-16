@@ -249,9 +249,8 @@ before that, the API server presents nothing, the webhook refuses it, and every 
 governed namespace is refused until you take the value off again.
 
 Make a CA and a client certificate for the API server. The CA is only for this; the
-certificate's common name is the name the webhook will accept. The files go in a directory
-that you copy to `/etc/kubernetes/sindri-admission` on every control-plane node. The block
-works with OpenSSL 3 and with the LibreSSL that macOS ships.
+certificate's common name is the name the webhook will accept. The block works with
+OpenSSL 3 and with the LibreSSL that macOS ships.
 
 <!-- helm:admission-client-pki -->
 ```bash
@@ -263,17 +262,18 @@ openssl req -new -key client.key -subj "/CN=kube-apiserver-sindri" -out client.c
 printf 'extendedKeyUsage = clientAuth\n' > client.ext
 openssl x509 -req -in client.csr -CA client-ca.crt -CAkey client-ca.key -CAcreateserial \
   -days 365 -extfile client.ext -out client.crt
+chmod 600 client-ca.key client.key
 ```
 <!-- /helm:admission-client-pki -->
 
-Keep `client-ca.key` off the cluster. Only `client.crt`, `client.key` and `client-ca.crt`
-are used from here on.
+Keep `client-ca.key` off the cluster: whoever holds it can make a certificate the webhook
+accepts. You need it again only to renew the certificate.
 
 Tell the API server to use the certificate. Its admission configuration points to a
 kubeconfig, and the kubeconfig's user is named after the webhook's Service, in the form
 `<service>.<namespace>.svc`, with no port because the Service listens on 443. The
 API server sends this certificate only to that Service, so no other webhook ever sees it.
-Write both files in the same directory:
+Write both files:
 
 <!-- helm:admission-client-config -->
 ```bash
@@ -304,10 +304,15 @@ YAML
 ```
 <!-- /helm:admission-client-config -->
 
+Copy exactly four files to `/etc/kubernetes/sindri-admission` on every control-plane node:
+`client.crt`, `client.key`, `admission-config.yaml` and `kubeconfig.yaml`. Make them owned
+by root, with `client.key` readable by root only.
+
 The API server needs the `--admission-control-config-file` flag, and its container needs the
-directory mounted, because the API server often runs as a container itself. On kubeadm, add
-this to the `ClusterConfiguration` (the form is for kubeadm's `v1beta4`; under `v1beta3`,
-`extraArgs` is a map):
+directory mounted, because the API server often runs as a container itself. The flag takes
+one file. If your API server already has it, for example for PodSecurity defaults, add the two
+`plugins` entries to that file instead. On kubeadm, the `ClusterConfiguration` carries this (the
+form is for kubeadm's `v1beta4`; under `v1beta3`, `extraArgs` is a map):
 
 <!-- helm:admission-client-kubeadm -->
 ```yaml
@@ -326,10 +331,28 @@ apiServer:
 ```
 <!-- /helm:admission-client-kubeadm -->
 
-Without kubeadm, add the same flag and mount to wherever your API server is defined. The
-API server reads these files only when it starts, so restart it after any change to them.
-With the certificate in place and the chart value off, nothing changes: the webhook asks for
-no certificate, so one it receives is harmless.
+For a new cluster, that is all. **On a running cluster, kubeadm does not apply it by itself:**
+editing the `kubeadm-config` ConfigMap changes nothing on the nodes. Merge the block into your
+full `ClusterConfiguration`, keeping your other settings, and on each control-plane node, one
+at a time, run `kubeadm init phase control-plane apiserver --config <file>`. That rewrites the
+API server's manifest, and the kubelet restarts it. Wait until it is Ready before the next
+node. Without kubeadm, add the same flag and mount to wherever your API server is defined, and
+restart it.
+
+Check this before you go on. Every API server must be listed, Ready, with the flag:
+
+<!-- helm:admission-client-check -->
+```bash
+kubectl -n kube-system get pods -l component=kube-apiserver \
+  -o custom-columns='NAME:.metadata.name,READY:.status.containerStatuses[0].ready,COMMAND:.spec.containers[0].command' |
+  grep -e '--admission-control-config-file'
+```
+<!-- /helm:admission-client-check -->
+
+While the chart value is off, the webhook asks for no certificate and the API server sends
+none, so nothing has changed yet. It also means that a mistake in these files does not show
+until you turn the value on, so do that when a refused pod can wait, and keep the previous
+values at hand.
 
 Now give the webhook the CA. Create a ConfigMap with the CA certificate only, never the key:
 
@@ -358,7 +381,8 @@ Set it. Without it, any certificate the CA signs is accepted. A CA made for this
 nothing else, but if you point the webhook at a CA that signs more, such as the cluster CA,
 which signs every kubelet's certificate, every one of those certificates would pass too.
 
-Add the file to the upgrade command:
+Add the file to the upgrade command, and to every later one. An upgrade without it turns
+client authentication off again, without an error:
 
 <!-- helm:admission-client-install -->
 ```bash
@@ -371,19 +395,29 @@ helm upgrade sindri oci://ghcr.io/spjdevops/charts/sindri --version 1.14.0 \
 The pods restart with the CA mounted. A call without a valid certificate now gets
 `403`, with the sentence "this webhook accepts only callers with a client certificate from
 its configured CA", and counts as `unauthenticated` in the metrics. The kubelet's probes of
-`/healthz` need no certificate and keep passing.
+`/healthz` need no certificate and keep passing. Each pod logs `clientAuthentication` as true
+in its `admission webhook listening` line.
 
 Keep these in mind:
 
-- **The certificate expires.** At the end of its days, the API server's calls are refused
-  and pods in governed namespaces cannot start. Issue a new certificate before then, write
-  it to the same files, and restart the API server. Alert on the date.
-- **Rotate the CA by overlap.** Put the old and the new CA certificate together in the
-  one file, issue the API server's certificate from the new one, restart the API server,
-  then drop the old CA from the file. The webhook reads the file again when it changes
-  and verifies every call against the current contents, so a CA you remove stops
-  working on connections that are already open. If it cannot read a changed file, it keeps
-  the CA it has and logs a warning, so watch for that.
+- **The certificate expires.** After 365 days here, the API server's calls are refused
+  and pods in governed namespaces cannot start. Alert on the date, and renew before it.
+- **Renew under new file names.** The API server reads `admission-config.yaml` and
+  `kubeconfig.yaml` only when it starts, but it reads the certificate and key again while it
+  runs. Overwriting them one after the other can leave it with a pair that does not match,
+  and governed pods are refused meanwhile. Copy the new pair beside the old one, name it in
+  `kubeconfig.yaml`, and restart the API server, one node at a time.
+- **Rotate the CA by overlap.** First put the old and the new CA certificate together in
+  `client-ca.crt` and update the ConfigMap:
+  `kubectl -n sindri create configmap sindri-admission-client-ca --from-file=ca.crt=client-ca.crt --dry-run=client -o yaml | kubectl apply -f -`.
+  Restart the webhook with `kubectl -n sindri rollout restart deployment/sindri-admission`
+  and wait for it, so that both pods surely trust the new CA. Only then renew the API
+  server's certificate from the new CA, as above. When every API server has it, drop the old
+  CA from the ConfigMap.
+- **A removed CA stops at once.** The webhook reads the file again when it changes, and
+  checks every call against the current contents, so connections that are already open stop
+  working too. Kubernetes takes a minute or so to update the mounted file. If a changed file
+  cannot be read, the webhook keeps the CA it has and logs a warning at the next call.
 - **Managed clusters** (EKS, GKE, AKS) do not let you set API server files, so this is not
   available there. Use the NetworkPolicy under [Harden it](#harden-it).
 
