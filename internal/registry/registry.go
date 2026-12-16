@@ -195,7 +195,7 @@ func (r *Registry) DeleteRepository(ctx context.Context, name string) error {
 		return err
 	}
 	if repo.ManagedBy == model.ManagedByConfig {
-		return fmt.Errorf("%w: remove %s from the configuration and apply with --prune", ErrConfigManaged, name)
+		return fmt.Errorf("%w: %s cannot be deleted here; if sindri apply created it, remove it from the manifests and run sindri apply --prune", ErrConfigManaged, name)
 	}
 	n, err := r.q.DeleteRepositoryByName(ctx, name)
 	if err != nil {

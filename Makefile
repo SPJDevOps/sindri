@@ -127,6 +127,11 @@ ha-gate:
 admission-gate:
 	./scripts/admission-gate.sh
 
+## gitops-gate: Run the GitOps gate (Argo CD and CI) on a kind cluster (needs Docker, kind, kubectl, helm, git).
+.PHONY: gitops-gate
+gitops-gate:
+	./scripts/gitops-gate.sh
+
 ## reference: Regenerate the server settings tables of docs/configuration.md from internal/config.
 .PHONY: reference
 reference:

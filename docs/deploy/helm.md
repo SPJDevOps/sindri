@@ -216,6 +216,13 @@ flight for `config.listen.shutdownTimeout` (20 seconds by default). Keep
 when the Deployment rolls; a single pod that stops first has no other pod to hand its
 traffic to.
 
+The admission webhook stops the same way, with the same delay. It has no volume, so it
+drains on every storage setting. With the delay in place (Kubernetes 1.30 or later, and not
+set to 0), a rollout of it does not make the API server refuse a pod that is being
+created. Its grace period is
+never lower than `shutdownDelaySeconds` plus 20 seconds, even when you set
+`terminationGracePeriodSeconds` lower.
+
 Each process records itself in the `instances` table with its mode, version and a hash of
 its configuration, so a replica running another version or configuration shows up there.
 Administrators see them on the UI's System page, which warns about mixed versions and
@@ -228,6 +235,12 @@ The first upgrade from a one-replica chart (1.11 or earlier) runs the old and th
 version side by side for a moment. A chunked push in flight at that moment may need one
 retry; [Upgrading](../upgrading.md#chunked-pushes-during-the-v111-to-v112-upgrade) explains
 why.
+
+## Repositories from git
+
+The chart's `config` is `sindri.yaml`, so `repos:` and `lifecycle:` in your values declare
+repositories, and a change rolls the pods. To keep them in git and have Argo CD or a CI
+job deliver them, see [Configuration from git](../gitops.md).
 
 ## Scanning
 

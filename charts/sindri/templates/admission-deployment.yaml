@@ -79,6 +79,9 @@ spec:
         checksum/config: {{ include "sindri.admissionConfig" . | sha256sum }}
     spec:
       serviceAccountName: {{ $name }}
+      # The delay plus the webhook's own 15 s shutdown, so a stopping pod is
+      # drained rather than cut.
+      terminationGracePeriodSeconds: {{ include "sindri.admissionTerminationGracePeriodSeconds" . }}
       # The webhook asks the Kubernetes API for a namespace's labels, so it
       # needs the service-account token that the main pods do without.
       automountServiceAccountToken: true
@@ -94,6 +97,15 @@ spec:
           image: "{{ .Values.image.repository }}:{{ $tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["admission", "--config", "/etc/sindri-admission/sindri.yaml"]
+          {{- with include "sindri.admissionShutdownDelaySeconds" . }}
+          # Keep answering while kube-proxy stops routing here; with
+          # failurePolicy Fail, a call to a pod that is gone refuses the pod
+          # being created.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ . }}
+          {{- end }}
           ports:
             - name: https
               containerPort: 8443

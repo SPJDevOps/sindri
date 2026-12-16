@@ -362,3 +362,102 @@ func mustParse(t *testing.T, input string) *config.Config {
 	}
 	return cfg
 }
+
+// shopManifest is one repository document, enough to tell a file read twice.
+const shopManifest = `kind: Repository
+metadata:
+  name: shop
+spec:
+  type: hosted
+  protocol: oci
+`
+
+func TestLoadManifests_ConfigMapMountReadsEachFileOnce(t *testing.T) {
+	// The shape the kubelet gives a mounted ConfigMap: the data lives in a
+	// timestamped hidden directory, ..data points at it, and each key is a
+	// symlink through ..data. Reading both the symlink and the hidden
+	// directory would declare every repository twice.
+	mount := t.TempDir()
+	if err := os.Mkdir(filepath.Join(mount, "..2026_12_16_10_00_00.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mount, "..2026_12_16_10_00_00.1", "shop.yaml"), []byte(shopManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..2026_12_16_10_00_00.1", filepath.Join(mount, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..data", "shop.yaml"), filepath.Join(mount, "shop.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := config.LoadManifests(mount)
+	if err != nil {
+		t.Fatalf("LoadManifests(ConfigMap mount): %v", err)
+	}
+	if len(m.Repositories) != 1 || m.Repositories[0].Name != "shop" {
+		t.Fatalf("repositories = %+v, want shop once", m.Repositories)
+	}
+}
+
+func TestLoadManifests_HiddenDirectories(t *testing.T) {
+	tests := []struct {
+		name string
+		// root is the directory handed to LoadManifests, relative to a temp dir.
+		root string
+		// file is where the manifest sits, relative to the root.
+		file string
+		want int
+	}{
+		{name: "a hidden root is still read", root: ".manifests", file: "shop.yaml", want: 1},
+		{name: "a nested directory is read", root: "manifests", file: "team/shop.yaml", want: 1},
+		{name: "a hidden directory below the root is skipped", root: "manifests", file: ".git/shop.yaml", want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := t.TempDir()
+			path := filepath.Join(base, tt.root, tt.file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(shopManifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tt.want == 0 {
+				// Something visible, so the directory is not empty.
+				other := strings.Replace(shopManifest, "shop", "other", 1)
+				if err := os.WriteFile(filepath.Join(base, tt.root, "other.yaml"), []byte(other), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, err := config.LoadManifests(filepath.Join(base, tt.root))
+			if err != nil {
+				t.Fatalf("LoadManifests: %v", err)
+			}
+			shops := 0
+			for _, r := range m.Repositories {
+				if r.Name == "shop" {
+					shops++
+				}
+			}
+			if shops != tt.want {
+				t.Errorf("shop declared %d times, want %d", shops, tt.want)
+			}
+		})
+	}
+
+	t.Run("a root of dot is read", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "shop.yaml"), []byte(shopManifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		m, err := config.LoadManifests(".")
+		if err != nil {
+			t.Fatalf("LoadManifests(.): %v", err)
+		}
+		if len(m.Repositories) != 1 {
+			t.Errorf("repositories = %d, want 1", len(m.Repositories))
+		}
+	})
+}

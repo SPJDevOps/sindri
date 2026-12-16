@@ -52,6 +52,10 @@ chart still stops the old pod first.
    ```
    <!-- /upgrade:steps -->
 
+   The `sindri` binary is also the client of `sindri apply` and `sindri diff`. Keep the
+   one a pipeline uses at the server's version, or one minor release older; see
+   [Configuration from git](gitops.md#the-client).
+
 3. Check the log for `database schema is up to date`. Its `applied` field
    counts the migrations this start ran.
 
@@ -381,6 +385,13 @@ differently:
 
 ## Behaviour changes in 1.14
 
+- **The admission webhook drains before it stops.** Before, an upgrade or restart of the
+  webhook could leave the API server calling a pod that was already gone, and the pod being
+  created was refused because that call failed. On Kubernetes 1.30 or later, each webhook
+  pod now keeps answering for `shutdownDelaySeconds` (10 by default) while it is taken out of
+  the Service. Nothing to configure; on Kubernetes 1.29 and earlier the chart cannot render
+  the delay. The upgrade to 1.14 itself still stops the old pods without it, so a pod
+  created at that moment may be refused once more.
 - **Releases are signed and attested.** From 1.14.0, `checksums.txt`, both images, and
   the Helm chart carry a keyless Sigstore signature from the release workflow, and a build
   provenance attestation. Nothing changes for a running server. To check what you
@@ -397,6 +408,13 @@ differently:
   so an upgrade changes nothing. To turn it on, set `admission.clientCA` in the chart, after
   the API server presents a client certificate. See
   [Authenticate the API server](kubernetes-admission.md#authenticate-the-api-server).
+- **`sindri apply -f <dir>` and `sindri diff -f <dir>` skip hidden directories.** A
+  directory below the one you name, whose name starts with a dot, is no longer read: `.git`,
+  and the `..2026_...` directory the kubelet keeps inside a mounted ConfigMap. Before 1.14,
+  `apply -f` on a mounted ConfigMap failed with `repository "shop" is declared twice`,
+  because each file was read through its link and again in that directory. A directory
+  you name yourself may start with a dot, and `-f .` works. If you kept manifests in a
+  hidden subdirectory on purpose, move them.
 
 ## Rolling back
 

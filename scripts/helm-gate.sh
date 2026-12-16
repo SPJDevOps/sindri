@@ -102,6 +102,31 @@ refuses "a worker Deployment on the filesystem backend" "need config.storage on 
 refuses "a worker Deployment with the worker off" "needs config.worker.enabled" \
   --values values.yaml --set workerDeployment.enabled=true --set config.worker.enabled=false
 
+echo "== the admission webhook drains before it stops (SIN-158)"
+admission_args=(--set config.database=x --set config.storage=s3://b --set config.auth.static_token=y
+  --set admission.enabled=true --set admission.tokenSecret.name=t --show-only templates/admission-deployment.yaml)
+renders() { # WHAT PATTERN ARGS...: the admission Deployment must match PATTERN
+  local what="$1" pattern="$2" out
+  shift 2
+  out="$(helm template s "${CHART}" "${admission_args[@]}" "$@" 2>&1)" || fail "${what}: ${out}"
+  grep -Eq -- "${pattern}" <<<"${out}" || fail "${what}: the admission Deployment does not match ${pattern}"
+}
+lacks() { # WHAT PATTERN ARGS...
+  local what="$1" pattern="$2" out
+  shift 2
+  out="$(helm template s "${CHART}" "${admission_args[@]}" "$@" 2>&1)" || fail "${what}: ${out}"
+  if grep -Eq -- "${pattern}" <<<"${out}"; then fail "${what}: the admission Deployment matches ${pattern}"; fi
+}
+renders "Kubernetes 1.30 sleeps 10 s" 'seconds: 10$' --kube-version 1.30.0
+renders "Kubernetes 1.30 allows a grace of 45 s" 'terminationGracePeriodSeconds: 45$' --kube-version 1.30.0
+lacks "Kubernetes 1.29 has no sleep action" 'preStop' --kube-version 1.29.0
+lacks "shutdownDelaySeconds=0 has no sleep" 'preStop' --kube-version 1.30.0 --set shutdownDelaySeconds=0
+renders "shutdownDelaySeconds=30 sleeps 30 s" 'seconds: 30$' --kube-version 1.30.0 --set shutdownDelaySeconds=30
+renders "a short grace is raised to delay plus 20 s" 'terminationGracePeriodSeconds: 30$' --kube-version 1.30.0 --set terminationGracePeriodSeconds=5
+renders "a long grace is kept" 'terminationGracePeriodSeconds: 120$' --kube-version 1.30.0 --set terminationGracePeriodSeconds=120
+renders "the webhook drains although the API Deployment does not roll" 'seconds: 10$' --kube-version 1.30.0 \
+  --set config.storage=/var/lib/sindri --set persistence.enabled=true
+
 echo "== the Ingress publishes no operational path"
 routed="$(helm template s "${CHART}" --values values.yaml --values ingress.yaml --show-only templates/ingress.yaml)"
 grep -q 'path: /v2' <<<"${routed}" || fail "the Ingress does not route /v2"

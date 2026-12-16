@@ -29,7 +29,14 @@
 #      certificate is answered 200 before and 403 after; a governed pod is still
 #      admitted and pinned, and both webhook pods stay Ready. With a different
 #      `names` value a governed pod is refused; restoring the page's value fixes it.
-#   7. Scale Sindri to zero. A new pod in shop is refused (fail closed), and a
+#   7. Restart the webhook while pods are created in shop without a pause
+#      (server-side dry run, which both webhooks answer: sideEffects is None).
+#      None may be refused by a timeout or a refused connection (SIN-158). The
+#      gate prints how many were tried and fails if too few overlapped the
+#      rollout. SINDRI_GATE_NO_DRAIN=1 first turns the chart's drain off
+#      (shutdownDelaySeconds=0), and the gate must then FAIL: that is the
+#      negative control, and it is how the check was shown to see the bug.
+#   8. Scale Sindri to zero. A new pod in shop is refused (fail closed), and a
 #      metadata-only update of the running pod still passes.
 #
 # What differs from the page, because the chart and the image are not in a
@@ -37,7 +44,8 @@
 # image is built from this checkout and loaded into kind, and registry.example.com
 # becomes localhost:30500, a NodePort the kubelet reaches over plain HTTP.
 #
-# SINDRI_GATE_IMAGE tests an image that is already built; KEEP_CLUSTER=1 leaves
+# SINDRI_GATE_NO_DRAIN=1 runs step 7 without the webhook's drain; it is expected
+# to fail. SINDRI_GATE_IMAGE tests an image that is already built; KEEP_CLUSTER=1 leaves
 # the cluster up; SINDRI_GATE_FORWARD_PORT moves the local port-forward off 8080.
 set -euo pipefail
 
@@ -279,28 +287,28 @@ echo "== 6. client authentication: refuse callers that are not the API server"
 # cluster would: directly, with no client certificate.
 REVIEW='{"request":{"uid":"u1","kind":{"kind":"Pod"},"namespace":"free","object":{"spec":{"containers":[]}}}}'
 direct_call() { # NAME: the HTTP status the webhook gives a call without a certificate
-  # Right after a rollout, kube-proxy can still send a new connection to a pod
-  # that is gone, so the probe times out instead of getting an answer. That says
-  # nothing about the webhook, so the probe is bounded and tried again. Only an
-  # HTTP status ends the loop; a probe that never gets one fails the gate.
-  local n
-  for n in 1 2 3 4 5; do
-    kubectl -n free run "$1-${n}" --image="${CURL_IMAGE}" --restart=Never --command -- \
-      curl -ksS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' -X POST \
-      -H 'Content-Type: application/json' -d "${REVIEW}" https://sindri-admission.sindri.svc/mutate >/dev/null
-    if kubectl -n free wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$1-${n}" --timeout=90s >/dev/null 2>&1; then
-      kubectl -n free logs "$1-${n}"
-      kubectl -n free delete pod "$1-${n}" --wait=false >/dev/null
-      return 0
-    fi
-    echo "  the probe $1-${n} got no answer (attempt ${n} of 5)" >&2
-    kubectl -n free delete pod "$1-${n}" --wait=false >/dev/null
-  done
-  fail "the direct call $1 never got an HTTP answer from the webhook"
+  # One attempt, no retry: a rollout drains the old pod (SIN-158), so a probe
+  # right after one must get an answer. A retry here would hide a refused
+  # connection, which step 7 exists to catch.
+  kubectl -n free run "$1" --image="${CURL_IMAGE}" --restart=Never --command -- \
+    curl -ksS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' -d "${REVIEW}" https://sindri-admission.sindri.svc/mutate >/dev/null
+  kubectl -n free wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$1" --timeout=90s >/dev/null 2>&1 \
+    || fail "the direct call $1 got no HTTP answer from the webhook"
+  kubectl -n free logs "$1"
+  kubectl -n free delete pod "$1" --wait=false >/dev/null
 }
-settle() { # wait until the admission rollout is over and its old pods are gone
-  local n="" _
+rolled() { # wait until the admission rollout is complete
   kubectl -n sindri rollout status deployment/sindri-admission --timeout=180s >/dev/null || fail "the admission rollout did not finish"
+}
+settle() { # wait until the old admission pods are gone, too
+  # Kept for one reason (SIN-158): the checks that change the webhook's
+  # configuration expect the old configuration to stop answering. A pod that is
+  # stopping drains for shutdownDelaySeconds and answers on the connections the
+  # API server already holds, with its old configuration. There is no wait for
+  # kube-proxy any more: the drain is what covers it, and step 7 proves that.
+  local n="" _
+  rolled
   for _ in $(seq 1 60); do
     n="$(kubectl -n sindri get pods -l app.kubernetes.io/name=sindri-admission -o json |
       jq '[.items[] | select(.metadata.deletionTimestamp)] | length')"
@@ -308,7 +316,6 @@ settle() { # wait until the admission rollout is over and its old pods are gone
     sleep 2
   done
   [ "${n}" = 0 ] || fail "${n} old admission pods are still terminating"
-  sleep 5 # kube-proxy removes the old endpoints a moment after the pods go
 }
 code="$(direct_call direct-off)"
 [ "${code}" = 200 ] || fail "with the setting off a call without a certificate got ${code}, want 200"
@@ -344,7 +351,69 @@ settle
 pod shop restored "${REGISTRY}/shop/api:1" >/dev/null || fail "the page's names value did not restore admission"
 echo "  the page's value restores it"
 
-echo "== 7. with Sindri down, a new pod is refused and an update to a running pod is not"
+echo "== 7. a rollout of the webhook refuses no pod that is being created"
+# The pods are created in shop, which is governed, as a server-side dry run: the
+# API server calls both webhooks for it (sideEffects None) and stores nothing.
+# Four loops run without a pause through the rollout. The image is approved, so
+# every creation must succeed; any failure is a refused or timed-out webhook call.
+if [ "${SINDRI_GATE_NO_DRAIN:-}" = 1 ]; then
+  echo "  NEGATIVE CONTROL: the webhook's drain is off (shutdownDelaySeconds=0); this step must fail"
+  helm upgrade sindri "${CHART}" --namespace sindri --reuse-values --set shutdownDelaySeconds=0 --wait >/dev/null
+  rolled
+fi
+cat > probe.yaml <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: drain-probe, namespace: shop}
+spec:
+  containers: [{name: c, image: "${REGISTRY}/shop/api:1", command: [sleep, "3600"]}]
+YAML
+mkdir probes
+probe_loop() { # ID: create until probes/stop exists; one line per creation: START_EPOCH ok|fail
+  local n=0 t
+  while [ ! -e probes/stop ]; do
+    n=$((n + 1))
+    t="$(date +%s)"
+    if kubectl create -f probe.yaml --dry-run=server -o name >/dev/null 2>"probes/err.$1.${n}"; then
+      echo "${t} ok" >> "probes/log.$1"
+      rm -f "probes/err.$1.${n}"
+    else
+      echo "${t} fail" >> "probes/log.$1"
+    fi
+  done
+}
+PROBE_PIDS=()
+for id in 1 2 3 4; do probe_loop "${id}" & PROBE_PIDS+=("$!"); done
+PIDS+=("${PROBE_PIDS[@]}")
+sleep 5
+kubectl create -f probe.yaml --dry-run=server -o name >/dev/null || fail "a pod could not be created before the rollout"
+started="$(date +%s)"
+kubectl -n sindri rollout restart deployment/sindri-admission >/dev/null
+rolled
+for _ in $(seq 1 60); do
+  n="$(kubectl -n sindri get pods -l app.kubernetes.io/name=sindri-admission -o json |
+    jq '[.items[] | select(.metadata.deletionTimestamp)] | length')"
+  [ "${n}" = 0 ] && break
+  sleep 1
+done
+[ "${n}" = 0 ] || fail "${n} old admission pods are still terminating, so the rollout was not covered"
+sleep 3
+ended="$(date +%s)"
+touch probes/stop
+wait "${PROBE_PIDS[@]}"
+cat probes/log.* > probes/all
+tried="$(awk -v a="${started}" -v b="${ended}" '$1>=a && $1<=b' probes/all | wc -l | tr -d ' ')"
+refused="$(awk -v a="${started}" -v b="${ended}" '$1>=a && $1<=b && $2=="fail"' probes/all | wc -l | tr -d ' ')"
+total="$(wc -l < probes/all | tr -d ' ')"
+echo "  pods created during the rollout: ${tried} tried, ${refused} refused (${total} in all, rollout took $((ended - started)) s)"
+if [ "${refused}" != 0 ]; then
+  for f in probes/err.*; do [ -e "${f}" ] && { echo "  refusal: $(head -c 400 "${f}")"; break; }; done
+  fail "${refused} of ${tried} pods created during the webhook's rollout were refused"
+fi
+[ "${tried}" -ge 50 ] || fail "only ${tried} creations overlapped the rollout, too few to prove anything (want 50)"
+echo "  no creation was refused while the webhook rolled"
+
+echo "== 8. with Sindri down, a new pod is refused and an update to a running pod is not"
 kubectl -n sindri scale deployment/sindri --replicas=0 >/dev/null
 kubectl -n sindri wait --for=delete pod -l app.kubernetes.io/name=sindri --timeout=120s >/dev/null 2>&1 || true
 if out="$(pod shop closed "${REGISTRY}/shop/api:1" 2>&1)"; then fail "a pod was admitted while Sindri was down"; fi
@@ -355,4 +424,4 @@ running="$(kubectl -n shop get pod -l app=api -o jsonpath='{.items[0].metadata.n
 kubectl -n shop label pod "${running}" gate=metadata-only >/dev/null || fail "a metadata-only update was refused while Sindri was down"
 echo "  a label update of the running pod passed"
 
-echo "PASS: the admission webhook refused an unapproved tag, pinned an approved one, refused a foreign registry, survived a helm upgrade, authenticated the API server, and failed closed"
+echo "PASS: the admission webhook refused an unapproved tag, pinned an approved one, refused a foreign registry, survived a helm upgrade, authenticated the API server, refused no pod during its own rollout, and failed closed"
