@@ -845,7 +845,7 @@ publish is scanned, and promotion is refused above a severity.
 | 18, Dec 8 (closed early) | M15 Xet upload ✅ | SIN-136; 143 follow-up | v1.11.0 ✅ |
 | 19, Dec 10–27 | M13 high availability ✅ | SIN-71, 133, 134, 113 (UI for replicas); SIN-148 split out | v1.12.0 |
 | 20, Dec 11–15 (closed early) | M14 admission webhook ✅ | SIN-40, 148, 110 | v1.13.0 ✅ |
-| 21, Dec 21–27 | Release hardening | SIN-146, 145, 147, 156, 143, 58 | v1.14.0 |
+| 21, Dec 16–27 | Release hardening | SIN-146, 145, 147, 156, 143, 58 | v1.14.0 |
 | 22, Dec 28–Jan 3 | UI views | SIN-102, 101, 104, 95 | v1.15.0 |
 | 23, Jan 4–10 | Install story | SIN-150, 151, 152, 153, 154, 155, 138 | v1.16.0 |
 
@@ -917,6 +917,9 @@ lifecycle timeline with what blocks the next stage (SIN-95).
 
 Sprint 20 closed early on Dec 15, with v1.13.0 released the same day, recorded under
 [v1.13.0 — Admission webhook](#v1130--admission-webhook-) below.
+
+Sprint 21 started early, on Dec 16 instead of Dec 21, so that the signing could be tried
+with a release candidate before the sprint ends. It still ends on Dec 27.
 
 Sprint 23 was added on 2026-12-14 from an outside installer's feedback on the v1.12.0
 quickstart (GitHub issue #134). The quickstart moves its configuration into files beside
