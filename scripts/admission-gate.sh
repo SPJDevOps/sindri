@@ -277,15 +277,24 @@ echo "== 6. client authentication: refuse callers that are not the API server"
 # cluster would: directly, with no client certificate.
 REVIEW='{"request":{"uid":"u1","kind":{"kind":"Pod"},"namespace":"free","object":{"spec":{"containers":[]}}}}'
 direct_call() { # NAME: the HTTP status the webhook gives a call without a certificate
-  kubectl -n free run "$1" --image="${CURL_IMAGE}" --restart=Never --command -- \
-    curl -ksS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "${REVIEW}" \
-    https://sindri-admission.sindri.svc/mutate >/dev/null
-  kubectl -n free wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$1" --timeout=180s >/dev/null || {
-    kubectl -n free logs "$1" >&2 || true
-    fail "the direct call $1 did not finish"
-  }
-  kubectl -n free logs "$1"
-  kubectl -n free delete pod "$1" --wait=false >/dev/null
+  # Right after a rollout, kube-proxy can still send a new connection to a pod
+  # that is gone, so the probe times out instead of getting an answer. That says
+  # nothing about the webhook, so the probe is bounded and tried again. Only an
+  # HTTP status ends the loop; a probe that never gets one fails the gate.
+  local n
+  for n in 1 2 3 4 5; do
+    kubectl -n free run "$1-${n}" --image="${CURL_IMAGE}" --restart=Never --command -- \
+      curl -ksS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' -X POST \
+      -H 'Content-Type: application/json' -d "${REVIEW}" https://sindri-admission.sindri.svc/mutate >/dev/null
+    if kubectl -n free wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$1-${n}" --timeout=90s >/dev/null 2>&1; then
+      kubectl -n free logs "$1-${n}"
+      kubectl -n free delete pod "$1-${n}" --wait=false >/dev/null
+      return 0
+    fi
+    echo "  the probe $1-${n} got no answer (attempt ${n} of 5)" >&2
+    kubectl -n free delete pod "$1-${n}" --wait=false >/dev/null
+  done
+  fail "the direct call $1 never got an HTTP answer from the webhook"
 }
 code="$(direct_call direct-off)"
 [ "${code}" = 200 ] || fail "with the setting off a call without a certificate got ${code}, want 200"
