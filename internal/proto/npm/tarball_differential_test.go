@@ -11,9 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
-	"text/tabwriter"
 	"time"
 )
 
@@ -25,9 +26,11 @@ import (
 // name, version and description differ, so a disagreement shows which one was read.
 //
 // Run it through scripts/npm-tarball-differential.sh, which pins the clients and keeps
-// every file they write in a temp directory.
+// every file they write in a temp directory. The script also runs under Git Bash, and
+// .github/workflows/npm-windows.yml runs it on a Windows runner (SIN-58), where the
+// shapes below that only Windows reads differently can show a client disagreeing.
 
-const installTimeout = 3 * time.Minute
+const installTimeout = 90 * time.Second
 
 // differentialClient installs one dependency, given as a file: spec in the project's
 // package.json, into the current directory. Each client gets its own cache and store
@@ -39,8 +42,8 @@ type differentialClient struct {
 }
 
 var differentialClients = []differentialClient{
-	{name: "npm", env: "SINDRI_DIFF_NPM", args: func(string) []string {
-		return []string{"install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--offline"}
+	{name: "npm", env: "SINDRI_DIFF_NPM", args: func(cacheDir string) []string {
+		return []string{"install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--offline", "--cache", filepath.Join(cacheDir, "npm-cache")}
 	}},
 	{name: "pnpm", env: "SINDRI_DIFF_PNPM", args: func(cacheDir string) []string {
 		return []string{"install", "--ignore-scripts", "--offline", "--store-dir", filepath.Join(cacheDir, "pnpm-store")}
@@ -70,6 +73,21 @@ type differentialShape struct {
 	// client must install the decoy, or the test cannot tell a disagreement from
 	// nothing.
 	control bool
+	// informational sends the shape to the clients and records what each did, whatever
+	// the parser said. It is for names the parser refuses (or accepts) on reasoning
+	// about Windows: the result says whether the refusal was needed, that is, whether a
+	// client installed the variant manifest. A client error does not fail the test, and
+	// neither does a variant installed from a refused shape. A variant installed from an
+	// accepted shape does.
+	informational bool
+	// windowsControl marks an informational shape that is meant to show a client
+	// reading a name differently on Windows. On Windows, at least one client must
+	// install the variant for one of them, or the comparison could not see a
+	// Windows-specific reinterpretation.
+	windowsControl bool
+	// shortNames marks a shape that means something only where the volume creates 8.3
+	// names. Where it does not, the clients are not run and the row is "not tested".
+	shortNames bool
 	// build returns the entries of a tarball.
 	build func(m shapeManifests) [][]byte
 }
@@ -212,7 +230,7 @@ func differentialShapes() []differentialShape {
 		{name: "decoy manifest two directories down", build: func(m shapeManifests) [][]byte {
 			return [][]byte{decoy(m, "package/a/b/package.json"), manifest(m)}
 		}},
-		{name: "decoy manifest under the NTFS short-name lookalike", build: func(m shapeManifests) [][]byte {
+		{name: "decoy manifest under the NTFS short-name lookalike", shortNames: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), decoy(m, "package/nested/PACKAG~1.JSO")}
 		}},
 
@@ -226,7 +244,7 @@ func differentialShapes() []differentialShape {
 		{name: "refused: decoy in upper case", refused: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), decoy(m, "package/PACKAGE.JSON")}
 		}},
-		{name: "refused: decoy under a backslash name", refused: true, build: func(m shapeManifests) [][]byte {
+		{name: "refused: decoy under a backslash name", refused: true, informational: true, windowsControl: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), decoy(m, `package\package.json`)}
 		}},
 		{name: "refused: decoy under a dot segment", refused: true, build: func(m shapeManifests) [][]byte {
@@ -235,7 +253,7 @@ func differentialShapes() []differentialShape {
 		{name: "refused: decoy under a doubled slash", refused: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), decoy(m, "package//package.json")}
 		}},
-		{name: "refused: decoy under a trailing dot", refused: true, build: func(m shapeManifests) [][]byte {
+		{name: "refused: decoy under a trailing dot", refused: true, informational: true, windowsControl: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), decoy(m, "package/package.json.")}
 		}},
 		{name: "refused: decoy named by a pax path", refused: true, build: func(m shapeManifests) [][]byte {
@@ -270,7 +288,7 @@ func differentialShapes() []differentialShape {
 		{name: "refused: symlink to the manifest", refused: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), patchedHeader("package/l.json", 0, '2', field(157, "package.json"))}
 		}},
-		{name: "refused: decoy under a drive-letter name", refused: true, build: func(m shapeManifests) [][]byte {
+		{name: "refused: decoy under a drive-letter name", refused: true, informational: true, build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), decoy(m, "package/c:/package.json")}
 		}},
 		{name: "refused: base-256 size", refused: true, build: func(m shapeManifests) [][]byte {
@@ -297,8 +315,92 @@ func differentialShapes() []differentialShape {
 		"package/package.jso", "package/package.json.js", "package/nested/PACKAG~1.JSO",
 		"package/PACKAG~1.JSON", "package/README~1.JSO",
 	} {
-		shapes = append(shapes, differentialShape{name: "pax path replacing " + name, build: func(m shapeManifests) [][]byte {
+		shapes = append(shapes, differentialShape{name: "pax path replacing " + name, shortNames: strings.Contains(name, "~"), build: func(m shapeManifests) [][]byte {
 			return [][]byte{manifest(m), paxEntry(paxRecords("path", "package/a.js")), rawEntry(name, m.decoy, '0')}
+		}})
+	}
+
+	// Names Windows may read as another name, which the parser refuses. Each is sent to
+	// the clients as well, with the variant manifest under the name, so the run records
+	// whether a client installed it (the refusal was needed), kept the real manifest, or
+	// failed.
+	type windowsName struct {
+		name, group string
+		dir         bool // an entry of type directory, with no body
+		control     bool // meant to show a Windows-only reinterpretation
+		shortNames  bool
+	}
+	for _, w := range []windowsName{
+		{name: "c:/package/package.json", group: "drive root", control: true},
+		{name: "c:package/package.json", group: "drive root"},
+		{name: `C:\package\package.json`, group: "drive root"},
+		{name: "package/c:package.json", group: "drive root"},
+		{name: "//server/share/package/package.json", group: "UNC root"},
+		{name: `\\server\share\package\package.json`, group: "UNC root"},
+		{name: "//?/c:/package/package.json", group: "UNC root"},
+		{name: "//?/UNC/server/share/package/package.json", group: "UNC root"},
+		{name: "//./c:/package/package.json", group: "UNC root"},
+		{name: `package/sub\..\package.json`, group: "backslash", control: true},
+		{name: `package\package.json `, group: "backslash"},
+		{name: "package/package.json ", group: "trailing space", control: true},
+		{name: "package/package.json. ", group: "trailing space"},
+		{name: "package/package.json..", group: "trailing dot"},
+		{name: "package/lib./package.json", group: "trailing dot in a directory segment"},
+		{name: "package/lib /package.json", group: "trailing space in a directory segment"},
+		{name: "package/package.json./", group: "trailing dot on a directory", dir: true},
+		{name: "package/package.json /", group: "trailing space on a directory", dir: true},
+		{name: "package/PACKAG~1.JSO", group: "8.3 name", control: true, shortNames: true},
+		{name: "package/packag~1.jso", group: "8.3 name", shortNames: true},
+		{name: "package/PACKAG~2.JSO", group: "8.3 name", shortNames: true},
+		{name: "package/PA1B2C~1.JSO", group: "8.3 name", shortNames: true},
+		{name: "package/PACKAG~1.JSO/", group: "8.3 name of a directory", dir: true, shortNames: true},
+		{name: "package/package.json::$DATA", group: "alternate data stream", control: true},
+		{name: "package/package.json:stream", group: "alternate data stream"},
+		{name: "package/package.json:stream:$DATA", group: "alternate data stream"},
+		{name: "package/package.json::$INDEX_ALLOCATION", group: "alternate data stream"},
+		{name: "package/pac\u212aage.json", group: "case folding by Unicode"},
+		{name: "package/package.j\u017fon", group: "case folding by Unicode"},
+	} {
+		shapes = append(shapes, differentialShape{
+			name: "windows " + w.group + ": " + w.name, refused: true, informational: true, windowsControl: w.control, shortNames: w.shortNames,
+			build: func(m shapeManifests) [][]byte {
+				if w.dir {
+					return [][]byte{manifest(m), rawHeader(w.name, 0, '5', ustarMagic), decoy(m, "package/after-dir.js")}
+				}
+				return [][]byte{manifest(m), decoy(m, w.name)}
+			}})
+	}
+
+	// The same shapes in the form a parser could accept: a directory whose 8.3 name is
+	// the way in, and Windows device names and reserved characters, which a client cannot or should not create.
+	shapes = append(shapes,
+		differentialShape{name: "windows 8.3 name of a directory: decoy under LONGDI~1", shortNames: true, build: func(m shapeManifests) [][]byte {
+			return [][]byte{manifest(m), rawHeader("package/longdirectoryname/", 0, '5', ustarMagic), decoy(m, "package/LONGDI~1/package.json")}
+		}},
+		differentialShape{name: "windows 8.3 lookalike: decoy under PACKAGE.JSO", shortNames: true, build: func(m shapeManifests) [][]byte {
+			return [][]byte{manifest(m), decoy(m, "package/PACKAGE.JSO")}
+		}},
+		differentialShape{name: "windows 8.3 lookalike: decoy under PACKAGE~1.JSO", shortNames: true, informational: true, build: func(m shapeManifests) [][]byte {
+			return [][]byte{manifest(m), decoy(m, "package/PACKAGE~1.JSO")}
+		}},
+		differentialShape{name: "windows 8.3 lookalike: file package.jsonx before the manifest", shortNames: true, informational: true, build: func(m shapeManifests) [][]byte {
+			return [][]byte{decoy(m, "package/package.jsonx"), manifest(m)}
+		}},
+	)
+	for _, device := range []string{"package/con", "package/NUL.txt", "package/aux.json", "package/COM1", "package/lpt1.js",
+		"package/what?.json", "package/lib?/package.json"} {
+		shapes = append(shapes, differentialShape{name: "windows device or reserved character: " + device, informational: true, build: func(m shapeManifests) [][]byte {
+			return [][]byte{manifest(m), decoy(m, device)}
+		}})
+	}
+	// pnpm on Windows, once one file of a package cannot be created, imports all of them
+	// again under cleaned names. The last entry is a file that cannot be created, so the
+	// cleaning happens whatever the variant's own name is.
+	for _, name := range []string{"package/package.json?", "package/package.json*", "package/package.json|", "package/package.json<", "package/package.json>", `package/package.json"`,
+		"package/pack?age.json", "package/package.json\x01", "package/package.json\u0085", "package/PACKAG~1.JSO?",
+		"package/con/package.json", "package/aux.d/package.json", "package/?/package.json", "package/nul/*/package.json"} {
+		shapes = append(shapes, differentialShape{name: "windows cleaned name: " + strconv.QuoteToASCII(name), refused: true, informational: true, shortNames: strings.Contains(name, "~"), build: func(m shapeManifests) [][]byte {
+			return [][]byte{manifest(m), decoy(m, name), rawEntry("package/cannot-create?.js", "x", '0')}
 		}})
 	}
 
@@ -360,6 +462,90 @@ type differentialRow struct {
 	shape, client, verdict, sindri, installed string
 }
 
+// Verdicts. "agree" and "DISAGREE" compare an install with what the parser read. An
+// informational shape that a client installed as the variant manifest is
+// "variant installed", and one it installed as the real manifest "manifest kept". A
+// client error is never an agreement.
+const (
+	verdictAgree     = "agree"
+	verdictDisagree  = "DISAGREE"
+	verdictError     = "client error"
+	verdictNotTested = "not tested"
+)
+
+// shortNameProbe is what the run found out about 8.3 name creation on the volume
+// the clients install on.
+type shortNameProbe struct {
+	// applicable is false off Windows, where no volume has 8.3 names.
+	applicable bool
+	enabled    bool
+	detail     string
+}
+
+// probeShortNames creates files in dir, which is on the volume the clients write to,
+// and asks Windows for their short names. fsutil would answer for a volume too, but
+// it can need elevation; this needs none.
+func probeShortNames(dir string) shortNameProbe {
+	if runtime.GOOS != "windows" {
+		return shortNameProbe{detail: "not Windows: 8.3 names do not exist"}
+	}
+	probeDir := filepath.Join(dir, "short-name-probe-directory")
+	if err := os.MkdirAll(probeDir, 0o750); err != nil {
+		return shortNameProbe{applicable: true, detail: "probe failed: " + err.Error()}
+	}
+	var found []string
+	enabled := false
+	for _, name := range []string{"sindri-differential-long-name.txt", "package.json"} {
+		p := filepath.Join(probeDir, name)
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			return shortNameProbe{applicable: true, detail: "probe failed: " + err.Error()}
+		}
+		short, err := shortPathName(p)
+		if err != nil {
+			return shortNameProbe{applicable: true, detail: "probe failed: " + err.Error()}
+		}
+		base := filepath.Base(short)
+		found = append(found, fmt.Sprintf("%s -> %s", name, base))
+		if !strings.EqualFold(base, name) && strings.Contains(base, "~") {
+			enabled = true
+			if name == "package.json" && !manifestShortName.MatchString(base) {
+				found = append(found, "WARNING: the parser's short-name pattern does not match "+base)
+			}
+		}
+	}
+	return shortNameProbe{applicable: true, enabled: enabled, detail: strings.Join(found, "; ")}
+}
+
+// filesystemControl shows, on Windows, that the filesystem itself reads some names as
+// package.json, independent of any client: it writes a file under each name and reads
+// package.json back. It returns what each name did.
+func filesystemControl(dir string) map[string]bool {
+	out := make(map[string]bool)
+	for name, spelling := range map[string]string{
+		"trailing dot":          "package.json.",
+		"trailing space":        "package.json ",
+		"default stream":        "package.json::$DATA",
+		"upper case":            "PACKAGE.JSON",
+		"backslash as a divide": `sub\..\package.json`,
+	} {
+		d, err := os.MkdirTemp(dir, "fs-control-")
+		if err != nil {
+			continue
+		}
+		if err := os.Mkdir(filepath.Join(d, "sub"), 0o750); err != nil {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(d, "package.json"), []byte("REAL"), 0o600); err != nil {
+			continue
+		}
+		// A failure to write is a name the platform refuses, which is a result too.
+		_ = os.WriteFile(filepath.Join(d, spelling), []byte("VARIANT"), 0o600)
+		got, err := os.ReadFile(filepath.Join(d, "package.json"))
+		out[name] = err == nil && string(got) == "VARIANT"
+	}
+	return out
+}
+
 func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 	workDir := os.Getenv("SINDRI_DIFF_WORK")
 	if workDir == "" {
@@ -372,6 +558,13 @@ func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 			t.Fatalf("%s is not set: run scripts/npm-tarball-differential.sh", c.env)
 		}
 		paths[c.name] = p
+	}
+	requireClientsInstallAnOrdinaryPackage(t, workDir, paths)
+	onWindows := runtime.GOOS == "windows"
+	probe := probeShortNames(workDir)
+	var fsControl map[string]bool
+	if onWindows {
+		fsControl = filesystemControl(workDir)
 	}
 
 	shapes := differentialShapes()
@@ -409,13 +602,14 @@ func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 				}
 				if err != nil {
 					refused[i] = err.Error()
-					if !shape.control {
+					if !shape.control && !shape.informational {
 						return
 					}
 				}
 
-				// A control is compared with the first manifest, which is what the
-				// parser would have kept had it not refused.
+				// A shape sent to the clients although the parser refused it is compared
+				// with the first manifest, which is what the parser would have kept had
+				// it not refused.
 				source := read
 				if err != nil {
 					source = json.RawMessage(m.real)
@@ -425,7 +619,18 @@ func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 					t.Fatalf("parser result is not JSON: %v", perr)
 				}
 
+				if shape.shortNames && onWindows && !probe.enabled {
+					for _, c := range differentialClients {
+						rows[i] = append(rows[i], differentialRow{shape: shape.name, client: c.name, verdict: verdictNotTested, sindri: sindri.String(), installed: "8.3 name creation is off on this volume"})
+					}
+					return
+				}
+
+				// Each shape and client gets a project and caches of its own, empty.
 				shapeDir := filepath.Join(workDir, fmt.Sprintf("shape-%02d", i))
+				if err := os.RemoveAll(shapeDir); err != nil {
+					t.Fatal(err)
+				}
 				tarballPath := filepath.Join(shapeDir, "tarball", "shape.tgz")
 				if err := os.MkdirAll(filepath.Dir(tarballPath), 0o750); err != nil {
 					t.Fatal(err)
@@ -444,70 +649,219 @@ func TestDifferential_TarballParserAgreesWithInstallers(t *testing.T) {
 	})
 
 	var (
-		out, controlOut                                strings.Builder
-		compared, skipped, agreed, disagreed, failures int
-		controlDisagreed                               int
-		skippedNames                                   []string
+		compared, skipped, agreed, disagreed, failures, notTested int
+		controlDisagreed, windowsControlHits                      int
+		skippedNames, errorLines                                  []string
+		mainRows, infoRows, controlRows                           []tableRow
 	)
-	header := "SHAPE\tCLIENT\tRESULT\tSINDRI READ\tCLIENT INSTALLED\n"
-	tw := tabwriter.NewWriter(&out, 0, 0, 2, ' ', 0)
-	ctw := tabwriter.NewWriter(&controlOut, 0, 0, 2, ' ', 0)
-	fmt.Fprint(tw, header)
-	fmt.Fprint(ctw, header)
 	for i, shape := range shapes {
-		if shape.control {
-			for _, row := range rows[i] {
-				fmt.Fprintf(ctw, "%s\t%s\t%s\t%s\t%s\n", row.shape, row.client, row.verdict, row.sindri, row.installed)
-				if row.verdict == "DISAGREE" {
+		cells := make([]string, len(rows[i]))
+		for j, row := range rows[i] {
+			cells[j] = row.verdict
+		}
+		switch {
+		case shape.control:
+			for j, row := range rows[i] {
+				if row.verdict == verdictDisagree {
 					controlDisagreed++
 				}
+				cells[j] = row.verdict
 			}
-			continue
-		}
-		if refused[i] != "" {
-			skipped++
-			skippedNames = append(skippedNames, shape.name+": "+refused[i])
-			continue
-		}
-		compared++
-		for _, row := range rows[i] {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", row.shape, row.client, row.verdict, row.sindri, row.installed)
-			switch row.verdict {
-			case "agree":
-				agreed++
-			case "DISAGREE":
-				disagreed++
-				t.Errorf("%s: %s installed a different package.json from the one the parser read", row.shape, row.client)
-			default:
-				failures++
-				if !strings.HasPrefix(row.verdict, "client error (allowed") {
-					t.Errorf("%s: %s: %s", row.shape, row.client, row.installed)
+			controlRows = append(controlRows, tableRow{shape.name, "", cells})
+		case shape.informational:
+			outcome := "accepted"
+			if refused[i] != "" {
+				outcome = "refused"
+			}
+			for j, row := range rows[i] {
+				switch row.verdict {
+				case verdictDisagree:
+					cells[j] = "variant installed"
+					// The parser let this one through, so it is a disagreement like any
+					// other, informational or not.
+					if refused[i] == "" {
+						disagreed++
+						t.Errorf("%s: the parser accepted it and %s installed a different package.json", shape.name, row.client)
+					}
+					if shape.windowsControl && onWindows {
+						windowsControlHits++
+					}
+				case verdictAgree:
+					cells[j] = "manifest kept"
+				case verdictError:
+					errorLines = append(errorLines, fmt.Sprintf("%s: %s: %s", shape.name, row.client, row.installed))
 				}
 			}
+			infoRows = append(infoRows, tableRow{shape.name, outcome, cells})
+		case refused[i] != "":
+			skipped++
+			skippedNames = append(skippedNames, shape.name+": "+refused[i])
+		default:
+			compared++
+			for _, row := range rows[i] {
+				switch row.verdict {
+				case verdictAgree:
+					agreed++
+				case verdictDisagree:
+					disagreed++
+					t.Errorf("%s: %s installed a different package.json from the one the parser read", row.shape, row.client)
+				case verdictNotTested:
+					notTested++
+				default:
+					failures++
+					if !strings.HasPrefix(row.verdict, "client error (allowed") {
+						t.Errorf("%s: %s: %s", row.shape, row.client, row.installed)
+					}
+				}
+			}
+			mainRows = append(mainRows, tableRow{shape.name, "", cells})
 		}
 	}
-	_ = tw.Flush()
-	_ = ctw.Flush()
 
-	fmt.Println(out.String())
-	fmt.Printf("Shapes: %d candidates (excluding controls), %d compared, %d refused by the parser and so skipped.\n", compared+skipped, compared, skipped)
-	fmt.Printf("Rows: %d agree, %d DISAGREE, %d client errors (the client refused or failed to install).\n", agreed, disagreed, failures)
+	fmt.Printf("Platform: %s/%s\n", runtime.GOOS, runtime.GOARCH)
+	switch {
+	case !probe.applicable:
+		fmt.Printf("8.3 name creation: not applicable (%s). Rows for 8.3 names show Unix behaviour only.\n", probe.detail)
+	case probe.enabled:
+		fmt.Printf("8.3 name creation: ENABLED on the volume used (%s)\n", probe.detail)
+	default:
+		fmt.Printf("8.3 name creation: OFF on the volume used (%s). 8.3 rows are marked not tested.\n", probe.detail)
+	}
+	if onWindows {
+		fmt.Printf("Filesystem control (a file written under each name, did package.json change): %v\n", fsControl)
+	}
+	fmt.Println()
+	fmt.Printf("Shapes: %d candidates (excluding controls and informational shapes), %d compared, %d refused by the parser and so skipped.\n", compared+skipped, compared, skipped)
+	fmt.Printf("Rows: %d agree, %d DISAGREE, %d client errors, %d not tested.\n", agreed, disagreed, failures, notTested)
 	fmt.Println("Refused shapes:")
 	for _, line := range skippedNames {
 		fmt.Printf("  %s\n", line)
 	}
 	fmt.Println()
+
+	fmt.Println("Markdown for ADR 24")
+	fmt.Println()
+	fmt.Println("Accepted shapes, compared. A client error or a DISAGREE fails the run.")
+	fmt.Println()
+	printTable("Shape", mainRows, false)
+	fmt.Println("Windows name shapes, sent to the clients whatever the parser said. A variant installed from an accepted shape fails the run.")
+	fmt.Println("variant installed: the client installed the variant manifest, so a refusal was needed for it.")
+	fmt.Println("manifest kept: the client installed the real manifest, so this client did not need the refusal.")
+	fmt.Println("client error: the install failed, which is not agreement. not tested: 8.3 names are off.")
+	fmt.Println()
+	printTable("Shape", infoRows, true)
 	fmt.Println("Negative controls: shapes the parser refuses, sent to the clients anyway. Not counted above.")
-	fmt.Println(controlOut.String())
-	fmt.Println("Not tested: Windows name handling (drive roots, 8.3 short names, trailing dots and spaces,")
-	fmt.Println("UNC and device roots, backslashes) cannot be exercised here; the parser's refusals for them")
-	fmt.Println("rest on reasoning and on Unix reproductions only.")
+	fmt.Println()
+	printTable("Negative control", controlRows, false)
+	if len(errorLines) > 0 {
+		fmt.Println("Client errors on informational shapes:")
+		for _, line := range errorLines {
+			fmt.Printf("  %s\n", line)
+		}
+		fmt.Println()
+	}
 
 	if compared == 0 {
 		t.Error("no shape was compared")
 	}
 	if controlDisagreed == 0 {
 		t.Error("no negative control showed a client installing the decoy, so the comparison could not have caught a disagreement")
+	}
+	if onWindows {
+		changed := 0
+		for _, hit := range fsControl {
+			if hit {
+				changed++
+			}
+		}
+		if changed == 0 {
+			t.Error("no name changed package.json on this Windows filesystem, so the Windows controls cannot show a reinterpretation")
+		}
+		if windowsControlHits == 0 {
+			t.Error("no client installed the variant under a name Windows reads as package.json: either every client defends against these names, or the comparison cannot see a Windows reinterpretation; see the informational table")
+		}
+	}
+}
+
+// tableRow is one line of a markdown table: a shape, the parser's outcome where it is
+// shown, and one cell per client.
+type tableRow struct {
+	shape, parser string
+	cells         []string
+}
+
+func printTable(first string, rows []tableRow, withParser bool) {
+	header := "| " + first + " |"
+	rule := "|---|"
+	if withParser {
+		header += " Parser |"
+		rule += "---|"
+	}
+	header += " npm | pnpm | yarn |"
+	rule += "---|---|---|"
+	fmt.Println(header)
+	fmt.Println(rule)
+	for _, r := range rows {
+		line := "| " + strings.ReplaceAll(markdownCell(r.shape), "|", `\|`) + " |"
+		if withParser {
+			line += " " + r.parser + " |"
+		}
+		for _, c := range r.cells {
+			line += " " + c + " |"
+		}
+		fmt.Println(line)
+	}
+	fmt.Println()
+}
+
+// markdownCell makes a shape name safe to paste: backslashes and dollar signs are
+// shown in code spans.
+func markdownCell(s string) string {
+	if strings.ContainsAny(s, "\\$_*`") {
+		return "`" + s + "`"
+	}
+	return s
+}
+
+// killClient ends a client and every process it started.
+func killClient(p *os.Process) error {
+	if runtime.GOOS != "windows" {
+		return p.Kill()
+	}
+	if err := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run(); err != nil { //nolint:gosec,noctx // G204: the argument is a process id; the caller's context has already ended
+		return p.Kill()
+	}
+	return nil
+}
+
+// requireClientsInstallAnOrdinaryPackage runs each client once, alone, on a tarball
+// nobody disputes. A client that cannot install that says nothing about the shapes,
+// and would take its full timeout on every one of them.
+func requireClientsInstallAnOrdinaryPackage(t *testing.T, workDir string, paths map[string]string) {
+	t.Helper()
+	const manifest = `{"name":"ordinary","version":"1.0.0","description":"ordinary"}`
+	dir := filepath.Join(workDir, "ordinary")
+	tarballPath := filepath.Join(dir, "tarball", "ordinary.tgz")
+	if err := os.MkdirAll(filepath.Dir(tarballPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tarballPath, rawTarball(t, rawEntry("package/package.json", manifest, '0')), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fields, doc, err := parseManifest([]byte(manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range differentialClients {
+		start := time.Now()
+		row := runClient(t, c, paths[c.name], dir, tarballPath, fields, doc, "ordinary package", "")
+		fmt.Printf("Ordinary package: %s: %s in %s\n", c.name, row.verdict, time.Since(start).Round(time.Millisecond))
+		if row.verdict != verdictAgree {
+			t.Errorf("%s cannot install an ordinary package: %s", c.name, row.installed)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 }
 
@@ -523,10 +877,12 @@ func runClient(t *testing.T, c differentialClient, bin, shapeDir, tarballPath st
 		t.Fatal(err)
 	}
 	host, err := json.Marshal(map[string]any{
-		"name":         "differential-host",
-		"version":      "0.0.0",
-		"private":      true,
-		"dependencies": map[string]string{sindri.Name: "file:" + tarballPath},
+		"name":    "differential-host",
+		"version": "0.0.0",
+		"private": true,
+		// A file: spec takes forward slashes on every platform, and a Windows path in
+		// it would need escaping in more than one place.
+		"dependencies": map[string]string{sindri.Name: "file:" + filepath.ToSlash(tarballPath)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -536,11 +892,15 @@ func runClient(t *testing.T, c differentialClient, bin, shapeDir, tarballPath st
 	}
 
 	clientError := func(detail string) differentialRow {
-		row.verdict = "client error"
+		row.verdict = verdictError
 		if reason, ok := allowedClientErrors[shapeName+"|"+c.name]; ok {
 			row.verdict = "client error (allowed: " + reason + ")"
 		}
-		row.installed = oneLine(detail)
+		// Windows paths in a message use backslashes; one spelling keeps the output
+		// comparable between platforms.
+		detail = strings.ReplaceAll(detail, `\`, "/")
+		detail = strings.ReplaceAll(detail, filepath.ToSlash(filepath.Dir(shapeDir)), "<work>")
+		row.installed = strings.Join(strings.Fields(detail), " ")
 		return row
 	}
 
@@ -548,7 +908,15 @@ func runClient(t *testing.T, c differentialClient, bin, shapeDir, tarballPath st
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, c.args(filepath.Join(shapeDir, c.name))...) //nolint:gosec // G204: a client path chosen by the script that runs this test
 	cmd.Dir = project
+	// On Windows the client is a .cmd shim, and killing the shim leaves the node
+	// process it started holding the output open. The whole tree is ended instead, and
+	// WaitDelay bounds the wait if something still holds it.
+	cmd.Cancel = func() error { return killClient(cmd.Process) }
+	cmd.WaitDelay = 10 * time.Second
 	if output, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("no answer within %s: %w", installTimeout, err)
+		}
 		return clientError(fmt.Sprintf("%v: %s", err, output))
 	}
 
@@ -562,7 +930,7 @@ func runClient(t *testing.T, c differentialClient, bin, shapeDir, tarballPath st
 	installed, installedDoc, err := read(sindri.Name)
 	if errors.Is(err, os.ErrNotExist) && decoyName != "" {
 		if decoy, _, derr := read(decoyName); derr == nil {
-			row.verdict, row.installed = "DISAGREE", decoy.String()
+			row.verdict, row.installed = verdictDisagree, decoy.String()
 			return row
 		}
 	}
@@ -570,11 +938,11 @@ func runClient(t *testing.T, c differentialClient, bin, shapeDir, tarballPath st
 		return clientError("installed no package.json: " + err.Error())
 	}
 	row.installed = installed.String()
-	row.verdict = "agree"
+	row.verdict = verdictAgree
 	// The whole document is compared, not only the fields above: a client that kept,
 	// dropped or changed any other field read a different manifest.
 	if installed != sindri || installedDoc != sindriDoc {
-		row.verdict = "DISAGREE"
+		row.verdict = verdictDisagree
 		if installed == sindri {
 			row.installed += " (other fields differ: " + oneLine(installedDoc) + " vs parser " + oneLine(sindriDoc) + ")"
 		}

@@ -1,0 +1,54 @@
+name: npm names on Windows
+
+# SIN-58: compares Sindri's npm tarball parser with what npm, pnpm and yarn install
+# on Windows, where several names mean something the parser's refusals only reason
+# about (drive and UNC roots, backslashes, trailing dots and spaces, 8.3 short names,
+# alternate data streams). Every tarball holds only inert package.json variants and
+# placeholder files, installed from local files with scripts off. Nothing is
+# published and no network is used beyond fetching the pinned pnpm and yarn from npmjs.
+#
+# The harness records results; read them in the job log, and see ADR 24.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - internal/proto/npm/tarball.go
+      - internal/proto/npm/tarball_differential_test.go
+      - internal/proto/npm/tarball_differential_shortname_*_test.go
+      - internal/proto/npm/tarball_headers_test.go
+      - internal/proto/npm/testdata/npm-pack-*.tgz
+      - scripts/npm-tarball-differential.sh
+      - .github/workflows/npm-windows.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep equal to GO_VERSION in ci.yml.
+  GO_VERSION: "1.27.4"
+
+jobs:
+  differential:
+    name: Tarball parser against installers (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      # The same Node as ci.yml, which brings the npm the harness runs.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Compare the parser with npm, pnpm and yarn
+        run: bash scripts/npm-tarball-differential.sh

@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/spj/sindri/internal/model"
@@ -57,6 +58,10 @@ const (
 // holding enough similar names. Every form starts pa, has a stem and tail of at most
 // eight bytes, and ends .JSO.
 var manifestShortName = regexp.MustCompile(`(?i)^pa[0-9a-z]{0,4}~[0-9]{1,6}\.jso$`)
+
+// windowsDeviceName matches a name Windows reserves for a device, with or without an
+// ending.
+var windowsDeviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$`)
 
 var (
 	// errTarballRefused marks a tarball outside the grammar scanManifest accepts.
@@ -521,7 +526,12 @@ func checkReplacedName(name string) error {
 	if name == "" {
 		return refuse("pax path replaces an empty name")
 	}
-	if installsAsManifest(normalizeReplacedName(name)) {
+	// A colon also starts a stream name on Windows: package.json::$DATA is
+	// package.json itself.
+	normalized := normalizeReplacedName(name)
+	dir, base := path.Split(normalized)
+	file, _, _ := strings.Cut(base, ":")
+	if installsAsManifest(normalized) || installsAsManifest(normalizeReplacedName(dir+file)) {
 		return refuse("pax path replaces a name that could be the manifest")
 	}
 	return nil
@@ -621,14 +631,44 @@ func checkEntryName(name string, isDir bool) error {
 // and install another: the manifest confusion ADR 24 exists to prevent. Case is
 // folded because the filesystem installing the package may fold it, and the NTFS
 // short name counts for the same reason: where 8.3 names are on, writing
-// PACKAG~1.JSO writes package.json.
+// PACKAG~1.JSO writes package.json. The name is also read the way pnpm rewrites it
+// on Windows, where package.json? becomes package.json and con/package.json may.
 func installsAsManifest(name string) bool {
 	clean := strings.TrimSuffix(name, "/")
-	if strings.Count(clean, "/") > 1 {
-		return false
+	if _, rest, ok := strings.Cut(clean, "/"); ok {
+		clean = rest
 	}
-	base := path.Base(clean)
-	return strings.EqualFold(base, "package.json") || manifestShortName.MatchString(base)
+	return isManifestName(clean) || isManifestName(withoutUnsafeSegments(clean))
+}
+
+// isManifestName reports whether a path inside the package is package.json, under
+// any case or its 8.3 name.
+func isManifestName(name string) bool {
+	return strings.EqualFold(name, "package.json") || manifestShortName.MatchString(name)
+}
+
+// withoutUnsafeSegments rewrites a path as pnpm does on Windows once any file of a
+// package cannot be created: it then imports every file again, with each segment
+// passed through the npm package sanitize-filename. That takes out reserved and
+// control characters, and turns a device name into nothing, which joins the segment
+// after it to the directory before.
+func withoutUnsafeSegments(name string) string {
+	var kept []string
+	for segment := range strings.SplitSeq(name, "/") {
+		segment = strings.Map(func(r rune) rune {
+			if strings.ContainsRune(`?<>\:*|"`, r) || unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, segment)
+		if windowsDeviceName.MatchString(segment) {
+			continue
+		}
+		if segment = strings.TrimRight(segment, ". "); segment != "" {
+			kept = append(kept, segment)
+		}
+	}
+	return strings.Join(kept, "/")
 }
 
 // sanitizeManifest drops the fields that describe the registry's copy rather

@@ -8,7 +8,7 @@
 
 ## Context
 
-Sindri sells supply-chain security, and until v1.13.0 its own releases carried an
+Sindri sells supply-chain security, and until v1.13.1 its own releases carried an
 unsigned `checksums.txt`. Anyone who could replace a release asset could replace the
 checksum beside it. The registry tells users to gate images on a signature, so it has to
 hold itself to the same rule. A release is four kinds of artifact: archives, two images, a
