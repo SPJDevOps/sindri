@@ -381,6 +381,12 @@ differently:
 
 ## Behaviour changes in 1.14
 
+- **The admission webhook drains before it stops.** Before, an upgrade or restart of the
+  webhook could leave the API server calling a pod that was already gone, and the pod being
+  created was refused after the call timed out. On Kubernetes 1.30 or later, each webhook
+  pod now keeps answering for `shutdownDelaySeconds` (10 by default) while it is taken out of
+  the Service. Nothing to configure; on Kubernetes 1.29 and earlier the chart cannot render
+  the delay.
 - **Releases are signed and attested.** From 1.14.0, `checksums.txt`, both images, and
   the Helm chart carry a keyless Sigstore signature from the release workflow, and a build
   provenance attestation. Nothing changes for a running server. To check what you
