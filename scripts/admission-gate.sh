@@ -296,12 +296,25 @@ direct_call() { # NAME: the HTTP status the webhook gives a call without a certi
   done
   fail "the direct call $1 never got an HTTP answer from the webhook"
 }
+settle() { # wait until the admission rollout is over and its old pods are gone
+  local n="" _
+  kubectl -n sindri rollout status deployment/sindri-admission --timeout=180s >/dev/null || fail "the admission rollout did not finish"
+  for _ in $(seq 1 60); do
+    n="$(kubectl -n sindri get pods -l app.kubernetes.io/name=sindri-admission -o json |
+      jq '[.items[] | select(.metadata.deletionTimestamp)] | length')"
+    [ "${n}" = 0 ] && break
+    sleep 2
+  done
+  [ "${n}" = 0 ] || fail "${n} old admission pods are still terminating"
+  sleep 5 # kube-proxy removes the old endpoints a moment after the pods go
+}
 code="$(direct_call direct-off)"
 [ "${code}" = 200 ] || fail "with the setting off a call without a certificate got ${code}, want 200"
 echo "  setting off: a direct call without a certificate gets ${code}"
 # The page's block reads client-ca.crt from the current directory, where the pki block put it.
 (cd apiserver && bash -euo pipefail ../admission-client-configmap.txt >/dev/null)
 bash -euo pipefail admission-client-install.txt >/dev/null
+settle
 ready="$(kubectl -n sindri get deployment sindri-admission -o jsonpath='{.status.readyReplicas}')"
 test "${ready}" = 2 || fail "with client authentication on, expected 2 ready admission pods, got '${ready}'"
 echo "  both admission pods are Ready"
@@ -316,10 +329,13 @@ echo "  the API server is accepted: a replacement pod was admitted pinned"
 # Control: a name the API server's certificate does not carry refuses it.
 wrong="$(sed "s#--wait#--set 'admission.clientCA.names={not-the-apiserver}' --wait#" admission-client-install.txt)"
 bash -euo pipefail <<<"${wrong}" >/dev/null
+settle
 if out="$(pod shop wrongname "${REGISTRY}/shop/api:1" 2>&1)"; then fail "a pod was admitted although the API server's name is not accepted"; fi
-grep -q 'failed calling webhook' <<<"${out}" || fail "the refusal for a wrong name reads: ${out}"
-echo "  a different names value refuses the API server: ${out##*failed calling webhook }" | cut -c1-200
+# The webhook's own sentence must be in the error, so a timeout does not pass for a refusal.
+grep -q 'accepts only callers with a client certificate from its configured CA' <<<"${out}" || fail "the refusal for a wrong name reads: ${out}"
+echo "  a different names value refuses the API server: ${out##*failed to call webhook: }"
 bash -euo pipefail admission-client-install.txt >/dev/null
+settle
 pod shop restored "${REGISTRY}/shop/api:1" >/dev/null || fail "the page's names value did not restore admission"
 echo "  the page's value restores it"
 
