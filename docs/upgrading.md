@@ -396,6 +396,10 @@ differently:
   the Helm chart carry a keyless Sigstore signature from the release workflow, and a build
   provenance attestation. Nothing changes for a running server. To check what you
   download, see [Verifying a release](verify.md). Earlier releases are not signed.
+- **A section written twice in `sindri.yaml` is refused.** Before 1.14, a second `repos:`,
+  `lifecycle:` or `defaults:` silently replaced the first. Such a file now stops the server
+  from starting, and a reload keeps the running configuration. Run `sindri config check`
+  before you upgrade, with the 1.14 client, and merge the two sections.
 - **There is a Windows build of the client.** The release has `sindri_<version>_windows_amd64.zip`
   and `windows_arm64.zip`, with `sindri.exe`. It is for `apply`, `diff`, and `config`.
   `sindri serve` is not supported on Windows.
