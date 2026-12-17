@@ -419,6 +419,9 @@ differently:
   because each file was read through its link and again in that directory. A directory
   you name yourself may start with a dot, and `-f .` works. If you kept manifests in a
   hidden subdirectory on purpose, move them.
+- **`${SINDRI_TOKEN}` is refused in manifests**, and in the `repos:`, `lifecycle:` and
+  `defaults:` sections of `sindri.yaml`. It is the credential of `sindri apply`, and a
+  manifest could use it to send the token elsewhere. `auth: ${SINDRI_TOKEN}` still works.
 
 ## Rolling back
 
