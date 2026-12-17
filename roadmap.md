@@ -845,7 +845,7 @@ publish is scanned, and promotion is refused above a severity.
 | 18, Dec 8 (closed early) | M15 Xet upload ✅ | SIN-136; 143 follow-up | v1.11.0 ✅ |
 | 19, Dec 10–27 | M13 high availability ✅ | SIN-71, 133, 134, 113 (UI for replicas); SIN-148 split out | v1.12.0 |
 | 20, Dec 11–15 (closed early) | M14 admission webhook ✅ | SIN-40, 148, 110 | v1.13.0 ✅ |
-| 21, Dec 16–27 | Release hardening | SIN-146, 145, 147, 156, 143, 58 | v1.14.0 |
+| 21, Dec 16–17 (closed early) | Release hardening ✅ | SIN-146, 145, 147, 156, 143, 58; 158, 159, 160, 162 | v1.13.1, v1.14.0 ✅ |
 | 22, Dec 28–Jan 3 | UI views | SIN-102, 101, 104, 95 | v1.15.0 |
 | 23, Jan 4–10 | Install story | SIN-150, 151, 152, 153, 154, 155, 138 | v1.16.0 |
 
@@ -919,7 +919,11 @@ Sprint 20 closed early on Dec 15, with v1.13.0 released the same day, recorded u
 [v1.13.0 — Admission webhook](#v1130--admission-webhook-) below.
 
 Sprint 21 started early, on Dec 16 instead of Dec 21, so that the signing could be tried
-with a release candidate before the sprint ends. It still ends on Dec 27.
+with a release candidate before the sprint ends. It closed early on Dec 17 with v1.14.0.
+Four tickets found on the way joined it: SIN-158, 159, 160 and 162. SIN-58 found a security
+hole, which shipped first as v1.13.1. Both are recorded below, under
+[v1.13.1](#v1131--npm-manifest-names-on-windows-) and
+[v1.14.0 — Release hardening](#v1140--release-hardening-).
 
 Sprint 23 was added on 2026-12-14 from an outside installer's feedback on the v1.12.0
 quickstart (GitHub issue #134). The quickstart moves its configuration into files beside
@@ -1789,7 +1793,7 @@ The release workflow passed on f99644d, and v1.11.0 is published with binaries, 
 and 1.11.0-trivy images (amd64 and arm64), the 1.11.0 chart, and the docs site. Two nits from
 the last review land with this roadmap update: a test that now names the truncated-block
 refusal, and ADR 37's reason for the one-frame rule. Follow-up: SIN-143, `list_repo_commits`
-answers 404.
+answers 404 (shipped in v1.14.0).
 
 ### v1.12.0 — High availability ✅
 
@@ -1841,13 +1845,53 @@ Left out of SIN-110 at planning: a red "verification failed" state, because fail
 stored; a browsable SBOM component list; and claimed against verified provenance.
 
 Known limits: the webhook does not authenticate its caller, which an optional
-`admission.tls.clientCAFile` adds in Sprint 21 (SIN-156). Without tickets: placement is
+`admission.tls.clientCAFile` added in v1.14.0 (SIN-156). Without tickets: placement is
 recorded up to about a second after the answer, and the digest filter's response time hints
 at how often a digest was asked about.
 
 **Gate.** `scripts/admission-gate.sh` (`make admission-gate`) on kind: an unapproved image is
 refused, the same image is admitted after promotion and runs pinned to its digest, and a new
 pod is refused while Sindri is down. The Decisions page shows both answers.
+
+### v1.13.1 — npm manifest names on Windows ✅
+
+A security patch, released on Dec 16 from v1.13.0. Running the tarball tests on Windows
+(SIN-58) showed that pnpm there removes characters it cannot write, so a file named
+`package.json?` was installed as the package's manifest while Sindri showed the real one.
+Publishing such a name is now refused. The advisory is GHSA-v9h2-gc6c-27f2, and `main` got the
+same fix in #141.
+
+### v1.14.0 — Release hardening ✅
+
+**Goal.** Sindri's own releases meet the standard it sets for others, and Sindri can be driven
+from CI and Argo CD. Sprint 21 (Dec 16–17, closed early). v1.14.0 was released on Dec 17,
+after v1.14.0-rc.1 had tried the signing on Dec 16.
+
+- #140, SIN-146: archives, images and the chart are signed without a long-lived key and carry
+  build provenance, each archive has an SBOM, and there is a Windows build of the client
+  (ADR 41). See [docs/verify.md](docs/verify.md).
+- #141, SIN-58: the npm name check runs against real clients on Windows (ADR 24).
+- #142, SIN-156: the admission webhook can require the API server's client certificate.
+- #143, SIN-145, 147, 158: the [GitOps guide](docs/gitops.md), a webhook that drains before it
+  stops, and ADR 42: Kubernetes CRDs are accepted, and built when an adopter asks.
+- #144, SIN-145: `${SINDRI_TOKEN}` is refused in manifests.
+- #145, SIN-159: the management API finds repositories with a slash in the name.
+- #146, SIN-160: an administrator can delete a repository `sindri.yaml` no longer lists
+  (amends ADR 17).
+- #147, SIN-162: a repeated `repos:`, `lifecycle:` or `defaults:` section is refused.
+- #148, SIN-143: `list_repo_commits` works for hosted Hugging Face models and datasets
+  (amends ADR 37).
+
+Follow-ups, not scheduled: SIN-157, `npm unpublish` prints success although Sindri answers
+404, and SIN-161, handing a repository over between `serve --config` and `sindri apply`.
+
+Known limit: if a Hugging Face id that never had `main` loses every branch and then gets an
+identical old tree, its history shows the old commit title.
+
+**Gate.** `scripts/verify-release-gate.sh 1.14.0` runs the commands of docs/verify.md against
+the published release, and a changed archive, a changed `checksums.txt` and a wrong identity
+are each refused. The release workflow runs it as its last job. The client and cluster gates
+are `scripts/gitops-gate.sh`, `make admission-gate` and `scripts/huggingface-gate.sh`.
 
 ---
 
