@@ -407,11 +407,16 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 }
 
 // reconcileFile converges the database onto the desired state of a
-// sindri.yaml. It never prunes: removing a repository from the file reports
-// it as orphaned. `sindri apply --prune` does not delete it either: each trigger
-// prunes only the rows it owns.
+// sindri.yaml. It never prunes: removing a repository from the file marks it as
+// orphaned, and an administrator may then delete it through the API. A file with
+// no desired state left orphans everything it declared before.
 func (a *app) reconcileFile(ctx context.Context, cfg *config.Config) error {
 	if cfg.Desired == nil {
+		orphaned, err := a.reconciler.OrphanFileRepositories(ctx)
+		if err != nil {
+			return fmt.Errorf("reconciling configuration: %w", err)
+		}
+		a.warnOrphaned(ctx, orphaned)
 		return nil
 	}
 	res, err := a.reconciler.Reconcile(ctx, cfg.Desired, reconcile.Options{
@@ -432,11 +437,16 @@ func (a *app) reconcileFile(ctx context.Context, cfg *config.Config) error {
 		"unchanged", len(ch.Unchanged),
 		"stages_changed", res.Stages != nil,
 	)
-	if len(ch.Orphaned) > 0 {
-		a.logger.WarnContext(ctx, "repositories are no longer in the configuration file; they stay on the server with their packages",
-			"orphaned", strings.Join(ch.Orphaned, ","))
-	}
+	a.warnOrphaned(ctx, ch.Orphaned)
 	return nil
+}
+
+func (a *app) warnOrphaned(ctx context.Context, names []string) {
+	if len(names) == 0 {
+		return
+	}
+	a.logger.WarnContext(ctx, "repositories are no longer in the configuration file; they stay on the server with their packages until an administrator deletes them with DELETE /api/v1/repositories/{name}",
+		"orphaned", strings.Join(names, ","))
 }
 
 // buildScanner is the one place the scanning configuration meets the scan

@@ -514,6 +514,8 @@ func (a *api) writeRegistryError(w http.ResponseWriter, r *http.Request, err err
 		a.writeError(w, r, http.StatusConflict, "CLAIM_IN_USE", err.Error())
 	case errors.Is(err, registry.ErrHasHistory):
 		a.writeError(w, r, http.StatusConflict, "HAS_HISTORY", err.Error())
+	case errors.Is(err, registry.ErrInUse):
+		a.writeError(w, r, http.StatusConflict, "IN_USE", err.Error())
 	case errors.Is(err, registry.ErrConfigManaged):
 		a.writeError(w, r, http.StatusConflict, "CONFIG_MANAGED", err.Error())
 	case errors.Is(err, registry.ErrInvalidInput), errors.Is(err, registry.ErrCycle), errors.Is(err, registry.ErrReadOnly):
@@ -555,14 +557,17 @@ type listResponse[T any] struct {
 }
 
 type repositoryResponse struct {
-	Name      string       `json:"name"`
-	Type      string       `json:"type"`
-	Protocol  string       `json:"protocol"`
-	Locked    bool         `json:"locked"`
-	ManagedBy string       `json:"managed_by"`
-	CreatedAt string       `json:"created_at"`
-	Namespace string       `json:"namespace,omitempty"`
-	Access    model.Access `json:"access"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Protocol  string `json:"protocol"`
+	Locked    bool   `json:"locked"`
+	ManagedBy string `json:"managed_by"`
+	CreatedAt string `json:"created_at"`
+	Namespace string `json:"namespace,omitempty"`
+	// Orphaned marks a repository that sindri.yaml no longer lists, which an
+	// administrator may delete.
+	Orphaned bool         `json:"orphaned,omitempty"`
+	Access   model.Access `json:"access"`
 }
 
 type packageResponse struct {
@@ -590,6 +595,7 @@ func repositoryJSON(repo model.Repository) repositoryResponse {
 		ManagedBy: string(repo.ManagedBy),
 		CreatedAt: repo.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		Namespace: repo.Namespace,
+		Orphaned:  repo.Orphaned,
 		Access:    repo.Access,
 	}
 }
