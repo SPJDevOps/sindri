@@ -400,6 +400,94 @@ func (q *Queries) GetHFStagedXorb(ctx context.Context, arg GetHFStagedXorbParams
 	return i, err
 }
 
+const hFHistoryFloor = `-- name: HFHistoryFloor :one
+WITH ev AS NOT MATERIALIZED (
+    SELECT e.id, e.to_commit, e.at FROM hf_ref_events e
+    WHERE e.repository = $1::text
+      AND lower(e.package COLLATE "C") = $2::text
+), emptied AS (
+    SELECT d.deleted_at FROM hf_repo_deletions d
+    WHERE d.repository = $1::text
+      AND lower(d.package COLLATE "C") = $2::text
+    ORDER BY d.id DESC
+    LIMIT 1
+)
+SELECT GREATEST(
+    COALESCE((SELECT min(ev.id) FROM ev JOIN repositories r ON r.name = $1::text AND ev.at >= r.created_at),
+             9223372036854775807),
+    (SELECT COALESCE(
+        (SELECT max(ev.id) + 1 FROM ev WHERE ev.to_commit IS NULL AND ev.at = d.deleted_at),
+        (SELECT min(ev.id) FROM ev WHERE ev.at >= d.deleted_at),
+        9223372036854775807) FROM emptied d)
+)::bigint AS floor_id
+`
+
+type HFHistoryFloorParams struct {
+	Repository string `json:"repository"`
+	Package    string `json:"package"`
+}
+
+// The oldest event id that may belong to a repository id as it exists now. Events
+// outlive what they describe, so a repository deleted and created again under its
+// name, or an id emptied through the API, must not show its predecessor's history.
+// An id emptied through the API has a removal event for each ref it had, written in
+// the deletion's transaction and so with its time. The floor is above those ids: a
+// time is when a transaction began, and a commit that waited for the deletion's
+// lock has an earlier one, but never a smaller id. Time decides only where no event
+// marks the boundary: a new repository, and an emptied id that had no ref.
+func (q *Queries) HFHistoryFloor(ctx context.Context, arg HFHistoryFloorParams) (int64, error) {
+	row := q.db.QueryRow(ctx, hFHistoryFloor, arg.Repository, arg.Package)
+	var floor_id int64
+	err := row.Scan(&floor_id)
+	return floor_id, err
+}
+
+const hFHistoryStart = `-- name: HFHistoryStart :one
+SELECT e.id FROM hf_ref_events e
+WHERE e.repository = $1::text
+  AND lower(e.package COLLATE "C") = $2::text
+  AND e.id >= $3::bigint
+  AND e.kind = 'branch'
+  AND e.to_commit = $4::text
+  AND e.from_commit IS DISTINCT FROM e.to_commit
+  AND ($5::text = '' OR e.ref = $5::text)
+  AND ($6::text = '' OR e.id < (
+      SELECT max(t.id) FROM hf_ref_events t
+      WHERE t.repository = $1::text
+        AND lower(t.package COLLATE "C") = $2::text
+        AND t.kind = 'tag' AND t.ref = $6::text
+        AND t.to_commit = $4::text))
+ORDER BY e.id DESC
+LIMIT 1
+`
+
+type HFHistoryStartParams struct {
+	Repository string `json:"repository"`
+	Package    string `json:"package"`
+	FloorID    int64  `json:"floor_id"`
+	Commit     string `json:"commit"`
+	Branch     string `json:"branch"`
+	Tag        string `json:"tag"`
+}
+
+// The event that put a commit where a revision finds it: the newest move to it on the
+// named branch, or on any branch when branch is empty. With a tag it is the newest
+// move before the tag was set, so a later revert to the same commit is not taken for
+// the tag's history.
+func (q *Queries) HFHistoryStart(ctx context.Context, arg HFHistoryStartParams) (int64, error) {
+	row := q.db.QueryRow(ctx, hFHistoryStart,
+		arg.Repository,
+		arg.Package,
+		arg.FloorID,
+		arg.Commit,
+		arg.Branch,
+		arg.Tag,
+	)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const hFOrgClaimedInRepo = `-- name: HFOrgClaimedInRepo :one
 SELECT EXISTS (
     SELECT 1 FROM packages
@@ -1508,4 +1596,94 @@ func (q *Queries) UpsertHFStagedXorb(ctx context.Context, arg UpsertHFStagedXorb
 	var inserted bool
 	err := row.Scan(&inserted)
 	return inserted, err
+}
+
+const walkHFHistory = `-- name: WalkHFHistory :many
+WITH RECURSIVE walk AS (
+    (SELECT e.id, e.ref, e.from_commit, e.to_commit, e.actor, e.message, e.at, 1 AS step
+     FROM hf_ref_events e
+     WHERE e.id = $1::bigint
+       AND e.repository = $2::text
+       AND lower(e.package COLLATE "C") = $3::text
+       AND e.id >= $4::bigint
+       AND e.kind = 'branch'
+       AND e.to_commit IS NOT NULL
+       AND e.from_commit IS DISTINCT FROM e.to_commit)
+    UNION ALL
+    SELECT p.id, p.ref, p.from_commit, p.to_commit, p.actor, p.message, p.at, w.step + 1
+    FROM walk w
+    CROSS JOIN LATERAL (
+        SELECT e.id, e.ref, e.from_commit, e.to_commit, e.actor, e.message, e.at
+        FROM hf_ref_events e
+        WHERE e.repository = $2::text
+          AND lower(e.package COLLATE "C") = $3::text
+          AND e.id < w.id
+          AND e.id >= $4::bigint
+          AND e.kind = 'branch'
+          AND e.to_commit IS NOT NULL
+          AND e.from_commit IS DISTINCT FROM e.to_commit
+          AND CASE WHEN w.from_commit IS NULL THEN e.to_commit = w.to_commit ELSE e.ref = w.ref END
+        ORDER BY e.id DESC
+        LIMIT 1
+    ) p
+    WHERE w.step < $5::int
+)
+SELECT id, from_commit, to_commit, actor, message, at FROM walk ORDER BY step
+`
+
+type WalkHFHistoryParams struct {
+	StartID    int64  `json:"start_id"`
+	Repository string `json:"repository"`
+	Package    string `json:"package"`
+	FloorID    int64  `json:"floor_id"`
+	MaxRows    int32  `json:"max_rows"`
+}
+
+type WalkHFHistoryRow struct {
+	ID         int64       `json:"id"`
+	FromCommit pgtype.Text `json:"from_commit"`
+	ToCommit   pgtype.Text `json:"to_commit"`
+	Actor      string      `json:"actor"`
+	Message    pgtype.Text `json:"message"`
+	At         time.Time   `json:"at"`
+}
+
+// Branch moves from start_id back in time, start included, at most max_rows. A
+// commit stores no parent, and a revert gives an old commit id again, so the events
+// are the history and not the versions. A move follows the previous move of its
+// branch. A branch created at a commit has no previous move, and follows the move
+// that had put that commit on a branch. Each step goes to a smaller id, so the walk
+// ends, and reads each event of the package at most once. Moves that changed
+// nothing are skipped.
+func (q *Queries) WalkHFHistory(ctx context.Context, arg WalkHFHistoryParams) ([]WalkHFHistoryRow, error) {
+	rows, err := q.db.Query(ctx, walkHFHistory,
+		arg.StartID,
+		arg.Repository,
+		arg.Package,
+		arg.FloorID,
+		arg.MaxRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WalkHFHistoryRow{}
+	for rows.Next() {
+		var i WalkHFHistoryRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.FromCommit,
+			&i.ToCommit,
+			&i.Actor,
+			&i.Message,
+			&i.At,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

@@ -412,6 +412,10 @@ differently:
   a 400 if its version or filename contains a slash. Before, an escaped character that did
   not need escaping, such as `%2B` for `+`, could be stored as the three characters `%2B`.
   To address such an old entry, escape its percent sign: `1.0%252Blocal`.
+- **Hugging Face commit history.** `list_repo_commits` works for hosted models and datasets,
+  with the commits made before the upgrade. It shows readers of a repository who made each
+  commit. A commit's description is kept from 1.14 on; older commits show their title only.
+  Migration 00032 adds one index.
 - **A pre-release no longer moves `latest`.** Tags such as `v1.14.0-rc.1` publish a
   GitHub pre-release and images tagged by version only. `latest` and `latest-trivy` move
   for a final release alone. Before 1.14 the first pre-release tag would have moved them.

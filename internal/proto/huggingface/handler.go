@@ -216,6 +216,8 @@ func (h *handler) serveRoute(w http.ResponseWriter, r *http.Request, rt route) {
 		h.readOnly(w, r, rt, read, h.handleTree)
 	case routeRefs:
 		h.readOnly(w, r, rt, read, h.handleRefs)
+	case routeCommits:
+		h.readOnly(w, r, rt, read, h.handleCommits)
 	case routeWhoami:
 		h.readOnly(w, r, rt, read, h.handleWhoami)
 	case routePathsInfo:

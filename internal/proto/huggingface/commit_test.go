@@ -25,7 +25,7 @@ func TestParseCommit_ReadsEveryOperationKind(t *testing.T) {
 	if herr != nil {
 		t.Fatalf("parseCommit: %+v", herr)
 	}
-	if ops.summary != "add things" || ops.parent != "abc" || len(ops.files) != 1 || string(ops.files[0].content) != "{}" ||
+	if ops.summary != "add things\n\nd" || ops.parent != "abc" || len(ops.files) != 1 || string(ops.files[0].content) != "{}" ||
 		len(ops.lfs) != 2 || ops.lfs[0].size != 42 || ops.lfs[1].size != -1 ||
 		len(ops.deleteFiles) != 1 || len(ops.deleteFolders) != 1 || ops.deleteFolders[0] != "old" {
 		t.Errorf("ops = %+v", ops)

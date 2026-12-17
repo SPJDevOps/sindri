@@ -833,6 +833,7 @@ func TestRouteWalk_OnlyHuggingFaceUploadBytesSkipBearerAuth(t *testing.T) {
 		routeTree:         {http.MethodGet, "/api/models/acme/widget/tree/main"},
 		routePathsInfo:    {http.MethodPost, "/api/models/acme/widget/paths-info/main"},
 		routeRefs:         {http.MethodGet, "/api/models/acme/widget/refs"},
+		routeCommits:      {http.MethodGet, "/api/models/acme/widget/commits/main"},
 		routeWhoami:       {http.MethodGet, "/api/whoami-v2"},
 		routeCreate:       {http.MethodPost, "/api/repos/create"},
 		routeValidateYAML: {http.MethodPost, "/api/validate-yaml"},

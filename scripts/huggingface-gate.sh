@@ -245,6 +245,17 @@ except HfHubHTTPError as e:
 else:
     raise SystemExit("FAIL: a stale parent_commit was accepted")
 assert api.repo_info("${UPID}").sha == info.oid, "the refused commit moved the branch"
+history = api.list_repo_commits("${UPID}")
+assert [c.commit_id for c in history] == [info.oid, c1], history
+assert history[1].title == "first" and history[0].authors and history[0].created_at, history
+print("  list_repo_commits: the two commits, newest first")
+# 52 more on a branch, so that the client follows the link to a second page.
+api.create_branch("${UPID}", branch="history")
+for i in range(52):
+    api.upload_file(path_or_fileobj=str(i).encode(), path_in_repo="n.txt", repo_id="${UPID}", revision="history")
+assert len(api.list_repo_commits("${UPID}", revision="history")) == 54, "the second page is missing"
+print("  list_repo_commits: 54 commits over two pages")
+api.delete_branch("${UPID}", branch="history")
 PY
 
 echo "== 8. a download through the virtual repository is byte for byte what was uploaded"
@@ -521,6 +532,8 @@ p = hf_hub_download(repo, name, endpoint=virtual, cache_dir=sys.argv[5])
 def sha(f):
     return hashlib.sha256(open(f, "rb").read()).hexdigest()
 assert sha(p) == sha(path), "downloaded bytes differ"
+history = HfApi().list_repo_commits(repo)
+assert history[0].title and history[0].created_at and history[-1].title == "first", history
 print("  huggingface_hub", huggingface_hub.__version__, "uploaded and downloaded", name)
 PY
 gate_file "${WORK}/old133.bin" 12

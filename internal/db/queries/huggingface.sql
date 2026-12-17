@@ -59,6 +59,96 @@ WHERE hf_refs.kind = EXCLUDED.kind;
 INSERT INTO hf_ref_events (repository, package, ref, kind, from_commit, to_commit, actor, message)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8);
 
+-- name: HFHistoryFloor :one
+-- The oldest event id that may belong to a repository id as it exists now. Events
+-- outlive what they describe, so a repository deleted and created again under its
+-- name, or an id emptied through the API, must not show its predecessor's history.
+-- An id emptied through the API has a removal event for each ref it had, written in
+-- the deletion's transaction and so with its time. The floor is above those ids: a
+-- time is when a transaction began, and a commit that waited for the deletion's
+-- lock has an earlier one, but never a smaller id. Time decides only where no event
+-- marks the boundary: a new repository, and an emptied id that had no ref.
+WITH ev AS NOT MATERIALIZED (
+    SELECT e.id, e.to_commit, e.at FROM hf_ref_events e
+    WHERE e.repository = sqlc.arg('repository')::text
+      AND lower(e.package COLLATE "C") = sqlc.arg('package')::text
+), emptied AS (
+    SELECT d.deleted_at FROM hf_repo_deletions d
+    WHERE d.repository = sqlc.arg('repository')::text
+      AND lower(d.package COLLATE "C") = sqlc.arg('package')::text
+    ORDER BY d.id DESC
+    LIMIT 1
+)
+SELECT GREATEST(
+    COALESCE((SELECT min(ev.id) FROM ev JOIN repositories r ON r.name = sqlc.arg('repository')::text AND ev.at >= r.created_at),
+             9223372036854775807),
+    (SELECT COALESCE(
+        (SELECT max(ev.id) + 1 FROM ev WHERE ev.to_commit IS NULL AND ev.at = d.deleted_at),
+        (SELECT min(ev.id) FROM ev WHERE ev.at >= d.deleted_at),
+        9223372036854775807) FROM emptied d)
+)::bigint AS floor_id;
+
+-- name: HFHistoryStart :one
+-- The event that put a commit where a revision finds it: the newest move to it on the
+-- named branch, or on any branch when branch is empty. With a tag it is the newest
+-- move before the tag was set, so a later revert to the same commit is not taken for
+-- the tag's history.
+SELECT e.id FROM hf_ref_events e
+WHERE e.repository = sqlc.arg('repository')::text
+  AND lower(e.package COLLATE "C") = sqlc.arg('package')::text
+  AND e.id >= sqlc.arg('floor_id')::bigint
+  AND e.kind = 'branch'
+  AND e.to_commit = sqlc.arg('commit')::text
+  AND e.from_commit IS DISTINCT FROM e.to_commit
+  AND (sqlc.arg('branch')::text = '' OR e.ref = sqlc.arg('branch')::text)
+  AND (sqlc.arg('tag')::text = '' OR e.id < (
+      SELECT max(t.id) FROM hf_ref_events t
+      WHERE t.repository = sqlc.arg('repository')::text
+        AND lower(t.package COLLATE "C") = sqlc.arg('package')::text
+        AND t.kind = 'tag' AND t.ref = sqlc.arg('tag')::text
+        AND t.to_commit = sqlc.arg('commit')::text))
+ORDER BY e.id DESC
+LIMIT 1;
+
+-- name: WalkHFHistory :many
+-- Branch moves from start_id back in time, start included, at most max_rows. A
+-- commit stores no parent, and a revert gives an old commit id again, so the events
+-- are the history and not the versions. A move follows the previous move of its
+-- branch. A branch created at a commit has no previous move, and follows the move
+-- that had put that commit on a branch. Each step goes to a smaller id, so the walk
+-- ends, and reads each event of the package at most once. Moves that changed
+-- nothing are skipped.
+WITH RECURSIVE walk AS (
+    (SELECT e.id, e.ref, e.from_commit, e.to_commit, e.actor, e.message, e.at, 1 AS step
+     FROM hf_ref_events e
+     WHERE e.id = sqlc.arg('start_id')::bigint
+       AND e.repository = sqlc.arg('repository')::text
+       AND lower(e.package COLLATE "C") = sqlc.arg('package')::text
+       AND e.id >= sqlc.arg('floor_id')::bigint
+       AND e.kind = 'branch'
+       AND e.to_commit IS NOT NULL
+       AND e.from_commit IS DISTINCT FROM e.to_commit)
+    UNION ALL
+    SELECT p.id, p.ref, p.from_commit, p.to_commit, p.actor, p.message, p.at, w.step + 1
+    FROM walk w
+    CROSS JOIN LATERAL (
+        SELECT e.id, e.ref, e.from_commit, e.to_commit, e.actor, e.message, e.at
+        FROM hf_ref_events e
+        WHERE e.repository = sqlc.arg('repository')::text
+          AND lower(e.package COLLATE "C") = sqlc.arg('package')::text
+          AND e.id < w.id
+          AND e.id >= sqlc.arg('floor_id')::bigint
+          AND e.kind = 'branch'
+          AND e.to_commit IS NOT NULL
+          AND e.from_commit IS DISTINCT FROM e.to_commit
+          AND CASE WHEN w.from_commit IS NULL THEN e.to_commit = w.to_commit ELSE e.ref = w.ref END
+        ORDER BY e.id DESC
+        LIMIT 1
+    ) p
+    WHERE w.step < sqlc.arg('max_rows')::int
+)
+SELECT id, from_commit, to_commit, actor, message, at FROM walk ORDER BY step;
+
 -- name: SetVersionManifest :exec
 UPDATE versions SET manifest_digest = $2 WHERE id = $1;
 

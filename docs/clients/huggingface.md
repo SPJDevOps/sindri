@@ -194,6 +194,21 @@ The second releases the claim, here the organisation `openai`, and fails with `4
 any id of it still holds a commit. A name with a slash, such as `models/openai/x`, releases
 one package. The bytes are reclaimed by the garbage collector, like any other.
 
+### The commit history
+
+`HfApi().list_repo_commits("openai/x")` lists the commits of a branch, a tag or a commit id,
+newest first, for a model or a dataset in a hosted repository. Each has its title, its
+description, its date, and the caller who made it as the author. That is the token's or the
+user's subject, and everyone who can read the repository sees it. Sindri keeps the first
+4096 bytes of a title and description together.
+
+- A commit id is computed from the files, so a revert gives the earlier commit's id again, and
+  the id is then listed twice.
+- A commit that changed no file is not listed.
+- The history of a branch goes on into the branch it was created from.
+- An id that was emptied, or whose repository was deleted, starts a new history when it is
+  used again.
+
 ## A proxy of huggingface.co
 
 A proxy repository fetches on a miss and keeps what it fetched. Revisions and file
@@ -342,3 +357,6 @@ client whose clock is further out than that sends a token the server has already
 
 Spaces, and pull-request refs (`create_pr`). They answer `405`, `400` or `404` in the Hub's
 error shape.
+
+The commit history of a proxied id. `list_repo_commits` works for what you upload; through a
+proxy repository, or a virtual one whose hosted members do not have the id, it answers `404`.

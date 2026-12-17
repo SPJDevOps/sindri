@@ -20,6 +20,10 @@ var (
 
 	// ErrEntryNotFound means the revision exists and has no such path.
 	ErrEntryNotFound = errors.New("path not found in the revision")
+
+	// ErrHistoryNotServed means only a proxy could answer for the repository id. A
+	// proxy has no history of its own and does not ask its upstream for one.
+	ErrHistoryNotServed = errors.New("commit history is served for hosted repositories only")
 )
 
 // HFRevision is a repository document resolved in the member that has the
@@ -181,6 +185,50 @@ func (r *Resolver) HFRefs(ctx context.Context, repoName string, kind model.HFKin
 		return r.reg.HFRefs(ctx, rev.Member.Name, kind, id)
 	}
 	return []registry.HFRepoRef{{Name: "main", Kind: "branch", Commit: rev.Doc.SHA}}, nil
+}
+
+// HFHistory lists the commits that led to a revision, from the hosted repository
+// that has the id. It asks no upstream, so through a virtual repository an id that
+// no hosted member has is ErrHistoryNotServed when a proxy might have it.
+func (r *Resolver) HFHistory(ctx context.Context, p registry.HFHistoryParams) (registry.HFHistoryPage, error) {
+	repo, err := r.reg.RequireHFRepository(ctx, p.Repo)
+	if err != nil {
+		return registry.HFHistoryPage{}, err
+	}
+	switch repo.Type {
+	case model.RepoTypeHosted:
+		return r.reg.HFHistory(ctx, p)
+	case model.RepoTypeProxy:
+		return registry.HFHistoryPage{}, ErrHistoryNotServed
+	case model.RepoTypeVirtual:
+	}
+	var page registry.HFHistoryPage
+	proxied := false
+	err = r.walkMembers(ctx, p.Repo, registry.NormalizeName(model.ProtocolHuggingFace, p.Kind.Package(p.ID)), map[string]struct{}{},
+		func(ctx context.Context, m model.Repository) (bool, error) {
+			if m.Type != model.RepoTypeHosted {
+				proxied = true
+				return false, nil
+			}
+			mp := p
+			mp.Repo = m.Name
+			got, err := r.reg.HFHistory(ctx, mp)
+			if err != nil {
+				if absent(err) {
+					return false, nil
+				}
+				return false, err
+			}
+			page = got
+			return true, nil
+		})
+	if errors.Is(err, ErrNotFound) && proxied {
+		return registry.HFHistoryPage{}, ErrHistoryNotServed
+	}
+	if err != nil {
+		return registry.HFHistoryPage{}, err
+	}
+	return page, nil
 }
 
 // hfHostedMember finds the hosted member that has a repository id, whatever its
