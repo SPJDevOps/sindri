@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -284,7 +285,7 @@ func (a *api) listRepositories(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) getRepository(w http.ResponseWriter, r *http.Request) {
-	repo, ok := a.requireRepo(w, r, chi.URLParam(r, "name"), auth.RoleRead)
+	repo, ok := a.requireRepo(w, r, decodedParam(r, "name"), auth.RoleRead)
 	if !ok {
 		return
 	}
@@ -295,7 +296,7 @@ func (a *api) deleteRepository(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r, "delete repositories") {
 		return
 	}
-	if err := a.reg.DeleteRepository(r.Context(), chi.URLParam(r, "name")); err != nil {
+	if err := a.reg.DeleteRepository(r.Context(), decodedParam(r, "name")); err != nil {
 		a.writeRegistryError(w, r, err)
 		return
 	}
@@ -303,7 +304,7 @@ func (a *api) deleteRepository(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) listPackages(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleRead); !ok {
+	if _, ok := a.requireRepo(w, r, repoName(r), auth.RoleRead); !ok {
 		return
 	}
 	limit, err := parseLimit(r)
@@ -312,7 +313,7 @@ func (a *api) listPackages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page, err := a.reg.ListPackages(r.Context(), registry.ListPackagesParams{
-		Repo:  chi.URLParam(r, "repo"),
+		Repo:  repoName(r),
 		After: r.URL.Query().Get("cursor"),
 		Limit: limit,
 	})
@@ -331,7 +332,7 @@ func (a *api) listPackages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) listVersions(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleRead); !ok {
+	if _, ok := a.requireRepo(w, r, repoName(r), auth.RoleRead); !ok {
 		return
 	}
 	limit, err := parseLimit(r)
@@ -340,7 +341,7 @@ func (a *api) listVersions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page, err := a.reg.ListVersions(r.Context(), registry.ListVersionsParams{
-		Repo:    chi.URLParam(r, "repo"),
+		Repo:    repoName(r),
 		Package: packageName(r),
 		After:   r.URL.Query().Get("cursor"),
 		Limit:   limit,
@@ -360,7 +361,7 @@ func (a *api) listVersions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) publishFile(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleWrite); !ok {
+	if _, ok := a.requireRepo(w, r, repoName(r), auth.RoleWrite); !ok {
 		return
 	}
 	mediaType := r.Header.Get("Content-Type")
@@ -376,11 +377,17 @@ func (a *api) publishFile(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	version, filename := versionName(r), fileName(r)
+	if strings.Contains(version, "/") || strings.Contains(filename, "/") {
+		// An index page or a client would read the slash as a path.
+		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "a version or a filename must not contain a slash")
+		return
+	}
 	file, err := a.reg.Publish(r.Context(), registry.PublishParams{
-		Repo:       chi.URLParam(r, "repo"),
+		Repo:       repoName(r),
 		Package:    packageName(r),
-		Version:    chi.URLParam(r, "version"),
-		Filename:   chi.URLParam(r, "filename"),
+		Version:    version,
+		Filename:   filename,
 		MediaType:  mediaType,
 		Body:       r.Body,
 		Size:       size,
@@ -394,7 +401,7 @@ func (a *api) publishFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) getFile(w http.ResponseWriter, r *http.Request) {
-	repo, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleRead)
+	repo, ok := a.requireRepo(w, r, repoName(r), auth.RoleRead)
 	if !ok {
 		return
 	}
@@ -408,9 +415,9 @@ func (a *api) getFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	file, rc, err := a.reg.GetFile(r.Context(),
-		chi.URLParam(r, "repo"),
+		repoName(r),
 		packageName(r),
-		chi.URLParam(r, "version"),
+		versionName(r),
 		fileName(r),
 	)
 	if err != nil {
@@ -434,13 +441,13 @@ func (a *api) getFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) deleteFile(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requireRepo(w, r, chi.URLParam(r, "repo"), auth.RoleWrite); !ok {
+	if _, ok := a.requireRepo(w, r, repoName(r), auth.RoleWrite); !ok {
 		return
 	}
 	err := a.reg.DeleteFile(r.Context(),
-		chi.URLParam(r, "repo"),
+		repoName(r),
 		packageName(r),
-		chi.URLParam(r, "version"),
+		versionName(r),
 		fileName(r),
 		actor(r),
 	)
@@ -451,12 +458,14 @@ func (a *api) deleteFile(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// packageName returns the {name} segment of a package route, decoded. chi routes
-// on r.URL.RawPath when it is set and returns that segment still escaped, which is
-// how a scoped npm name has to arrive: @acme%2Fui, since a bare slash would end the
-// segment. With RawPath empty the segment comes from r.URL.Path, which is already
-// decoded, and decoding it again would turn foo%2541 into fooA. net/url set RawPath
-// only after decoding it, so the error cannot happen; the name is then not found.
+// repoName returns the {repo} segment, decoded. A repository in a team namespace
+// is called payments/python, and arrives as payments%2Fpython (SIN-159).
+func repoName(r *http.Request) string {
+	return decodedParam(r, "repo")
+}
+
+// packageName returns the {name} segment of a package route, decoded. A scoped npm
+// name arrives as @acme%2Fui.
 func packageName(r *http.Request) string {
 	return decodedParam(r, "name")
 }
@@ -468,6 +477,19 @@ func fileName(r *http.Request) string {
 	return decodedParam(r, "filename")
 }
 
+// versionName returns the {version} segment, decoded the same way.
+func versionName(r *http.Request) string {
+	return decodedParam(r, "version")
+}
+
+// decodedParam returns one path segment, decoded exactly once. chi routes on
+// r.URL.RawPath when it is set and returns every segment still escaped, which is how
+// a name with a slash has to arrive, since a bare slash would end the segment. So
+// one %2F anywhere in the path leaves all the segments escaped, and each route below
+// /repositories must read all of its segments through here, never with chi.URLParam.
+// With RawPath empty the segment comes from r.URL.Path, which is already decoded,
+// and decoding it again would turn foo%2541 into fooA. net/url set RawPath only
+// after decoding it, so the error cannot happen; the name is then not found.
 func decodedParam(r *http.Request, param string) string {
 	name := chi.URLParam(r, param)
 	if r.URL.RawPath == "" {

@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/spj/sindri/internal/model"
 	"github.com/spj/sindri/internal/registry"
 )
@@ -37,7 +35,7 @@ func (a *api) blockDigest(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r, "block digests") {
 		return
 	}
-	digest, err := model.ParseDigest(chi.URLParam(r, "digest"))
+	digest, err := model.ParseDigest(decodedParam(r, "digest"))
 	if err != nil {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "digest is not valid: "+err.Error())
 		return
@@ -49,7 +47,7 @@ func (a *api) blockDigest(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "request body must be JSON with an optional reason")
 		return
 	}
-	blocked, err := a.reg.EvictDigest(r.Context(), chi.URLParam(r, "repo"), digest, actor(r), body.Reason)
+	blocked, err := a.reg.EvictDigest(r.Context(), repoName(r), digest, actor(r), body.Reason)
 	if err != nil {
 		a.writeRegistryError(w, r, err)
 		return
@@ -63,12 +61,12 @@ func (a *api) unblockDigest(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r, "unblock digests") {
 		return
 	}
-	digest, err := model.ParseDigest(chi.URLParam(r, "digest"))
+	digest, err := model.ParseDigest(decodedParam(r, "digest"))
 	if err != nil {
 		a.writeError(w, r, http.StatusBadRequest, "INVALID_ARGUMENT", "digest is not valid: "+err.Error())
 		return
 	}
-	if err := a.reg.UnblockDigest(r.Context(), chi.URLParam(r, "repo"), digest); err != nil {
+	if err := a.reg.UnblockDigest(r.Context(), repoName(r), digest); err != nil {
 		a.writeRegistryError(w, r, err)
 		return
 	}
@@ -79,7 +77,7 @@ func (a *api) listBlocked(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r, "list blocked digests") {
 		return
 	}
-	blocks, err := a.reg.ListBlockedDigests(r.Context(), chi.URLParam(r, "repo"))
+	blocks, err := a.reg.ListBlockedDigests(r.Context(), repoName(r))
 	if err != nil {
 		a.writeRegistryError(w, r, err)
 		return
