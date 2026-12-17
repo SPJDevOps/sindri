@@ -256,6 +256,11 @@ lifecycle:
 	if got := s.repoNames(); !slices.Equal(got, []string{"docker", "extra", "internal-py"}) {
 		t.Fatalf("after a bad reload: %v", got)
 	}
+	s.rewrite("repos:\n  docker: { protocol: oci }\nrepos:\n  second: { protocol: oci }\n")
+	time.Sleep(500 * time.Millisecond)
+	if got := s.repoNames(); !slices.Equal(got, []string{"docker", "extra", "internal-py"}) {
+		t.Fatalf("after a reload with two repos sections: %v", got)
+	}
 	if r := s.request(http.MethodGet, "/healthz", nil, nil); r.status != http.StatusOK {
 		t.Fatalf("server unhealthy after a bad reload: %d", r.status)
 	}
