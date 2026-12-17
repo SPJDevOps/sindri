@@ -159,7 +159,10 @@ func Parse(raw []byte, name string) (*Config, error) {
 
 	// Desired state is desugared from nodes, not decoded into structs, so its
 	// errors keep their line numbers for `config check`.
-	short := liftShortSections(doc.Content[0])
+	short, err := liftShortSections(name, doc.Content[0])
+	if err != nil {
+		return nil, err
+	}
 
 	// Decode into a zero value and default afterwards, so that a section
 	// written in the file replaces its defaults outright rather than merging

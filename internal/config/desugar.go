@@ -31,15 +31,21 @@ func (s shortNodes) present() bool {
 }
 
 // liftShortSections removes the desired-state keys from the root mapping and
-// returns them, so the server sections decode exactly as they did before M7.
-func liftShortSections(root *yaml.Node) shortNodes {
+// returns them, so the server sections decode exactly as they did before M7. The
+// decoder refuses a repeated key, but never sees these, so it is done here.
+func liftShortSections(name string, root *yaml.Node) (shortNodes, error) {
 	out := shortNodes{lines: map[string]int{}}
 	if root.Kind != yaml.MappingNode {
-		return out
+		return out, nil
 	}
+	repeated := errs{file: name}
 	kept := make([]*yaml.Node, 0, len(root.Content))
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		key, val := root.Content[i], root.Content[i+1]
+		if _, dup := out.lines[key.Value]; dup {
+			repeated.add(key.Line, key.Value, "is written twice")
+			continue
+		}
 		switch key.Value {
 		case sectionRepos:
 			out.repos = val
@@ -54,7 +60,7 @@ func liftShortSections(root *yaml.Node) shortNodes {
 		out.lines[key.Value] = key.Line
 	}
 	root.Content = kept
-	return out
+	return out, repeated.list.Err()
 }
 
 // typeDefaults is one entry of the defaults section. Each field applies only
