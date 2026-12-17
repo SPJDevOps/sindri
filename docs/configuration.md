@@ -32,7 +32,9 @@ it; where it does not, the key is unset.
 - **Environment references.** Any string value may contain `${VAR}` or
   `${VAR:-default}`. `$$` writes a literal dollar sign. Expansion happens on parsed
   values, so a password containing `:` or `#` cannot change the meaning of the file.
-  An unset variable with no default is an error.
+  An unset variable with no default is an error. `${SINDRI_TOKEN}` is refused in manifests
+  and in `repos:`, `lifecycle:` and `defaults:`, because it is the credential of
+  `sindri apply`.
 - **Durations** are Go duration strings with a unit: `30s`, `5m`, `1h`, `168h`. A bare
   number such as `3600` is rejected, because guessing a unit is how a five minute
   cache becomes a one hour one. Negative durations are rejected.

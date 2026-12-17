@@ -371,6 +371,10 @@ func parseManifestsInto(out *Manifests, raw []byte, file string) error {
 			continue
 		}
 		root := doc.Content[0]
+		if err := refuseClientToken(root); err != nil {
+			c.add(0, "", "%s", err)
+			continue
+		}
 		if err := expandNode(root, os.LookupEnv); err != nil {
 			c.add(0, "", "%s", err)
 			continue
