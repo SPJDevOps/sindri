@@ -98,9 +98,9 @@ curl -fsS -X POST -H "Authorization: Bearer $SINDRI_TOKEN" \
 **Whoever can merge a manifest acts with the pipeline's token.** With an organisation-wide
 token, one file can change any team's repositories, the `OrgPolicy` and the stages. And
 `sindri` replaces `${NAME}` in a manifest with that variable from its own environment, so a
-manifest can read `SINDRI_TOKEN` and send it elsewhere, for example inside an upstream URL.
-Require a review for every change to the manifests, and give the job no secret it does not
-need. If you do not trust every team with the whole server, run one job per team, each with
+manifest can send any variable of the job elsewhere, for example inside an upstream URL.
+`${SINDRI_TOKEN}` itself is refused. Require a review for every change to the manifests, and
+give the job no other secret. If you do not trust every team with the whole server, run one job per team, each with
 a token scoped to that team's namespace.
 
 Keep the manifests in a directory, for example `manifests/`. Each `.yaml` file may hold
@@ -332,8 +332,8 @@ Use this route when you need what the short form leaves out: team namespaces and
 `OrgPolicy`. The manifests are long-form documents, so they cannot go in the chart's
 values. A Job runs `sindri apply` after every sync and reads them from a ConfigMap.
 
-The Job's token can change everything on the server, and a manifest can read it, as
-[From CI](#from-ci) explains. So review every change to this directory. For teams you do not
+The Job's token can change everything on the server, so whoever can change a manifest can
+too, as [From CI](#from-ci) explains. So review every change to this directory. For teams you do not
 trust with the whole server, make one directory, one Job and one Secret per team, with a
 namespace-scoped token in each, and give every Job and ConfigMap its own name.
 
