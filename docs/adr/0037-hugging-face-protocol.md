@@ -309,6 +309,7 @@ that variable. Nothing in v1.10.0 depends on Xet.
    | GET | `/api/whoami-v2` | `hf auth login`, `whoami` |
    | POST | `/api/{type}s/{id}/paths-info/{rev}` | `file_exists`, `HfFileSystem` (source) |
    | GET | `/api/{type}s/{id}/refs` | branches and tags (source) |
+   | GET | `/api/{type}s/{id}/commits/{rev}` | `list_repo_commits`, hosted ids only (amended 2026-12-17) |
    | POST, DELETE | `/api/{type}s/{id}/branch/{name}`, `/tag/{rev}` | refs (source) |
    | POST | `/api/repos/create` | hosted upload |
    | POST | `/api/{type}s/{id}/preupload/{rev}` | hosted upload |
@@ -1336,3 +1337,28 @@ later), `huggingface_hub` 1.33.0 with `hf_xet` 1.6.0 (the oldest 1.33 allows) an
   section with the `cas/v2/shards` remedy, and `docs/upgrading.md` a section for 1.11.
 - **Not in scope.** `list_repo_commits` asks `GET api/models/<id>/commits/main`, which answers 404.
   SIN-143 tracks it.
+
+Amended 2026-12-17: the commit history is served (SIN-143).
+
+- **Decision 1, `commits/{rev}`.** `list_repo_commits` reads `GET /api/{type}s/{id}/commits/{rev}`, 50
+  commits a page, with the next page in an absolute `Link` on `publicUrl`. A proxy answers 404: Sindri
+  has no history of an upstream id, and fetching one would be a new upstream document for a call
+  that no download makes.
+- **Decision 1, `commits` is not a reserved word.** It is a keyword only after a two-segment id, which
+  is the only kind a hosted repository has. *Rejected: reserving it like `refs`.* An id such as
+  `acme/commits`, hosted or proxied, would stop being readable on upgrade.
+- **Decision 3, the history is `hf_ref_events`.** A commit stores no parent, because its id is a pure
+  function of its tree. *Rejected: a parent column on `versions`.* A revert gives an old id again, so
+  a commit can have several parents and a walk over them can loop. The events are walked from newest
+  to oldest by id, which always ends. A branch created at a commit continues with the move that had
+  put that commit on a branch. Where several branches had it, that is the latest one before.
+- **Events are matched on the lower-cased package.** An event keeps the spelling its writer used,
+  and an id ignores ASCII case. Migration 00032 indexes that form.
+- **A name used again starts a new history.** Events outlive a repository and an id. Those from
+  before the repository's `created_at`, or before the id was last emptied, are not shown. The removal
+  events of a deletion mark that boundary by id, because a time is when a transaction began and a
+  commit that waited for the deletion has an earlier one.
+- **The author is the recorded actor**, visible to whoever may read the repository, like the
+  approver of a promotion in the UI.
+- **The commit's description is stored** after its title in the event's message. Before 1.14 it
+  was dropped.

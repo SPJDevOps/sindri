@@ -24,3 +24,6 @@ coverage.merged.out
 .idea/
 .vscode/
 *.swp
+
+# Written by scripts/huggingface-gate.sh while it runs
+/deploy/compose/.huggingface-gate.yaml

@@ -912,12 +912,18 @@ func parseCommit(body io.Reader) (commitOps, *hubError) {
 			}
 			var hd struct {
 				Summary      string `json:"summary"`
+				Description  string `json:"description"`
 				ParentCommit string `json:"parentCommit"`
 			}
 			if err := json.Unmarshal(line.Value, &hd); err != nil {
 				return ops, bad("the commit header is not valid")
 			}
-			ops.summary, ops.parent = cleanSummary(hd.Summary), hd.ParentCommit
+			// One message, as git keeps it: the title, an empty line, the rest.
+			msg := hd.Summary
+			if hd.Description != "" {
+				msg += "\n\n" + hd.Description
+			}
+			ops.summary, ops.parent = cleanSummary(msg), hd.ParentCommit
 			continue
 		}
 		if n-1 > maxOperations {

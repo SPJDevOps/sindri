@@ -89,6 +89,8 @@ func classify(err error, rev string) hubError {
 		return hubError{http.StatusNotFound, codeRevisionNotFound, "Invalid rev id: " + echo(rev)}
 	case errors.Is(err, resolve.ErrEntryNotFound):
 		return hubError{http.StatusNotFound, codeEntryNotFound, "Entry not found"}
+	case errors.Is(err, resolve.ErrHistoryNotServed):
+		return hubError{http.StatusNotFound, codeEntryNotFound, "Commit history is served for hosted repositories only"}
 	case errors.Is(err, registry.ErrNotFound),
 		errors.Is(err, registry.ErrWrongProtocol),
 		errors.Is(err, registry.ErrNotPlaced):

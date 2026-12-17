@@ -27,6 +27,7 @@ const (
 	routeTree
 	routePathsInfo
 	routeRefs
+	routeCommits
 	routeWhoami
 	// The routes below take uploads. Each authorizes through auth.Authorize
 	// except the three that carry a signed URL instead of a credential.
@@ -110,6 +111,7 @@ var apiKeywords = map[string]apiKeyword{
 	"tree":            {routeTree, 1, -1},
 	"paths-info":      {routePathsInfo, 1, 1},
 	"refs":            {routeRefs, 0, 0},
+	"commits":         {routeCommits, 1, 1},
 	"preupload":       {routePreupload, 1, 1},
 	"commit":          {routeCommit, 1, 1},
 	"branch":          {routeRefWrite, 1, 1},
@@ -174,6 +176,12 @@ func parseAPIRepo(kind model.HFKind, segs []string) (route, bool) {
 	for idLen := 1; idLen <= 2 && idLen < len(segs); idLen++ {
 		kw, ok := apiKeywords[segs[idLen]]
 		if !ok {
+			continue
+		}
+		// "commits" is not a reserved id segment, so that an id such as
+		// acme/commits stays readable. Only a hosted repository has a history, and
+		// its ids have two segments, so the word is a keyword only after two.
+		if kw.kind == routeCommits && idLen != 2 {
 			continue
 		}
 		args := segs[idLen+1:]

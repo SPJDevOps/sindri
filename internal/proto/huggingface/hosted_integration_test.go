@@ -296,6 +296,7 @@ func TestHuggingFace_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 		routePathsInfo: {method: http.MethodPost, path: base + "/api/models/acme/widget/paths-info/main", body: []byte(`{"paths":["config.json"]}`),
 			noCredential: unauth, readOnly: ok, unreadable: notFound},
 		routeRefs:         readCase("/api/models/acme/widget/refs"),
+		routeCommits:      readCase("/api/models/acme/widget/commits/main"),
 		routeWhoami:       readCase("/api/whoami-v2"),
 		routeCreate:       writeCase(http.MethodPost, "/api/repos/create"),
 		routeValidateYAML: writeCase(http.MethodPost, "/api/validate-yaml"),
