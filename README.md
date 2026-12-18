@@ -42,7 +42,7 @@ staging; promotion to prod was refused by a gate that allows nothing above `high
 ✓ means a gate script or an integration test runs that tool against a real Sindri; ⏳ is
 planned for the milestone named. [Works with](docs/works-with.md)
 names the gate behind every ✓. Logos belong to their owners and only name the tools
-([sources](docs/assets/logos/README.md)).
+([sources](docs/assets/logos/SOURCES.md)).
 
 ## vLLM, air-gapped
 
