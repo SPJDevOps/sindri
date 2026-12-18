@@ -1,6 +1,6 @@
 # Logos
 
-The "works with" grid in the [README](../../../README.md) and on
+The "works with" grid in the [README](https://github.com/SPJDevOps/sindri#works-with) and on
 [Works with](../../works-with.md) shows these logos. Each is the owner's official file, unchanged
 except where a row says otherwise, and each is used only to name a tool that Sindri works
 with. No use implies that the owner sponsors or endorses Sindri. Every mark belongs to its

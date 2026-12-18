@@ -7,7 +7,7 @@ listed may well work, because Sindri implements each protocol's specification, b
 proves it yet. If you need one, [open an issue](https://github.com/SPJDevOps/sindri/issues).
 
 Logos belong to their owners and appear only to name the tools. See
-[where each comes from](https://github.com/SPJDevOps/sindri/blob/main/docs/assets/logos/README.md).
+[where each comes from](assets/logos/SOURCES.md).
 
 ## OCI: container images and Helm charts
 

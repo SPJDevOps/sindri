@@ -1,5 +1,7 @@
 # Using docker, podman, and crane
 
+<!-- commands checked by: scripts/clients-gate.sh -->
+
 Sindri is an OCI registry: any client that speaks the
 [distribution specification](https://github.com/opencontainers/distribution-spec) can push
 to it and pull from it. Pushing to a path creates a hosted repository for it, so

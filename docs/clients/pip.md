@@ -1,6 +1,7 @@
 # Using Sindri as a Python index: pip, uv, and Poetry
 
 <!-- commands checked by: scripts/pypi-page-gate.sh -->
+<!-- commands checked by: scripts/clients-gate.sh -->
 
 Sindri is usable as a private Python index today, for both publishing and installing.
 Starting from the [quickstart](../quickstart.md), declare a repository once, in the configuration
