@@ -132,6 +132,11 @@ admission-gate:
 gitops-gate:
 	./scripts/gitops-gate.sh
 
+## clients-gate: Run podman, crane, uv and poetry against a fresh server (needs make up, make build, uv, poetry).
+.PHONY: clients-gate
+clients-gate:
+	./scripts/clients-gate.sh
+
 ## reference: Regenerate the server settings tables of docs/configuration.md from internal/config.
 .PHONY: reference
 reference:
