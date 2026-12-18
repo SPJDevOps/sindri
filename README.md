@@ -28,6 +28,22 @@ staging; promotion to prod was refused by a gate that allows nothing above `high
 | Verdaccio | An npm registry for npm, pnpm, and yarn, with a proxy for npmjs | [Migrating from Verdaccio](https://spjdevops.github.io/sindri/migrate/verdaccio.html) |
 | devpi | A private Python index for twine and pip, with a proxy for pypi.org | [Migrating from devpi](https://spjdevops.github.io/sindri/migrate/devpi.html) |
 
+## Works with
+
+<table>
+<tr><th align="left">OCI</th><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/docker-dark.svg"><img src="docs/assets/logos/docker.svg" alt="" height="32"></picture><br>docker</a> ✓</td><td align="center"><a href="docs/clients/oci.md#podman"><img src="docs/assets/logos/podman.svg" alt="" height="32"><br>podman</a> ✓</td><td align="center"><a href="docs/clients/oci.md#crane">crane</a> ✓</td><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm charts</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/cosign.svg" alt="" height="32"><br>cosign</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/oras.svg" alt="" height="32"><br>ORAS</a> ✓</td></tr>
+<tr><th align="left">PyPI</th><td align="center"><a href="docs/clients/pip.md"><img src="docs/assets/logos/pypi.svg" alt="" height="32"><br>pip, twine</a> ✓</td><td align="center"><a href="docs/clients/pip.md#uv"><img src="docs/assets/logos/uv.svg" alt="" height="32"><br>uv</a> ✓</td><td align="center"><a href="docs/clients/pip.md#poetry"><img src="docs/assets/logos/poetry.svg" alt="" height="32"><br>Poetry</a> ✓</td></tr>
+<tr><th align="left">npm</th><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/npm.svg" alt="" height="32"><br>npm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/pnpm.svg" alt="" height="32"><br>pnpm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/yarn.svg" alt="" height="32"><br>Yarn</a> ✓</td></tr>
+<tr><th align="left">Hugging Face</th><td align="center"><a href="docs/clients/huggingface.md"><img src="docs/assets/logos/huggingface.svg" alt="" height="32"><br>huggingface_hub,<br>transformers, datasets</a> ✓</td><td align="center"><a href="docs/clients/vllm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/vllm-dark.png"><img src="docs/assets/logos/vllm.png" alt="" height="32"></picture><br>vLLM</a> ✓</td></tr>
+<tr><th align="left">Kubernetes</th><td align="center"><a href="docs/deploy/helm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm chart</a> ✓</td><td align="center"><a href="docs/kubernetes-admission.md"><img src="docs/assets/logos/kubernetes.svg" alt="" height="32"><br>admission webhook</a> ✓</td><td align="center"><a href="docs/gitops.md"><img src="docs/assets/logos/argo.svg" alt="" height="32"><br>Argo CD</a> ✓</td></tr>
+<tr><th align="left">Next</th><td align="center"><a href="docs/works-with.md#planned"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/maven-dark.svg"><img src="docs/assets/logos/maven.svg" alt="" height="32"></picture><br>Maven, M16</a> ⏳</td><td align="center"><a href="docs/works-with.md#planned"><img src="docs/assets/logos/go.svg" alt="" height="32"><br>Go modules, M16</a> ⏳</td></tr>
+</table>
+
+✓ means a gate script or an integration test runs that tool against a real Sindri; ⏳ is
+planned for the milestone named. [Works with](docs/works-with.md)
+names the gate behind every ✓. Logos belong to their owners and only name the tools
+([sources](docs/assets/logos/README.md)).
+
 ## vLLM, air-gapped
 
 Sindri speaks the Hugging Face Hub's API, so vLLM downloads models from it by setting one

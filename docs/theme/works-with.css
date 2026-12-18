@@ -1,0 +1,6 @@
+/* Logos in the "Works with" tables keep the height their tag gives them.
+   mdBook's max-width: 100% lets an auto-sized table column collapse, which
+   shrinks a wide wordmark to a few pixels. */
+.content table img {
+  max-width: none;
+}
