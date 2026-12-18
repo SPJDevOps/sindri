@@ -5,7 +5,10 @@
 # Using Sindri
 
 - [Quickstart](quickstart.md)
-- [Using pip and twine](clients/pip.md)
+- [Works with](works-with.md)
+  - [Logo sources](assets/logos/SOURCES.md)
+- [Using docker, podman, and crane](clients/oci.md)
+- [Using pip, uv, and Poetry](clients/pip.md)
 - [Using npm, pnpm, and yarn](clients/npm.md)
 - [Using Hugging Face models and datasets](clients/huggingface.md)
 - [Serving models to vLLM (air-gapped)](clients/vllm.md)

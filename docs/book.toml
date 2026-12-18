@@ -18,3 +18,5 @@ git-repository-url = "https://github.com/SPJDevOps/sindri"
 edit-url-template = "https://github.com/SPJDevOps/sindri/edit/main/docs/{path}"
 site-url = "/sindri/"
 no-section-label = true
+# Keeps the logos on Works with at their size; see the file.
+additional-css = ["theme/works-with.css"]

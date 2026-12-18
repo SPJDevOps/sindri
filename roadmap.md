@@ -847,7 +847,7 @@ publish is scanned, and promotion is refused above a severity.
 | 20, Dec 11–15 (closed early) | M14 admission webhook ✅ | SIN-40, 148, 110 | v1.13.0 ✅ |
 | 21, Dec 16–17 (closed early) | Release hardening ✅ | SIN-146, 145, 147, 156, 143, 58; 158, 159, 160, 162 | v1.13.1, v1.14.0 ✅ |
 | 22, Dec 28–Jan 3 | UI views | SIN-102, 101, 104, 95 | v1.15.0 |
-| 23, Jan 4–10 | Install story | SIN-150, 151, 152, 153, 154, 155, 138 | v1.16.0 |
+| 23, Jan 4–10 | Install story | SIN-150, 151, 152, 153, 154, 155 (138 shipped early) | v1.16.0 |
 
 Sprint 5 closed early on Nov 5. Sprint 6 started on Friday, Nov 6, so it is longer than a
 week. Sprint 7 closed early on Nov 6, so Sprint 8 started on Nov 9 and Sprints 9 and 10
@@ -930,7 +930,9 @@ quickstart (GitHub issue #134). The quickstart moves its configuration into file
 `compose.yaml` (SIN-150), pins the image to its release (SIN-151), ships lifecycle stages
 (SIN-152), shows an image going from denied to approved (SIN-153), and runs on a port
 other than 8080 (SIN-155). An `unknown_environment` decision says what to do about it
-(SIN-154), and the README gains the grid of supported protocols and tools (SIN-138).
+(SIN-154). The README's grid of supported protocols and tools (SIN-138) was done
+ahead of the sprint, on 2026-12-18, with a gate for the podman, crane, uv and Poetry
+commands the UI already offered (`scripts/clients-gate.sh`).
 
 Not scheduled: SIN-118, an optional `format: slack` on a webhook so a notification can post
 straight to a Slack incoming webhook, waits for what adopters ask for in that window; it

@@ -5,8 +5,8 @@
 [![License](https://img.shields.io/github/license/SPJDevOps/sindri)](LICENSE)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/sindri)](https://artifacthub.io/packages/search?repo=sindri)
 
-One registry for container images, Python packages, and npm packages, in a single Go
-binary that also runs fully air-gapped.
+One registry for container images, Python and npm packages, and Hugging Face models, in
+a single Go binary that also runs fully air-gapped.
 
 Polyglot teams tend to end up running Harbor for images, Verdaccio for npm, and devpi for
 Python, each with its own users, its own backups, and its own idea of what is safe to
@@ -27,6 +27,22 @@ staging; promotion to prod was refused by a gate that allows nothing above `high
 | Harbor | An OCI registry, Helm charts as OCI artifacts, and a proxy for Docker Hub and ghcr.io | [Migrating from Harbor](https://spjdevops.github.io/sindri/migrate/harbor.html) |
 | Verdaccio | An npm registry for npm, pnpm, and yarn, with a proxy for npmjs | [Migrating from Verdaccio](https://spjdevops.github.io/sindri/migrate/verdaccio.html) |
 | devpi | A private Python index for twine and pip, with a proxy for pypi.org | [Migrating from devpi](https://spjdevops.github.io/sindri/migrate/devpi.html) |
+
+## Works with
+
+<table>
+<tr><th align="left">OCI</th><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/docker-dark.svg"><img src="docs/assets/logos/docker.svg" alt="" height="32"></picture><br>docker</a> ✓</td><td align="center"><a href="docs/clients/oci.md#podman"><img src="docs/assets/logos/podman.svg" alt="" height="32"><br>podman</a> ✓</td><td align="center"><a href="docs/clients/oci.md#crane">crane</a> ✓</td><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm charts</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/cosign.svg" alt="" height="32"><br>cosign</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/oras.svg" alt="" height="32"><br>ORAS</a> ✓</td></tr>
+<tr><th align="left">PyPI</th><td align="center"><a href="docs/clients/pip.md"><img src="docs/assets/logos/pypi.svg" alt="" height="32"><br>pip, twine</a> ✓</td><td align="center"><a href="docs/clients/pip.md#uv"><img src="docs/assets/logos/uv.svg" alt="" height="32"><br>uv</a> ✓</td><td align="center"><a href="docs/clients/pip.md#poetry"><img src="docs/assets/logos/poetry.svg" alt="" height="32"><br>Poetry</a> ✓</td></tr>
+<tr><th align="left">npm</th><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/npm.svg" alt="" height="32"><br>npm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/pnpm.svg" alt="" height="32"><br>pnpm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/yarn.svg" alt="" height="32"><br>Yarn</a> ✓</td></tr>
+<tr><th align="left">Hugging Face</th><td align="center"><a href="docs/clients/huggingface.md"><img src="docs/assets/logos/huggingface.svg" alt="" height="32"><br>huggingface_hub,<br>transformers, datasets</a> ✓</td><td align="center"><a href="docs/clients/vllm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/vllm-dark.png"><img src="docs/assets/logos/vllm.png" alt="" height="32"></picture><br>vLLM</a> ✓</td></tr>
+<tr><th align="left">Kubernetes</th><td align="center"><a href="docs/deploy/helm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm chart</a> ✓</td><td align="center"><a href="docs/kubernetes-admission.md"><img src="docs/assets/logos/kubernetes.svg" alt="" height="32"><br>admission webhook</a> ✓</td><td align="center"><a href="docs/gitops.md"><img src="docs/assets/logos/argo.svg" alt="" height="32"><br>Argo CD</a> ✓</td></tr>
+<tr><th align="left">Next</th><td align="center"><a href="docs/works-with.md#planned"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/maven-dark.svg"><img src="docs/assets/logos/maven.svg" alt="" height="32"></picture><br>Maven, M16</a> ⏳</td><td align="center"><a href="docs/works-with.md#planned"><img src="docs/assets/logos/go.svg" alt="" height="32"><br>Go modules, M16</a> ⏳</td></tr>
+</table>
+
+✓ means a gate script or an integration test runs that tool against a real Sindri; ⏳ is
+planned for the milestone named. [Works with](docs/works-with.md)
+names the gate behind every ✓. Logos belong to their owners and only name the tools
+([sources](docs/assets/logos/SOURCES.md)).
 
 ## vLLM, air-gapped
 
@@ -91,6 +107,11 @@ publishes an npm package.
   never serve a name you publish, which is the defence against dependency confusion.
 - **Lifecycle:** stages and promotion that change an artifact's trust status without
   copying its bytes, with gates on evidence and an append-only audit ledger.
+- **Signatures:** a promotion gate that verifies cosign and Sigstore signatures, by
+  identity or by key. See [Signatures](https://spjdevops.github.io/sindri/signatures.html).
+- **Kubernetes admission:** a webhook that refuses to run an image not approved for that
+  environment, with each decision recorded and shown in the UI. See
+  [Kubernetes admission](https://spjdevops.github.io/sindri/kubernetes-admission.html).
 - **Scanning:** with the `-trivy` image and scanning enabled, every hosted image and
   package is scanned on publish, and promotion is refused above a severity you set. Works air-gapped with a
   mirror of Trivy's databases. See
@@ -100,6 +121,11 @@ publishes an npm package.
 - **Access:** OpenID Connect sign-in, machine tokens for CI, and role-based access. There
   is no anonymous access.
 - **Storage:** a filesystem or any S3-compatible bucket.
+- **High availability:** on S3, several replicas behind a load balancer share upload
+  sessions, and `serve --api-only` and `--worker-only` split serving from background work.
+  See [Several replicas](https://spjdevops.github.io/sindri/deploy/helm.html#several-replicas).
+- **Notifications:** webhooks on a new finding and on a promotion. See
+  [Notifications](https://spjdevops.github.io/sindri/notifications.html).
 - **A read-only web UI** showing each artifact's digest, provenance, evidence, and state,
   limited to what the signed-in person may read.
 
@@ -121,7 +147,9 @@ lifecycle:
 
 The full documentation is at **<https://spjdevops.github.io/sindri/>**.
 
-- **Use it:** [pip and twine](https://spjdevops.github.io/sindri/clients/pip.html),
+- **Use it:** [what Sindri works with](docs/works-with.md),
+  [docker, podman, and crane](docs/clients/oci.md),
+  [pip, uv, and Poetry](https://spjdevops.github.io/sindri/clients/pip.html),
   [npm, pnpm, and yarn](https://spjdevops.github.io/sindri/clients/npm.html),
   [Hugging Face](https://spjdevops.github.io/sindri/clients/huggingface.html),
   [cosign and oras](https://spjdevops.github.io/sindri/clients/referrers.html), and the
@@ -141,8 +169,10 @@ The full documentation is at **<https://spjdevops.github.io/sindri/>**.
 
 Sindri is young and built by one maintainer, developed since September 2026, with a
 release most weeks; see the [releases](https://github.com/SPJDevOps/sindri/releases).
-Every change runs against real Postgres and MinIO in CI, and a 3.3 GB push and pull has
-been verified through a TLS reverse proxy. Try it, and open an issue for whatever breaks
+Every change runs against real Postgres and MinIO in CI, every tool in the grid above has
+a gate that runs it, and a 3.3 GB push and pull has been verified through a TLS reverse
+proxy. Releases are signed keyless and carry SBOMs and build provenance; see
+[verifying a release](https://spjdevops.github.io/sindri/verify.html). Try it, and open an issue for whatever breaks
 or stops you from switching.
 
 ## Roadmap
@@ -150,18 +180,17 @@ or stops you from switching.
 What comes next, in order. The full plan and the reasons for the order are in
 [roadmap.md](roadmap.md#later).
 
-1. **npm provenance verification.** Signature verification for OCI images shipped in 1.9
-   ([Signatures](docs/signatures.md)); the same check for npm provenance is next.
-2. **High availability.** Several replicas behind a load balancer, with upload sessions
-   shared between them, and separate `--api-only` and `--worker-only` modes, in 1.12. On
-   the S3 backend the Helm chart runs several API replicas and a worker Deployment.
-3. **A Kubernetes admission webhook** that refuses an image not approved for that
-   environment.
-4. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
+1. **UI views** (v1.15.0): a home page, search, environments, and an artifact's lifecycle
+   timeline with what blocks its next stage.
+2. **The install story** (v1.16.0): a quickstart that keeps its configuration in files,
+   pins its image, declares stages, and takes an image from denied to approved, from
+   [an installer's feedback](https://github.com/SPJDevOps/sindri/issues/134).
+3. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
    Helm's own repository format first. Helm charts as OCI artifacts work today.
 
-**On request, not scheduled:** native Google Cloud Storage and Azure Blob Storage, and OCI
-cross-repository blob mounts.
+**On request, not scheduled:** npm provenance verification, native Google Cloud Storage
+and Azure Blob Storage, OCI cross-repository blob mounts, and Kubernetes CRDs
+([ADR 42](https://spjdevops.github.io/sindri/adr/0042-kubernetes-crds-when-an-adopter-asks.html)).
 
 ## Contributing and security
 

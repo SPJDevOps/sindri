@@ -1,6 +1,7 @@
-# Using Sindri as a pip index
+# Using Sindri as a Python index: pip, uv, and Poetry
 
 <!-- commands checked by: scripts/pypi-page-gate.sh -->
+<!-- commands checked by: scripts/clients-gate.sh -->
 
 Sindri is usable as a private Python index today, for both publishing and installing.
 Starting from the [quickstart](../quickstart.md), declare a repository once, in the configuration
@@ -39,6 +40,51 @@ repository = http://127.0.0.1:8080/pypi/internal/upload
 username = token
 password = <your token>
 ```
+
+## uv
+
+uv sends credentials from the index URL the way pip does. To install into the current
+environment:
+
+<!-- pip:uv-install -->
+```bash
+uv pip install --index-url "http://token:$SINDRI_TOKEN@127.0.0.1:8080/pypi/internal/simple/" your-package
+```
+<!-- /pip:uv-install -->
+
+For a project, make Sindri uv's default index in `uv.toml`, in the project or in
+`~/.config/uv/`. `default = true` replaces pypi.org, so uv asks only Sindri. The shell
+writes your token into the file, so keep it out of version control:
+
+<!-- pip:uv-project -->
+```bash
+cat > uv.toml <<EOF
+[[index]]
+url = "http://token:$SINDRI_TOKEN@127.0.0.1:8080/pypi/internal/simple/"
+default = true
+EOF
+uv add your-package
+```
+<!-- /pip:uv-project -->
+
+## Poetry
+
+Add Sindri as the project's primary source, which also stops Poetry from asking pypi.org,
+and give Poetry the token once:
+
+<!-- pip:poetry -->
+```bash
+poetry source add --priority=primary sindri "http://127.0.0.1:8080/pypi/internal/simple/"
+poetry config http-basic.sindri token "$SINDRI_TOKEN"
+poetry add your-package
+```
+<!-- /pip:poetry -->
+
+Poetry keeps the token in the system keyring when there is one, and in its `auth.toml`
+otherwise. `poetry.lock` records `sindri` as each package's source.
+
+[`scripts/clients-gate.sh`](https://github.com/SPJDevOps/sindri/blob/main/scripts/clients-gate.sh)
+runs these blocks, and podman's, against a server of its own.
 
 Worth knowing before you point real work at it:
 
