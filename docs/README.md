@@ -1,7 +1,7 @@
 # Sindri
 
-Sindri is an artifact repository for OCI images, Python packages, and npm packages,
-shipped as one Go binary. An artifact keeps one identity as it matures: it is not copied
+Sindri is an artifact repository for OCI images, Python and npm packages, and Hugging
+Face models and datasets, shipped as one Go binary. An artifact keeps one identity as it matures: it is not copied
 from repository to repository, its approval for each environment changes. CI and
 Kubernetes can ask whether exactly this artifact is approved for this environment.
 
@@ -11,8 +11,11 @@ with the code they describe.
 
 - [Quickstart](quickstart.md): a registry with a web UI on one machine, in about two
   minutes.
-- [pip and twine](clients/pip.md), and [npm, pnpm, and yarn](clients/npm.md): pointing
-  your clients at Sindri.
+- [Works with](works-with.md): the tools Sindri works with, and the gate that proves
+  each.
+- [docker, podman, and crane](clients/oci.md), [pip, uv, and Poetry](clients/pip.md),
+  [npm, pnpm, and yarn](clients/npm.md), and [Hugging Face](clients/huggingface.md):
+  pointing your clients at Sindri.
 - Deploying: [Docker Compose](deploy/compose.md),
   [Kubernetes with Helm](deploy/helm.md), and
   [TLS behind a reverse proxy](deploy/reverse-proxy.md).

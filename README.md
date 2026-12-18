@@ -5,8 +5,8 @@
 [![License](https://img.shields.io/github/license/SPJDevOps/sindri)](LICENSE)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/sindri)](https://artifacthub.io/packages/search?repo=sindri)
 
-One registry for container images, Python packages, and npm packages, in a single Go
-binary that also runs fully air-gapped.
+One registry for container images, Python and npm packages, and Hugging Face models, in
+a single Go binary that also runs fully air-gapped.
 
 Polyglot teams tend to end up running Harbor for images, Verdaccio for npm, and devpi for
 Python, each with its own users, its own backups, and its own idea of what is safe to
@@ -107,6 +107,11 @@ publishes an npm package.
   never serve a name you publish, which is the defence against dependency confusion.
 - **Lifecycle:** stages and promotion that change an artifact's trust status without
   copying its bytes, with gates on evidence and an append-only audit ledger.
+- **Signatures:** a promotion gate that verifies cosign and Sigstore signatures, by
+  identity or by key. See [Signatures](https://spjdevops.github.io/sindri/signatures.html).
+- **Kubernetes admission:** a webhook that refuses to run an image not approved for that
+  environment, with each decision recorded and shown in the UI. See
+  [Kubernetes admission](https://spjdevops.github.io/sindri/kubernetes-admission.html).
 - **Scanning:** with the `-trivy` image and scanning enabled, every hosted image and
   package is scanned on publish, and promotion is refused above a severity you set. Works air-gapped with a
   mirror of Trivy's databases. See
@@ -116,6 +121,11 @@ publishes an npm package.
 - **Access:** OpenID Connect sign-in, machine tokens for CI, and role-based access. There
   is no anonymous access.
 - **Storage:** a filesystem or any S3-compatible bucket.
+- **High availability:** on S3, several replicas behind a load balancer share upload
+  sessions, and `serve --api-only` and `--worker-only` split serving from background work.
+  See [Several replicas](https://spjdevops.github.io/sindri/deploy/helm.html#several-replicas).
+- **Notifications:** webhooks on a new finding and on a promotion. See
+  [Notifications](https://spjdevops.github.io/sindri/notifications.html).
 - **A read-only web UI** showing each artifact's digest, provenance, evidence, and state,
   limited to what the signed-in person may read.
 
@@ -137,7 +147,9 @@ lifecycle:
 
 The full documentation is at **<https://spjdevops.github.io/sindri/>**.
 
-- **Use it:** [pip and twine](https://spjdevops.github.io/sindri/clients/pip.html),
+- **Use it:** [what Sindri works with](docs/works-with.md),
+  [docker, podman, and crane](docs/clients/oci.md),
+  [pip, uv, and Poetry](https://spjdevops.github.io/sindri/clients/pip.html),
   [npm, pnpm, and yarn](https://spjdevops.github.io/sindri/clients/npm.html),
   [Hugging Face](https://spjdevops.github.io/sindri/clients/huggingface.html),
   [cosign and oras](https://spjdevops.github.io/sindri/clients/referrers.html), and the
@@ -157,8 +169,10 @@ The full documentation is at **<https://spjdevops.github.io/sindri/>**.
 
 Sindri is young and built by one maintainer, developed since September 2026, with a
 release most weeks; see the [releases](https://github.com/SPJDevOps/sindri/releases).
-Every change runs against real Postgres and MinIO in CI, and a 3.3 GB push and pull has
-been verified through a TLS reverse proxy. Try it, and open an issue for whatever breaks
+Every change runs against real Postgres and MinIO in CI, every tool in the grid above has
+a gate that runs it, and a 3.3 GB push and pull has been verified through a TLS reverse
+proxy. Releases are signed keyless and carry SBOMs and build provenance; see
+[verifying a release](https://spjdevops.github.io/sindri/verify.html). Try it, and open an issue for whatever breaks
 or stops you from switching.
 
 ## Roadmap
@@ -166,18 +180,17 @@ or stops you from switching.
 What comes next, in order. The full plan and the reasons for the order are in
 [roadmap.md](roadmap.md#later).
 
-1. **npm provenance verification.** Signature verification for OCI images shipped in 1.9
-   ([Signatures](docs/signatures.md)); the same check for npm provenance is next.
-2. **High availability.** Several replicas behind a load balancer, with upload sessions
-   shared between them, and separate `--api-only` and `--worker-only` modes, in 1.12. On
-   the S3 backend the Helm chart runs several API replicas and a worker Deployment.
-3. **A Kubernetes admission webhook** that refuses an image not approved for that
-   environment.
-4. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
+1. **UI views** (v1.15.0): a home page, search, environments, and an artifact's lifecycle
+   timeline with what blocks its next stage.
+2. **The install story** (v1.16.0): a quickstart that keeps its configuration in files,
+   pins its image, declares stages, and takes an image from denied to approved, from
+   [an installer's feedback](https://github.com/SPJDevOps/sindri/issues/134).
+3. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
    Helm's own repository format first. Helm charts as OCI artifacts work today.
 
-**On request, not scheduled:** native Google Cloud Storage and Azure Blob Storage, and OCI
-cross-repository blob mounts.
+**On request, not scheduled:** npm provenance verification, native Google Cloud Storage
+and Azure Blob Storage, OCI cross-repository blob mounts, and Kubernetes CRDs
+([ADR 42](https://spjdevops.github.io/sindri/adr/0042-kubernetes-crds-when-an-adopter-asks.html)).
 
 ## Contributing and security
 
