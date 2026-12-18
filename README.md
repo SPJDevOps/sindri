@@ -5,8 +5,8 @@
 [![License](https://img.shields.io/github/license/SPJDevOps/sindri)](LICENSE)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/sindri)](https://artifacthub.io/packages/search?repo=sindri)
 
-One registry for container images, Python and npm packages, and Hugging Face models, in
-a single Go binary that also runs fully air-gapped.
+One registry for container images, Python and npm packages, and Hugging Face models: a
+single Go binary backed by Postgres, which also runs fully air-gapped.
 
 Polyglot teams tend to end up running Harbor for images, Verdaccio for npm, and devpi for
 Python, each with its own users, its own backups, and its own idea of what is safe to
@@ -27,32 +27,6 @@ staging; promotion to prod was refused by a gate that allows nothing above `high
 | Harbor | An OCI registry, Helm charts as OCI artifacts, and a proxy for Docker Hub and ghcr.io | [Migrating from Harbor](https://spjdevops.github.io/sindri/migrate/harbor.html) |
 | Verdaccio | An npm registry for npm, pnpm, and yarn, with a proxy for npmjs | [Migrating from Verdaccio](https://spjdevops.github.io/sindri/migrate/verdaccio.html) |
 | devpi | A private Python index for twine and pip, with a proxy for pypi.org | [Migrating from devpi](https://spjdevops.github.io/sindri/migrate/devpi.html) |
-
-## Works with
-
-<table>
-<tr><th align="left">OCI</th><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/docker-dark.svg"><img src="docs/assets/logos/docker.svg" alt="" height="32"></picture><br>docker</a> ✓</td><td align="center"><a href="docs/clients/oci.md#podman"><img src="docs/assets/logos/podman.svg" alt="" height="32"><br>podman</a> ✓</td><td align="center"><a href="docs/clients/oci.md#crane">crane</a> ✓</td><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm charts</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/cosign.svg" alt="" height="32"><br>cosign</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/oras.svg" alt="" height="32"><br>ORAS</a> ✓</td></tr>
-<tr><th align="left">PyPI</th><td align="center"><a href="docs/clients/pip.md"><img src="docs/assets/logos/pypi.svg" alt="" height="32"><br>pip, twine</a> ✓</td><td align="center"><a href="docs/clients/pip.md#uv"><img src="docs/assets/logos/uv.svg" alt="" height="32"><br>uv</a> ✓</td><td align="center"><a href="docs/clients/pip.md#poetry"><img src="docs/assets/logos/poetry.svg" alt="" height="32"><br>Poetry</a> ✓</td></tr>
-<tr><th align="left">npm</th><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/npm.svg" alt="" height="32"><br>npm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/pnpm.svg" alt="" height="32"><br>pnpm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/yarn.svg" alt="" height="32"><br>Yarn</a> ✓</td></tr>
-<tr><th align="left">Hugging Face</th><td align="center"><a href="docs/clients/huggingface.md"><img src="docs/assets/logos/huggingface.svg" alt="" height="32"><br>huggingface_hub,<br>transformers, datasets</a> ✓</td><td align="center"><a href="docs/clients/vllm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/vllm-dark.png"><img src="docs/assets/logos/vllm.png" alt="" height="32"></picture><br>vLLM</a> ✓</td></tr>
-<tr><th align="left">Kubernetes</th><td align="center"><a href="docs/deploy/helm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm chart</a> ✓</td><td align="center"><a href="docs/kubernetes-admission.md"><img src="docs/assets/logos/kubernetes.svg" alt="" height="32"><br>admission webhook</a> ✓</td><td align="center"><a href="docs/gitops.md"><img src="docs/assets/logos/argo.svg" alt="" height="32"><br>Argo CD</a> ✓</td></tr>
-<tr><th align="left">Next</th><td align="center"><a href="docs/works-with.md#planned"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/maven-dark.svg"><img src="docs/assets/logos/maven.svg" alt="" height="32"></picture><br>Maven, M16</a> ⏳</td><td align="center"><a href="docs/works-with.md#planned"><img src="docs/assets/logos/go.svg" alt="" height="32"><br>Go modules, M16</a> ⏳</td></tr>
-</table>
-
-✓ means a gate script or an integration test runs that tool against a real Sindri; ⏳ is
-planned for the milestone named. [Works with](docs/works-with.md)
-names the gate behind every ✓. Logos belong to their owners and only name the tools
-([sources](docs/assets/logos/SOURCES.md)).
-
-## vLLM, air-gapped
-
-Sindri speaks the Hugging Face Hub's API, so vLLM downloads models from it by setting one
-environment variable, `HF_ENDPOINT`. Warm a proxy once from a connected network, or
-upload a model you carried in, and a vLLM with no route to the internet serves it from an
-empty cache. The gate for this runs vLLM's CPU image on a network with no way out, cuts
-Sindri's own upstream, and checks a completion. A vLLM with a warm cache and
-`HF_HUB_OFFLINE=1` makes no request at all. See
-[Serving models to vLLM from Sindri](https://spjdevops.github.io/sindri/clients/vllm.html).
 
 ## The idea
 
@@ -143,12 +117,36 @@ lifecycle:
     prod: [sbom, signature]
 ```
 
+## Works with
+
+<table>
+<tr><th align="left">OCI</th><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/docker-dark.svg"><img src="docs/assets/logos/docker.svg" alt="" height="32"></picture><br>docker</a> ✓</td><td align="center"><a href="docs/clients/oci.md#podman"><img src="docs/assets/logos/podman.svg" alt="" height="32"><br>podman</a> ✓</td><td align="center"><a href="docs/clients/oci.md#crane">crane</a> ✓</td><td align="center"><a href="docs/clients/oci.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm charts</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/cosign.svg" alt="" height="32"><br>cosign</a> ✓</td><td align="center"><a href="docs/clients/referrers.md"><img src="docs/assets/logos/oras.svg" alt="" height="32"><br>ORAS</a> ✓</td></tr>
+<tr><th align="left">PyPI</th><td align="center"><a href="docs/clients/pip.md"><img src="docs/assets/logos/pypi.svg" alt="" height="32"><br>pip, twine</a> ✓</td><td align="center"><a href="docs/clients/pip.md#uv"><img src="docs/assets/logos/uv.svg" alt="" height="32"><br>uv</a> ✓</td><td align="center"><a href="docs/clients/pip.md#poetry"><img src="docs/assets/logos/poetry.svg" alt="" height="32"><br>Poetry</a> ✓</td></tr>
+<tr><th align="left">npm</th><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/npm.svg" alt="" height="32"><br>npm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/pnpm.svg" alt="" height="32"><br>pnpm</a> ✓</td><td align="center"><a href="docs/clients/npm.md"><img src="docs/assets/logos/yarn.svg" alt="" height="32"><br>Yarn</a> ✓</td></tr>
+<tr><th align="left">Hugging Face</th><td align="center"><a href="docs/clients/huggingface.md"><img src="docs/assets/logos/huggingface.svg" alt="" height="32"><br>huggingface_hub,<br>transformers, datasets</a> ✓</td><td align="center"><a href="docs/clients/vllm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/vllm-dark.png"><img src="docs/assets/logos/vllm.png" alt="" height="32"></picture><br>vLLM</a> ✓</td></tr>
+<tr><th align="left">Kubernetes</th><td align="center"><a href="docs/deploy/helm.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/helm-dark.svg"><img src="docs/assets/logos/helm.svg" alt="" height="32"></picture><br>Helm chart</a> ✓</td><td align="center"><a href="docs/kubernetes-admission.md"><img src="docs/assets/logos/kubernetes.svg" alt="" height="32"><br>admission webhook</a> ✓</td><td align="center"><a href="docs/gitops.md"><img src="docs/assets/logos/argo.svg" alt="" height="32"><br>Argo CD</a> ✓</td></tr>
+<tr><th align="left">Next</th><td align="center"><a href="docs/works-with.md#planned"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/maven-dark.svg"><img src="docs/assets/logos/maven.svg" alt="" height="32"></picture><br>Maven, M16</a> ⏳</td><td align="center"><a href="docs/works-with.md#planned"><img src="docs/assets/logos/go.svg" alt="" height="32"><br>Go modules, M16</a> ⏳</td></tr>
+</table>
+
+✓ means a gate script or an integration test runs that tool against a real Sindri; ⏳ is
+planned for the milestone named. [Works with](docs/works-with.md)
+names the gate behind every ✓. Logos belong to their owners and only name the tools
+([sources](docs/assets/logos/SOURCES.md)).
+
+## vLLM, air-gapped
+
+Sindri speaks the Hugging Face Hub's API, so vLLM downloads models from it once
+`HF_ENDPOINT` points there. Warm a proxy from a connected network, or upload a model you
+carried in, and a vLLM with no route to the internet serves it. A gate proves this on a
+network with no way out. See
+[Serving models to vLLM from Sindri](https://spjdevops.github.io/sindri/clients/vllm.html).
+
 ## Documentation
 
 The full documentation is at **<https://spjdevops.github.io/sindri/>**.
 
-- **Use it:** [what Sindri works with](docs/works-with.md),
-  [docker, podman, and crane](docs/clients/oci.md),
+- **Use it:** [what Sindri works with](https://spjdevops.github.io/sindri/works-with.html),
+  [docker, podman, and crane](https://spjdevops.github.io/sindri/clients/oci.html),
   [pip, uv, and Poetry](https://spjdevops.github.io/sindri/clients/pip.html),
   [npm, pnpm, and yarn](https://spjdevops.github.io/sindri/clients/npm.html),
   [Hugging Face](https://spjdevops.github.io/sindri/clients/huggingface.html),
@@ -180,9 +178,9 @@ or stops you from switching.
 What comes next, in order. The full plan and the reasons for the order are in
 [roadmap.md](roadmap.md#later).
 
-1. **UI views** (v1.15.0): a home page, search, environments, and an artifact's lifecycle
+1. **UI views:** a home page, search, environments, and an artifact's lifecycle
    timeline with what blocks its next stage.
-2. **The install story** (v1.16.0): a quickstart that keeps its configuration in files,
+2. **The install story:** a quickstart that keeps its configuration in files,
    pins its image, declares stages, and takes an image from denied to approved, from
    [an installer's feedback](https://github.com/SPJDevOps/sindri/issues/134).
 3. **A fifth protocol, chosen by demand.** Maven, unless adopters ask for Go modules or
