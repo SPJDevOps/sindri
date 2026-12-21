@@ -111,15 +111,20 @@ func ruleKey(r GateRule) string {
 // recordSignature turns a verification outcome into a gate result inside the
 // promotion's transaction. A verified signature is recorded as `signature`
 // evidence produced by Sindri, whose body is the bundle blob, and its id is
-// returned for the ledger. A missing outcome, which means the stage's gates
-// changed since the verification, refuses: a rule is never passed unverified.
-func recordSignature(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, rule GateRule, signed map[string]signatureOutcome) (uuid.UUID, []GateViolation, error) {
+// returned for the ledger. When record is false (a read-only assessment) a
+// verified signature satisfies the gate without writing evidence. A missing
+// outcome, which means the stage's gates changed since the verification,
+// refuses: a rule is never passed unverified.
+func recordSignature(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, rule GateRule, signed map[string]signatureOutcome, record bool) (uuid.UUID, []GateViolation, error) {
 	out, ok := signed[ruleKey(rule)]
 	if !ok {
 		return uuid.Nil, []GateViolation{{Rule: rule.String(), Reason: "the stage's gates changed while the signature was being verified; promote again"}}, nil
 	}
 	if !out.verified {
 		return uuid.Nil, []GateViolation{out.violation}, nil
+	}
+	if !record {
+		return uuid.Nil, nil, nil
 	}
 	meta := map[string]string{
 		"producer":        "sindri",

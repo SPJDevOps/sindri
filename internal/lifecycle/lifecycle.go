@@ -130,6 +130,18 @@ func (e *GateError) Error() string {
 // Is makes errors.Is(err, ErrGateFailed) true for a *GateError.
 func (e *GateError) Is(target error) bool { return target == ErrGateFailed }
 
+// Assessment is what would refuse promoting a subject into one stage, read
+// without appending an event or recording evidence. It lists the same missing
+// evidence and gate violations a refused promotion reports.
+type Assessment struct {
+	Stage      string
+	Missing    []string
+	Violations []GateViolation
+}
+
+// Blocked reports whether any gate refuses the promotion.
+func (a Assessment) Blocked() bool { return len(a.Missing) > 0 || len(a.Violations) > 0 }
+
 // Action is what a ledger event did.
 type Action string
 
@@ -217,6 +229,39 @@ func (s *Service) Revoke(ctx context.Context, p ChangeParams) (Event, error) {
 	return s.change(ctx, p, ActionRevoke)
 }
 
+// AssessPromotion reports what would refuse promotion of p.Digest into
+// p.Stage in p.Repository, without appending an event or recording evidence.
+// The target is checked as Promote checks it. A refusal is returned in the
+// Assessment, not as an error; an error is a lookup, verification, or stored
+// rule failure.
+func (s *Service) AssessPromotion(ctx context.Context, p ChangeParams) (Assessment, error) {
+	if !p.Digest.Valid() {
+		return Assessment{}, fmt.Errorf("%w: digest is required", ErrInvalidInput)
+	}
+	signed, err := s.verifySignatures(ctx, p)
+	if err != nil {
+		return Assessment{}, err
+	}
+	repo, stage, err := resolveTarget(ctx, s.q, p)
+	if err != nil {
+		return Assessment{}, err
+	}
+	if !repoAllowsStage(repo.Config, stage.Name) {
+		return Assessment{}, fmt.Errorf("%w: %s may promote only into the stages its lifecycle lists, and %s is not one of them",
+			ErrNotPromotable, repo.Name, stage.Name)
+	}
+	_, err = evaluateGates(ctx, s.q, p.Digest, repo.ID, stage, signed, false)
+	var gate *GateError
+	switch {
+	case errors.As(err, &gate):
+		return Assessment{Stage: gate.Stage, Missing: gate.Missing, Violations: gate.Violations}, nil
+	case err != nil:
+		return Assessment{}, err
+	default:
+		return Assessment{Stage: stage.Name}, nil
+	}
+}
+
 func (s *Service) change(ctx context.Context, p ChangeParams, action Action) (Event, error) {
 	if !p.Digest.Valid() {
 		return Event{}, fmt.Errorf("%w: digest is required", ErrInvalidInput)
@@ -254,7 +299,7 @@ func (s *Service) change(ctx context.Context, p ChangeParams, action Action) (Ev
 			return Event{}, fmt.Errorf("%w: %s may promote only into the stages its lifecycle lists, and %s is not one of them",
 				ErrNotPromotable, repo.Name, stage.Name)
 		}
-		evidenceIDs, err = evaluateGates(ctx, q, p.Digest, repo.ID, stage, signed)
+		evidenceIDs, err = evaluateGates(ctx, q, p.Digest, repo.ID, stage, signed, true)
 		if err != nil {
 			return Event{}, err
 		}
@@ -395,7 +440,7 @@ func resolveTarget(ctx context.Context, q *db.Queries, p ChangeParams) (db.Repos
 // presence rule that lacks its evidence and every severity rule that failed,
 // so one attempt shows everything to fix. Any other failure, including an
 // unreadable stored rule or scan metadata, fails closed.
-func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, stage db.LifecycleStage, signed map[string]signatureOutcome) ([]uuid.UUID, error) {
+func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, stage db.LifecycleStage, signed map[string]signatureOutcome, record bool) ([]uuid.UUID, error) {
 	gates, err := q.ListGatesForStage(ctx, stage.ID)
 	if err != nil {
 		return nil, fmt.Errorf("loading gates for %s: %w", stage.Name, err)
@@ -456,12 +501,12 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repo
 	}
 	for _, rule := range rules {
 		if rule.Signature != nil {
-			id, vs, err := recordSignature(ctx, q, digest, repoID, rule, signed)
+			id, vs, err := recordSignature(ctx, q, digest, repoID, rule, signed, record)
 			if err != nil {
 				return nil, err
 			}
 			violations = append(violations, vs...)
-			if vs == nil {
+			if vs == nil && id != uuid.Nil {
 				read(id)
 			}
 			continue

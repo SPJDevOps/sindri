@@ -49,7 +49,35 @@
   </div>
   {{else}}
   <p class="hint">No lifecycle stages are defined on this server.</p>
-  {{end}}{{if .Manage}}
+  {{end}}
+  {{if or .NextStage .NextStageNote}}
+  <h3 class="sub-title">Next stage</h3>
+  {{with .NextStage}}
+    {{if .Blocked}}
+    <div class="callout"><strong>Promotion to {{.Name}} is blocked.</strong> Resolve the following first.</div>
+    <div class="rows">
+    {{range .Missing}}<div class="row"><span class="primary">Requires <span class="mono">{{.}}</span> evidence, which this artifact does not have</span></div>
+    {{end}}{{range .Violations}}<div class="row"><span class="primary"><span class="mono">{{.Rule}}</span>{{if .Platform}} <span class="mono">{{.Platform}}</span>{{end}}: {{.Detail}}</span></div>
+    {{end}}</div>
+    {{else}}
+    <p class="hint">Every gate for <span class="mono">{{.Name}}</span> passes. Nothing blocks the next promotion.</p>
+    {{end}}
+  {{else}}
+    <p class="hint">{{.NextStageNote}}</p>
+  {{end}}
+  {{end}}
+  <h3 class="sub-title">Timeline</h3>
+  {{if .Timeline}}
+  <div class="rows">
+  {{range .Timeline}}
+    <div class="row"><span class="primary"><span class="pill {{.Class}}">{{.Label}}</span> <span class="mono">{{.Stage}}</span> in <a class="mono" href="{{.RepoHref}}">{{.Repository}}</a>{{if .Actor}} by <span class="mono">{{.Actor}}</span>{{end}}{{if .Reason}} &mdash; {{.Reason}}{{end}}</span><span class="secondary">{{ago .At}}</span></div>
+  {{end}}
+  </div>
+  {{if gt .TimelineTotal (len .Timeline)}}<p class="hint">Showing the latest {{len .Timeline}} of {{.TimelineTotal}} events; the API audit trail has the rest.</p>{{end}}
+  {{else}}
+  <p class="hint">No lifecycle events recorded.</p>
+  {{end}}
+  {{if .Manage}}
   <h3 class="sub-title">Manage</h3>
   <p class="hint">The page is read-only. These calls change state through the management API with your own token{{if .TokenDocs}}; <a href="{{.TokenDocs}}" rel="noreferrer noopener">how tokens work</a>{{end}}.</p>
   {{template "commands" .Manage}}{{end}}{{if .Deliveries}}

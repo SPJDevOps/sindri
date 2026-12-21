@@ -802,7 +802,16 @@ type artifactPage struct {
 	Provenance  []lifecycle.Provenance
 	StateRepos  []string
 	Stages      []stageRow
-	Evidence    []evidenceRow
+	// NextStage is the next stage this repository allows and the artifact is
+	// not approved at, with what blocks it. NextStageNote explains when there
+	// is no next stage.
+	NextStage     *nextStageView
+	NextStageNote string
+	// Timeline is the visible lifecycle ledger, newest first, capped at
+	// timelineLimit; TimelineTotal is how many visible events exist.
+	Timeline      []lifecycleEventView
+	TimelineTotal int
+	Evidence      []evidenceRow
 	// Referrers are the manifests that name this digest as their subject, in a
 	// hosted OCI repository. ShowReferrers draws the section; it is never
 	// evidence (ADR 32), so the two stay apart.
@@ -924,7 +933,7 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 		subject, err := h.opts.Lifecycle.GetSubject(ctx, digest)
 		switch {
 		case err == nil:
-			if err := h.identity(r, &data, subject, visible); err != nil {
+			if err := h.identity(r, &data, repo, subject, visible); err != nil {
 				h.fail(w, r, err)
 				return
 			}
@@ -1116,7 +1125,7 @@ func sectionsOf(data *artifactPage) []sectionLink {
 // identity fills in what a hosted publish recorded, limited to repositories
 // the caller may read: a subject placed in two teams' repositories shows each
 // team only its own owner and its own lifecycle state.
-func (h *handler) identity(r *http.Request, data *artifactPage, s lifecycle.Subject, visible map[string]bool) error {
+func (h *handler) identity(r *http.Request, data *artifactPage, repo model.Repository, s lifecycle.Subject, visible map[string]bool) error {
 	ctx := r.Context()
 
 	data.HasIdentity = true
@@ -1162,6 +1171,37 @@ func (h *handler) identity(r *http.Request, data *artifactPage, s lifecycle.Subj
 		}
 		data.Stages = append(data.Stages, row)
 	}
+
+	if next, ok := nextLifecycleStage(stages, repo, s.States); ok {
+		assessment := lifecycle.Assessment{Stage: next.Name}
+		if len(next.Gates) > 0 {
+			assessment, err = h.opts.Lifecycle.AssessPromotion(ctx, lifecycle.ChangeParams{
+				Digest: s.Digest, Repository: repo.Name, Stage: next.Name,
+			})
+			if err != nil {
+				return err
+			}
+		}
+		data.NextStage = newNextStage(next.Name, assessment)
+	} else if len(stages) > 0 {
+		allowed := 0
+		for _, stage := range stages {
+			if repo.Lifecycle.AllowsStage(stage.Name) {
+				allowed++
+			}
+		}
+		if allowed == 0 {
+			data.NextStageNote = "This repository allows no lifecycle stages."
+		} else {
+			data.NextStageNote = "No next stage: this artifact is approved at every stage this repository allows."
+		}
+	}
+
+	events, err := h.opts.Lifecycle.Events(ctx, s.Digest)
+	if err != nil {
+		return err
+	}
+	data.Timeline, data.TimelineTotal = lifecycleTimeline(events, visible, timelineLimit)
 
 	// Metadata only: evidence documents are read through the API, which
 	// authorizes them per subject, never served by the UI.
