@@ -2,6 +2,8 @@ package ui
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,11 +69,12 @@ func TestGateViolationDetail(t *testing.T) {
 		want string
 	}{
 		{"ReasonWins", lifecycle.GateViolation{Reason: "no Sindri scan"}, "no Sindri scan"},
+		{"PlatformPrefixesTheReason", lifecycle.GateViolation{Platform: "linux/amd64", Reason: "no Sindri scan"}, "linux/amd64: no Sindri scan"},
 		{"FindingsAreNamed", lifecycle.GateViolation{Findings: []lifecycle.Finding{
 			{ID: "CVE-2026-0001", Severity: "CRITICAL"}, {ID: "CVE-2026-0002", Severity: "HIGH"},
-		}}, "findings above the ceiling: CVE-2026-0001 (CRITICAL), CVE-2026-0002 (HIGH)"},
+		}}, "findings above the ceiling: CVE-2026-0001 CRITICAL, CVE-2026-0002 HIGH"},
 		{"FindingsAreCapped", lifecycle.GateViolation{Findings: findings},
-			"findings above the ceiling: CVE-2026-0000 (HIGH), CVE-2026-0001 (HIGH), CVE-2026-0002 (HIGH), CVE-2026-0003 (HIGH), CVE-2026-0004 (HIGH), CVE-2026-0005 (HIGH), CVE-2026-0006 (HIGH), CVE-2026-0007 (HIGH), CVE-2026-0008 (HIGH), CVE-2026-0009 (HIGH) and 2 more"},
+			"findings above the ceiling: CVE-2026-0000 HIGH, CVE-2026-0001 HIGH, CVE-2026-0002 HIGH, CVE-2026-0003 HIGH, CVE-2026-0004 HIGH, CVE-2026-0005 HIGH, CVE-2026-0006 HIGH, CVE-2026-0007 HIGH, CVE-2026-0008 HIGH, CVE-2026-0009 HIGH and 2 more"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,65 +85,177 @@ func TestGateViolationDetail(t *testing.T) {
 	}
 }
 
-func TestLifecycleTimelineFiltersToReadableRepositoriesAndCapsNewest(t *testing.T) {
-	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	events := []lifecycle.Event{
-		{Stage: "dev", Repository: "team-a", Action: lifecycle.ActionApprove, Actor: "user:alice", Reason: "first", At: t0},
-		{Stage: "dev", Repository: "team-b", Action: lifecycle.ActionApprove, Actor: "user:bob", Reason: "hidden", At: t0.Add(time.Minute)},
-		{Stage: "dev", Repository: "team-a", Action: lifecycle.ActionRevoke, Actor: "user:admin", Reason: "bad", At: t0.Add(2 * time.Minute)},
+func TestRefusalSentence(t *testing.T) {
+	tests := []struct {
+		name string
+		a    lifecycle.Assessment
+		want string
+	}{
+		{"SeverityGate", lifecycle.Assessment{Stage: "prod", Violations: []lifecycle.GateViolation{{
+			Rule: "scan.max_severity=high", Platform: "linux/amd64",
+			Findings: []lifecycle.Finding{{ID: "CVE-2026-1234", Severity: "CRITICAL"}},
+		}}}, "Blocked for prod: CVE-2026-1234 is CRITICAL and the ceiling is high"},
+		{"MoreFindingsAreCounted", lifecycle.Assessment{Stage: "prod", Violations: []lifecycle.GateViolation{{
+			Rule: "scan.max_severity=medium",
+			Findings: []lifecycle.Finding{
+				{ID: "CVE-2026-1234", Severity: "CRITICAL"},
+				{ID: "CVE-2026-5678", Severity: "HIGH"},
+			},
+		}}}, "Blocked for prod: CVE-2026-1234 is CRITICAL and the ceiling is medium (and 1 more)"},
+		{"TheWorstFindingIsNamedFirst", lifecycle.Assessment{Stage: "prod", Violations: []lifecycle.GateViolation{{
+			Rule: "scan.max_severity=high",
+			Findings: []lifecycle.Finding{
+				{ID: "CVE-2026-5678", Severity: "HIGH"},
+				{ID: "CVE-2026-1234", Severity: "critical"},
+			},
+		}}}, "Blocked for prod: CVE-2026-1234 is critical and the ceiling is high (and 1 more)"},
+		{"NoScanNamesTheReason", lifecycle.Assessment{Stage: "prod", Violations: []lifecycle.GateViolation{{
+			Rule: "scan.max_severity=high", Reason: "no Sindri scan",
+		}}}, "Blocked for prod: no Sindri scan"},
+		{"MissingEvidence", lifecycle.Assessment{Stage: "prod", Missing: []string{"sbom"}},
+			"Blocked for prod: sbom evidence is required"},
+		{"Signature", lifecycle.Assessment{Stage: "prod", Violations: []lifecycle.GateViolation{{
+			Rule: "signature(alice@example.com via https://issuer.example)", Reason: "no matching signature",
+		}}}, "Blocked for prod: no matching signature"},
 	}
-	visible := map[string]bool{"team-a": true}
-	rows, total := lifecycleTimeline(events, visible, 1)
-	if total != 2 {
-		t.Fatalf("total = %d, want 2 visible events", total)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("rows = %d, want the cap of 1", len(rows))
-	}
-	got := rows[0]
-	if got.Label != "revoked" || got.Class != "revoke" || got.Stage != "dev" || got.Repository != "team-a" ||
-		got.RepoHref != "/ui/r/team-a" || got.Actor != "user:admin" || got.Reason != "bad" || !got.At.Equal(t0.Add(2*time.Minute)) {
-		t.Errorf("newest visible event = %+v", got)
-	}
-
-	rows, total = lifecycleTimeline(events, visible, 10)
-	if total != 2 || len(rows) != 2 {
-		t.Fatalf("unlimited = %d rows, total %d, want 2", len(rows), total)
-	}
-	if rows[0].Label != "revoked" || rows[1].Label != "approved" || rows[1].Class != "approve" || rows[1].Reason != "first" {
-		t.Errorf("timeline order = %+v, want newest first", rows)
-	}
-	for _, row := range rows {
-		if row.Repository == "team-b" {
-			t.Errorf("timeline names an unreadable repository: %+v", row)
-		}
-	}
-
-	if rows, total := lifecycleTimeline(nil, visible, 10); len(rows) != 0 || total != 0 {
-		t.Errorf("empty timeline = %d rows, total %d", len(rows), total)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := refusalSentence(tc.a.Stage, tc.a); got != tc.want {
+				t.Errorf("refusalSentence = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
-func TestNewNextStageCarriesBlockers(t *testing.T) {
+func TestNewNextStageListsEveryGateWithPassOrFail(t *testing.T) {
+	violation := lifecycle.GateViolation{
+		Rule: "scan.max_severity=high", Platform: "linux/amd64",
+		Findings: []lifecycle.Finding{{ID: "CVE-2026-1234", Severity: "CRITICAL"}},
+	}
 	assessment := lifecycle.Assessment{
-		Stage:   "prod",
-		Missing: []string{"signature"},
-		Violations: []lifecycle.GateViolation{{
-			Rule: "scan.max_severity=high", Platform: "linux/amd64",
-			Findings: []lifecycle.Finding{{ID: "CVE-2026-0001", Severity: "CRITICAL"}},
-		}},
+		Stage:      "prod",
+		Missing:    []string{"sbom"},
+		Violations: []lifecycle.GateViolation{violation},
+		Gates: []lifecycle.GateOutcome{
+			{Rule: "sbom", Missing: "sbom"},
+			{Rule: "scan.max_severity=high", Violations: []lifecycle.GateViolation{violation}},
+			{Rule: "signature(alice@example.com via https://issuer.example)", Passed: true},
+		},
 	}
 	got := newNextStage("prod", assessment)
-	if !got.Blocked || got.Name != "prod" || len(got.Missing) != 1 || got.Missing[0] != "signature" {
+	if !got.Blocked || got.Name != "prod" {
 		t.Fatalf("next stage = %+v", got)
 	}
-	if len(got.Violations) != 1 || got.Violations[0].Rule != "scan.max_severity=high" ||
-		got.Violations[0].Platform != "linux/amd64" ||
-		got.Violations[0].Detail != "findings above the ceiling: CVE-2026-0001 (CRITICAL)" {
-		t.Errorf("violations = %+v", got.Violations)
+	if got.Refusal != "Blocked for prod: CVE-2026-1234 is CRITICAL and the ceiling is high" {
+		t.Errorf("refusal = %q", got.Refusal)
+	}
+	if len(got.Gates) != 3 {
+		t.Fatalf("gates = %+v, want all three", got.Gates)
+	}
+	if got.Gates[0].Passed || got.Gates[0].Rule != "sbom" || got.Gates[0].Detail != "evidence is missing" {
+		t.Errorf("missing-evidence gate = %+v", got.Gates[0])
+	}
+	if got.Gates[1].Passed || got.Gates[1].Detail != "linux/amd64: findings above the ceiling: CVE-2026-1234 CRITICAL" {
+		t.Errorf("scan gate = %+v", got.Gates[1])
+	}
+	if !got.Gates[2].Passed || got.Gates[2].Detail != "" {
+		t.Errorf("passing gate = %+v", got.Gates[2])
 	}
 	ready := newNextStage("dev", lifecycle.Assessment{Stage: "dev"})
-	if ready.Blocked {
-		t.Errorf("an empty assessment is blocked: %+v", ready)
+	if ready.Blocked || ready.Refusal != "" || len(ready.Gates) != 0 {
+		t.Errorf("an empty assessment = %+v", ready)
+	}
+}
+
+func TestTimelineCursorRoundTrip(t *testing.T) {
+	at := time.Date(2026, 1, 1, 12, 0, 0, 123456789, time.UTC)
+	c := lifecycle.TimelineCursor{At: at, Rank: 4, ID: "42"}
+	got, ok := parseTimelineCursor(encodeTimelineCursor(c))
+	if !ok || !got.At.Equal(at) || got.Rank != 4 || got.ID != "42" {
+		t.Errorf("round trip = %+v, ok %v", got, ok)
+	}
+	for _, bad := range []string{"", "x.1.2", "1.x.2", "1.2.", "1.2"} {
+		if _, ok := parseTimelineCursor(bad); ok {
+			t.Errorf("parseTimelineCursor(%q) = ok, want invalid", bad)
+		}
+	}
+}
+
+func TestTimelineViewKeepsOnlyApprovalGreenAndRevocationRed(t *testing.T) {
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		ev         lifecycle.TimelineEvent
+		label      string
+		class      string
+		reasonPart string
+	}{
+		{lifecycle.TimelineEvent{Kind: lifecycle.TimelinePublished, At: at, EvidenceType: "oci-manifest"},
+			"published", "", "oci-manifest"},
+		{lifecycle.TimelineEvent{Kind: lifecycle.TimelineEvidence, At: at, EvidenceType: "sbom", MediaType: "application/spdx+json", Actor: "token:ci", Repository: "team-a"},
+			"evidence attached", "", "sbom application/spdx+json"},
+		{lifecycle.TimelineEvent{Kind: lifecycle.TimelineScan, At: at, Actor: "system:scanner",
+			Metadata: []byte(`{"producer":"sindri","platform":"linux/amd64","severity_counts":{"CRITICAL":1},"new_vulnerabilities":["CVE-2026-1234"]}`)},
+			"re-scanned", "", "new findings: CVE-2026-1234"},
+		{lifecycle.TimelineEvent{Kind: lifecycle.TimelineApprove, At: at, Stage: "dev", Repository: "team-a", Actor: "user:alice", Reason: "ok"},
+			"approved", "approve", "ok"},
+		{lifecycle.TimelineEvent{Kind: lifecycle.TimelineRevoke, At: at, Stage: "prod", Repository: "team-a", Actor: "user:admin", Reason: "cve"},
+			"revoked", "revoke", "cve"},
+	}
+	for _, tc := range cases {
+		got := timelineViewOf(tc.ev)
+		if got.Label != tc.label || got.Class != tc.class || !strings.Contains(got.Reason, tc.reasonPart) {
+			t.Errorf("timelineViewOf(%s) = %+v, want label %q class %q reason containing %q", tc.ev.Kind, got, tc.label, tc.class, tc.reasonPart)
+		}
+	}
+	if got := timelineViewOf(cases[1].ev); got.RepoHref != "/ui/r/team-a" || got.Actor != "token:ci" {
+		t.Errorf("evidence event lost repo or actor: %+v", got)
+	}
+}
+
+func TestTimelineHrefCarriesCursor(t *testing.T) {
+	d := mustDigest("sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe")
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	got := timelineHref("team-a", d, "app", &lifecycle.TimelineCursor{At: at, Rank: 4, ID: "42"})
+	for _, want := range []string{"/ui/r/team-a/-/timeline?", "digest=" + url.QueryEscape(d.String()), "image=app", "before="} {
+		if !strings.Contains(got, want) {
+			t.Errorf("timelineHref = %q, lacks %q", got, want)
+		}
+	}
+	if strings.Contains(timelineHref("team-a", d, "", nil), "before=") {
+		t.Error("the first page carries a cursor")
+	}
+}
+
+func TestStageChoicesRespectTheRepositoryLifecycle(t *testing.T) {
+	unapproved := func() *artifactPage {
+		return &artifactPage{
+			Repo:       "gated",
+			StateRepos: []string{"gated"},
+			Stages: []stageRow{
+				{Name: "dev", Cells: []stateCell{}},
+				{Name: "prod", Cells: []stateCell{}},
+			},
+		}
+	}
+	onlyDev := model.Repository{Name: "gated", Lifecycle: &model.RepoLifecycle{Stages: []string{"dev"}}}
+	promote, revoke := stageChoices(unapproved(), onlyDev)
+	if promote != "dev" || revoke != "dev" {
+		t.Errorf("stageChoices for a dev-only repository = (%q, %q), want (dev, dev)", promote, revoke)
+	}
+
+	// Once dev is approved and no next stage remains, the fallback must still
+	// stay inside the repository's allowed stages.
+	data := unapproved()
+	data.Stages[0].Cells = []stateCell{{Action: "approve"}}
+	data.NextStage = &nextStageView{Name: "dev"}
+	promote, revoke = stageChoices(data, onlyDev)
+	if promote != "dev" || revoke != "dev" {
+		t.Errorf("stageChoices with a next stage = (%q, %q), want (dev, dev)", promote, revoke)
+	}
+
+	none := model.Repository{Name: "gated", Lifecycle: &model.RepoLifecycle{Stages: []string{}}}
+	promote, revoke = stageChoices(unapproved(), none)
+	if promote != "" || revoke != "" {
+		t.Errorf("stageChoices with no allowed stages = (%q, %q), want empty", promote, revoke)
 	}
 }

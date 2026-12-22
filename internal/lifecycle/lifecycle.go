@@ -85,9 +85,10 @@ type Finding struct {
 	Severity string `json:"severity"`
 }
 
-// maxNamedFindings bounds how many CVE ids Error() spells out; the rest are
-// counted, and Violations holds all of them.
-const maxNamedFindings = 10
+// MaxNamedFindings bounds how many CVE ids Error() spells out; the rest are
+// counted, and Violations holds all of them. The UI uses the same cap so the
+// page and a refused API call name the same findings.
+const MaxNamedFindings = 10
 
 func (e *GateError) Error() string {
 	if len(e.Violations) == 0 {
@@ -111,7 +112,7 @@ func (e *GateError) Error() string {
 			b.WriteString(": findings above the ceiling: ")
 			ids := make([]string, 0, len(v.Findings))
 			for _, f := range v.Findings {
-				if named == maxNamedFindings {
+				if named == MaxNamedFindings {
 					break
 				}
 				ids = append(ids, f.ID+" "+f.Severity)
@@ -136,6 +137,18 @@ func (e *GateError) Is(target error) bool { return target == ErrGateFailed }
 type Assessment struct {
 	Stage      string
 	Missing    []string
+	Violations []GateViolation
+	// Gates is every gate of the stage in definition order, passed or not.
+	// Empty when the stage defines no gates.
+	Gates []GateOutcome
+}
+
+// GateOutcome is one gate's assessment result. A presence gate that lacks its
+// evidence sets Missing; a refused scan or signature rule sets Violations.
+type GateOutcome struct {
+	Rule       string
+	Passed     bool
+	Missing    string
 	Violations []GateViolation
 }
 
@@ -238,7 +251,9 @@ func (s *Service) AssessPromotion(ctx context.Context, p ChangeParams) (Assessme
 	if !p.Digest.Valid() {
 		return Assessment{}, fmt.Errorf("%w: digest is required", ErrInvalidInput)
 	}
-	signed, err := s.verifySignatures(ctx, p)
+	// A read-only assessment reports an unverifiable signature as a failing
+	// gate on the page, not as a server error that hides the artifact.
+	signed, err := s.verifySignatures(ctx, p, true)
 	if err != nil {
 		return Assessment{}, err
 	}
@@ -250,15 +265,15 @@ func (s *Service) AssessPromotion(ctx context.Context, p ChangeParams) (Assessme
 		return Assessment{}, fmt.Errorf("%w: %s may promote only into the stages its lifecycle lists, and %s is not one of them",
 			ErrNotPromotable, repo.Name, stage.Name)
 	}
-	_, err = evaluateGates(ctx, s.q, p.Digest, repo.ID, stage, signed, false)
+	_, outcomes, err := evaluateGates(ctx, s.q, p.Digest, repo.ID, stage, signed, false)
 	var gate *GateError
 	switch {
 	case errors.As(err, &gate):
-		return Assessment{Stage: gate.Stage, Missing: gate.Missing, Violations: gate.Violations}, nil
+		return Assessment{Stage: gate.Stage, Missing: gate.Missing, Violations: gate.Violations, Gates: outcomes}, nil
 	case err != nil:
 		return Assessment{}, err
 	default:
-		return Assessment{Stage: stage.Name}, nil
+		return Assessment{Stage: stage.Name, Gates: outcomes}, nil
 	}
 }
 
@@ -275,7 +290,7 @@ func (s *Service) change(ctx context.Context, p ChangeParams, action Action) (Ev
 	var signed map[string]signatureOutcome
 	if action == ActionApprove {
 		var err error
-		if signed, err = s.verifySignatures(ctx, p); err != nil {
+		if signed, err = s.verifySignatures(ctx, p, false); err != nil {
 			return Event{}, err
 		}
 	}
@@ -299,7 +314,7 @@ func (s *Service) change(ctx context.Context, p ChangeParams, action Action) (Ev
 			return Event{}, fmt.Errorf("%w: %s may promote only into the stages its lifecycle lists, and %s is not one of them",
 				ErrNotPromotable, repo.Name, stage.Name)
 		}
-		evidenceIDs, err = evaluateGates(ctx, q, p.Digest, repo.ID, stage, signed, true)
+		evidenceIDs, _, err = evaluateGates(ctx, q, p.Digest, repo.ID, stage, signed, true)
 		if err != nil {
 			return Event{}, err
 		}
@@ -440,13 +455,13 @@ func resolveTarget(ctx context.Context, q *db.Queries, p ChangeParams) (db.Repos
 // presence rule that lacks its evidence and every severity rule that failed,
 // so one attempt shows everything to fix. Any other failure, including an
 // unreadable stored rule or scan metadata, fails closed.
-func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, stage db.LifecycleStage, signed map[string]signatureOutcome, record bool) ([]uuid.UUID, error) {
+func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repoID uuid.UUID, stage db.LifecycleStage, signed map[string]signatureOutcome, record bool) ([]uuid.UUID, []GateOutcome, error) {
 	gates, err := q.ListGatesForStage(ctx, stage.ID)
 	if err != nil {
-		return nil, fmt.Errorf("loading gates for %s: %w", stage.Name, err)
+		return nil, nil, fmt.Errorf("loading gates for %s: %w", stage.Name, err)
 	}
 	if len(gates) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	rules := make([]GateRule, 0, len(gates))
 	for _, g := range gates {
@@ -454,7 +469,7 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repo
 		if err != nil {
 			// Rules are validated when written; a bad stored rule fails
 			// closed rather than letting a promotion through.
-			return nil, fmt.Errorf("stored gate %s on %s: %w", g.ID, stage.Name, err)
+			return nil, nil, fmt.Errorf("stored gate %s on %s: %w", g.ID, stage.Name, err)
 		}
 		rules = append(rules, rule)
 	}
@@ -471,14 +486,14 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repo
 		if rule.Scan != nil && !loaded {
 			scans, err = q.ListNewestSindriScans(ctx, digest.String())
 			if err != nil {
-				return nil, fmt.Errorf("loading scans of %s: %w", digest, err)
+				return nil, nil, fmt.Errorf("loading scans of %s: %w", digest, err)
 			}
 			loaded = true
 		}
 		if rule.Scan == nil && newest == nil {
 			rows, err := q.ListNewestEvidenceByType(ctx, db.ListNewestEvidenceByTypeParams{SubjectDigest: digest.String(), RepoID: pgtype.UUID{Bytes: repoID, Valid: true}})
 			if err != nil {
-				return nil, fmt.Errorf("loading evidence of %s: %w", digest, err)
+				return nil, nil, fmt.Errorf("loading evidence of %s: %w", digest, err)
 			}
 			newest = make(map[string]uuid.UUID, len(rows))
 			for _, r := range rows {
@@ -492,6 +507,7 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repo
 		seen       = make(map[uuid.UUID]struct{})
 		missing    []string
 		violations []GateViolation
+		outcomes   = make([]GateOutcome, 0, len(rules))
 	)
 	read := func(id uuid.UUID) {
 		if _, dup := seen[id]; !dup {
@@ -500,13 +516,15 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repo
 		}
 	}
 	for _, rule := range rules {
+		name := rule.String()
 		if rule.Signature != nil {
 			id, vs, err := recordSignature(ctx, q, digest, repoID, rule, signed, record)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			outcomes = append(outcomes, GateOutcome{Rule: name, Passed: len(vs) == 0, Violations: vs})
 			violations = append(violations, vs...)
-			if vs == nil && id != uuid.Nil {
+			if len(vs) == 0 && id != uuid.Nil {
 				read(id)
 			}
 			continue
@@ -514,22 +532,25 @@ func evaluateGates(ctx context.Context, q *db.Queries, digest model.Digest, repo
 		if rule.Scan == nil {
 			id, ok := newest[string(rule.Evidence)]
 			if !ok {
+				outcomes = append(outcomes, GateOutcome{Rule: name, Missing: string(rule.Evidence)})
 				missing = append(missing, string(rule.Evidence))
 				continue
 			}
+			outcomes = append(outcomes, GateOutcome{Rule: name, Passed: true})
 			read(id)
 			continue
 		}
 		vs, err := evaluateScanRule(rule, digest, scans, read)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		outcomes = append(outcomes, GateOutcome{Rule: name, Passed: len(vs) == 0, Violations: vs})
 		violations = append(violations, vs...)
 	}
 	if len(missing) > 0 || len(violations) > 0 {
-		return nil, &GateError{Stage: stage.Name, Missing: missing, Violations: violations}
+		return nil, outcomes, &GateError{Stage: stage.Name, Missing: missing, Violations: violations}
 	}
-	return ids, nil
+	return ids, outcomes, nil
 }
 
 // evaluateScanRule applies a severity ceiling to the newest Sindri scan of

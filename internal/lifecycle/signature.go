@@ -44,10 +44,14 @@ func (r *SignatureRule) policy() sigverify.Policy {
 // verifySignatures runs every signature rule of the stage against the subject's
 // referrers in the repository, outside any transaction. It returns nothing when
 // the stage, the repository, or its gates cannot be found: the transaction that
-// follows reports those. An error is a failure of Sindri's own and the
-// promotion fails closed on it; a signature that does not verify is an outcome
+// follows reports those. A signature that does not verify is an outcome
 // carrying a violation, keyed by the rule.
-func (s *Service) verifySignatures(ctx context.Context, p ChangeParams) (map[string]signatureOutcome, error) {
+//
+// A verifier failure (not a refusal) is an error when a promotion is being
+// attempted, so the promotion fails closed. When readOnly is set (the artifact
+// page's assessment) it is instead reported as a failing gate reason: an
+// object-store or verifier problem must not hide the whole artifact page.
+func (s *Service) verifySignatures(ctx context.Context, p ChangeParams, readOnly bool) (map[string]signatureOutcome, error) {
 	stage, err := s.q.GetStageByName(ctx, p.Stage)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -94,6 +98,8 @@ func (s *Service) verifySignatures(ctx context.Context, p ChangeParams) (map[str
 			out[ruleKey(rule)] = signatureOutcome{result: res, verified: true}
 		case errors.As(err, &refused):
 			out[ruleKey(rule)] = signatureOutcome{violation: GateViolation{Rule: name, Reason: strings.Join(refused.Reasons, "; ")}}
+		case readOnly:
+			out[ruleKey(rule)] = signatureOutcome{violation: GateViolation{Rule: name, Reason: "signature verification could not be completed on this server"}}
 		default:
 			return nil, fmt.Errorf("verifying signatures of %s for %s: %w", p.Digest, stage.Name, err)
 		}

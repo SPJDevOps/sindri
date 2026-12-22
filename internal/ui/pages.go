@@ -802,16 +802,19 @@ type artifactPage struct {
 	Provenance  []lifecycle.Provenance
 	StateRepos  []string
 	Stages      []stageRow
+	// StageRail lists the stages this repository allows in order, with this
+	// repository's state for the artifact.
+	StageRail []stageRailItem
 	// NextStage is the next stage this repository allows and the artifact is
-	// not approved at, with what blocks it. NextStageNote explains when there
-	// is no next stage.
+	// not approved at, with each gate's result. NextStageNote explains when
+	// there is no next stage.
 	NextStage     *nextStageView
 	NextStageNote string
-	// Timeline is the visible lifecycle ledger, newest first, capped at
-	// timelineLimit; TimelineTotal is how many visible events exist.
-	Timeline      []lifecycleEventView
-	TimelineTotal int
-	Evidence      []evidenceRow
+	// Timeline is one page of the subject's visible timeline, newest first;
+	// TimelineMore is the "load more" address when older entries exist.
+	Timeline     []lifecycleEventView
+	TimelineMore string
+	Evidence     []evidenceRow
 	// Referrers are the manifests that name this digest as their subject, in a
 	// hosted OCI repository. ShowReferrers draws the section; it is never
 	// evidence (ADR 32), so the two stay apart.
@@ -1172,6 +1175,19 @@ func (h *handler) identity(r *http.Request, data *artifactPage, repo model.Repos
 		data.Stages = append(data.Stages, row)
 	}
 
+	for _, stage := range stages {
+		if !repo.Lifecycle.AllowsStage(stage.Name) {
+			continue
+		}
+		item := stageRailItem{Name: stage.Name}
+		for _, st := range s.States {
+			if st.Repository == repo.Name && st.Stage == stage.Name {
+				item.State = string(st.Action)
+			}
+		}
+		data.StageRail = append(data.StageRail, item)
+	}
+
 	if next, ok := nextLifecycleStage(stages, repo, s.States); ok {
 		assessment := lifecycle.Assessment{Stage: next.Name}
 		if len(next.Gates) > 0 {
@@ -1197,11 +1213,17 @@ func (h *handler) identity(r *http.Request, data *artifactPage, repo model.Repos
 		}
 	}
 
-	events, err := h.opts.Lifecycle.Events(ctx, s.Digest)
+	visibleNames := make([]string, 0, len(visible))
+	for name, ok := range visible {
+		if ok {
+			visibleNames = append(visibleNames, name)
+		}
+	}
+	slices.Sort(visibleNames)
+	data.Timeline, data.TimelineMore, err = h.loadTimeline(ctx, repo.Name, s.Digest, r.URL.Query().Get("image"), visibleNames, nil)
 	if err != nil {
 		return err
 	}
-	data.Timeline, data.TimelineTotal = lifecycleTimeline(events, visible, timelineLimit)
 
 	// Metadata only: evidence documents are read through the API, which
 	// authorizes them per subject, never served by the UI.
@@ -1455,22 +1477,33 @@ func (h *handler) commands(r *http.Request, data *artifactPage, repo model.Repos
 	if data.Upstream || !data.HasIdentity || repo.Type != model.RepoTypeHosted || auth.Authorize(principal(r), repo, auth.RoleWrite) != nil {
 		return
 	}
-	promote, revoke := stageChoices(data)
+	promote, revoke := stageChoices(data, repo)
 	data.Manage = ManageCommands(manageInput{
 		Base: in.Base, Repo: repo.Name, Digest: digest.String(),
 		PromoteTo: promote, RevokeFrom: revoke, Rescan: h.opts.ScanEnabled,
+		// A blocked next stage offers no promote command: the page must not
+		// print a call the gates are going to refuse.
+		NoPromote: data.NextStage == nil || data.NextStage.Blocked,
 	})
 	if data.Manage != nil {
 		data.TokenDocs = h.docsPage("quickstart.html")
 	}
 }
 
-// stageChoices picks the stage to show in the promote command, the first one
-// this repository has not approved, and in the revoke command, the first one it
-// has. Either falls back to the first stage, and to "" when there are none.
-func stageChoices(data *artifactPage) (promote, revoke string) {
+// stageChoices picks the stage to show in the promote command, the next one
+// this repository allows and has not approved, and in the revoke command, the
+// first allowed one it has. Either falls back to the first allowed stage, and
+// to "" when there are none.
+func stageChoices(data *artifactPage, repo model.Repository) (promote, revoke string) {
 	col := slices.Index(data.StateRepos, data.Repo)
+	first := ""
 	for _, st := range data.Stages {
+		if !repo.Lifecycle.AllowsStage(st.Name) {
+			continue
+		}
+		if first == "" {
+			first = st.Name
+		}
 		approved := col >= 0 && col < len(st.Cells) && st.Cells[col].Action == string(lifecycle.ActionApprove)
 		switch {
 		case approved && revoke == "":
@@ -1479,15 +1512,69 @@ func stageChoices(data *artifactPage) (promote, revoke string) {
 			promote = st.Name
 		}
 	}
-	if len(data.Stages) > 0 {
-		if promote == "" {
-			promote = data.Stages[0].Name
-		}
-		if revoke == "" {
-			revoke = data.Stages[0].Name
-		}
+	if data.NextStage != nil {
+		promote = data.NextStage.Name
+	}
+	if promote == "" {
+		promote = first
+	}
+	if revoke == "" {
+		revoke = first
 	}
 	return promote, revoke
+}
+
+// timelineRows answers htmx's "load more" for the artifact timeline. It
+// applies the same placement and repository-visibility checks as the artifact
+// page and renders only the rows fragment.
+func (h *handler) timelineRows(w http.ResponseWriter, r *http.Request, repo model.Repository) {
+	digest, err := model.ParseDigest(r.URL.Query().Get("digest"))
+	if err != nil || repo.Type != model.RepoTypeHosted {
+		h.notFound(w, r)
+		return
+	}
+	ctx := r.Context()
+	if err := h.opts.Registry.CheckPlacement(ctx, repo.Name, digest); err != nil {
+		h.registryError(w, r, err)
+		return
+	}
+	if _, err := h.opts.Lifecycle.GetSubject(ctx, digest); err != nil {
+		if errors.Is(err, lifecycle.ErrSubjectNotFound) {
+			h.notFound(w, r)
+			return
+		}
+		h.fail(w, r, err)
+		return
+	}
+	if r.Header.Get("HX-Request") != "true" {
+		// The target is always the relative artifact page /ui/r/<repo>/-/artifact
+		// for a placed digest, and image is query-encoded; there is no external
+		// destination an attacker can choose.
+		http.Redirect(w, r, artifactHref(repo.Name, r.URL.Query().Get("image"), digest), http.StatusFound) //nolint:gosec // G710: relative, validated repository and digest
+		return
+	}
+	all, err := h.opts.Registry.AllRepositories(ctx)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	visibleNames := make([]string, 0, len(all))
+	for _, other := range all {
+		if readable(r, other) {
+			visibleNames = append(visibleNames, other.Name)
+		}
+	}
+	slices.Sort(visibleNames)
+	var before *lifecycle.TimelineCursor
+	if c, ok := parseTimelineCursor(r.URL.Query().Get("before")); ok {
+		before = &c
+	}
+	rows, more, err := h.loadTimeline(ctx, repo.Name, digest, r.URL.Query().Get("image"), visibleNames, before)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	h.render(w, r, "artifact", "timeline-rows", http.StatusOK, timelineFragment{Timeline: rows, TimelineMore: more})
 }
 
 // isRepoGone reports a repository lookup that found nothing.
