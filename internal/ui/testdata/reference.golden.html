@@ -18,6 +18,12 @@
 <header class="site-header">
   <div class="container">
     <a class="wordmark" href="/ui/"><img class="mark" src="/ui/static/VERSION/favicon.svg" alt="" width="24" height="24">Sindri</a>
+    <form class="search" method="get" action="/ui/-/search" role="search" aria-label="Search"
+          hx-get="/ui/-/search" hx-target="#search-results" hx-swap="innerHTML" hx-sync="this:replace"
+          hx-trigger="input changed delay:200ms from:#search-q, change, search">
+      <input type="search" id="search-q" name="q" value="" maxlength="200" placeholder="Search" aria-label="Search" autocomplete="off" aria-controls="search-results">
+      <div class="search-results" id="search-results"></div>
+    </form>
     <nav class="nav" aria-label="Main">
       <a href="/ui/">Repositories</a>
       <a href="/ui/decisions">Decisions</a>
@@ -124,6 +130,29 @@
     <input type="search" name="q" value="" placeholder="Filter by name" aria-label="Filter by name" autocomplete="off">
     <select name="type" aria-label="Type"><option value="">All types</option><option value="hosted" selected>hosted</option></select>
     <button type="submit">Filter</button>
+  </form>
+</section>
+
+<section class="section">
+  <h2 class="section-title">Search</h2>
+  <p class="hint">The header box is 280px on a desktop and a full-width row on a small screen. It is a plain GET form to the search page; htmx swaps only the dropdown, which holds at most 8 rows across all groups. States: dropdown with results, dropdown with no results, and the full page (grouped Row lists, or the full Empty state naming the query). Typing debounces for 200ms; the server answers the dropdown within 150ms on the seeded data. Press <kbd>/</kbd> to focus the box, Down to enter the results, Up and Down to move, Enter to follow the focused row, and Esc to return to the box.</p>
+  <form class="search" method="get" action="/ui/-/search" role="search" aria-label="Search example"
+        hx-get="/ui/-/search" hx-target="#reference-search-results" hx-swap="innerHTML" hx-sync="this:replace"
+        hx-trigger="input changed delay:200ms from:#reference-search-q, change, search">
+    <input type="search" id="reference-search-q" name="q" value="web" maxlength="200" placeholder="Search" aria-label="Search example" autocomplete="off" aria-controls="reference-search-results">
+    <div class="search-results" id="reference-search-results">
+      <ul class="search-menu" aria-label="Search results example">
+        <li><a href="#reference"><span class="primary">web</span><span class="secondary">repository · team/app · oci</span></a></li>
+        <li><a href="#reference"><span class="primary">web:1.0</span><span class="secondary">tag · team/app · oci</span></a></li>
+        <li><a href="#reference"><span class="primary">demo</span><span class="secondary">package · py · pypi</span></a></li>
+      </ul>
+    </div>
+  </form>
+  <form class="search" method="get" action="/ui/-/search" role="search" aria-label="Empty search example">
+    <input type="search" id="reference-search-empty-q" name="q" value="nope" maxlength="200" placeholder="Search" aria-label="Empty search example" autocomplete="off" aria-controls="reference-search-empty-results">
+    <div class="search-results" id="reference-search-empty-results">
+      <p class="search-empty">No results for <strong class="mono">nope</strong>. Results are limited to repositories you may read.</p>
+    </div>
   </form>
 </section>
 
@@ -305,6 +334,7 @@
 <dialog class="keys" id="keys" aria-labelledby="keys-title">
   <h2 id="keys-title" class="section-title">Keyboard shortcuts</h2>
   <dl class="facts">
+    <dt><kbd>/</kbd></dt><dd>Focus search</dd>
     <dt><kbd>g</kbd> then <kbd>r</kbd></dt><dd>Go to repositories</dd>
     <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
     <dt><kbd>Esc</kbd></dt><dd>Close this list</dd>

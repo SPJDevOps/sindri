@@ -143,6 +143,8 @@ func TestTemplates_Golden(t *testing.T) {
 	base := chrome{Title: "t", Who: "user:alice", SignOut: true, Version: "0.0.0-test", DocsURL: "https://docs.example.test/sindri/"}
 	adminBase := base
 	adminBase.Admin = true
+	searchBase := base
+	searchBase.SearchQuery = "web"
 	team := withVocab(repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"})
 
 	const base0 = "https://sindri.example.test"
@@ -463,6 +465,16 @@ func TestTemplates_Golden(t *testing.T) {
 			}, More: "/ui/decisions?before=1584198566000000000.42"}},
 		"decisions-empty": {"decisions", decisionsPage{chrome: base, DocsAdmission: "https://docs.example.test/sindri/kubernetes-admission.html",
 			DecisionFilters: []stateFilter{{"all", "/ui/decisions", true}}, EnvFilters: []stateFilter{{"all", "/ui/decisions", true}}}},
+		"search": {"search", searchPage{chrome: searchBase, Query: "web", Groups: []searchGroup{
+			{ID: "repositories", Label: "Repositories", Rows: []searchRow{{Kind: "repository", Label: "team/app", Href: "/ui/r/team/app", Repository: "team/app", Protocol: "oci"}}},
+			{ID: "packages", Label: "Packages", Rows: []searchRow{{Kind: "package", Label: "web", Href: "/ui/r/team/app/-/package?name=web", Repository: "team/app", Protocol: "oci"}}},
+			{ID: "tags", Label: "Tags", Rows: []searchRow{{Kind: "tag", Label: "web:1.0", Href: "/ui/r/team/app/-/artifact?digest=" + digest + "&image=web&tag=1.0", Repository: "team/app", Protocol: "oci"}}},
+			{ID: "versions", Label: "Versions", Rows: []searchRow{{Kind: "version", Label: "demo 1.0", Href: "/ui/r/internal-py/-/package?name=demo", Repository: "internal-py", Protocol: "pypi"}}},
+			{ID: "artifacts", Label: "Artifacts", Rows: []searchRow{{Kind: "digest", Label: digest[:19], Href: "/ui/r/team/app/-/artifact?digest=" + digest, Repository: "team/app", Protocol: "oci"}}},
+			{ID: "references", Label: "References", Rows: []searchRow{{Kind: "reference", Label: "@acme/ui 1.1.0", Href: "/ui/r/internal-npm/-/package?name=%40acme%2Fui", Repository: "internal-npm", Protocol: "npm"}}},
+		}}},
+		"search-empty": {"search", searchPage{chrome: searchBase, Query: "zzz", Empty: true}},
+		"search-blank": {"search", searchPage{chrome: base}},
 	}
 
 	for name, tc := range cases {

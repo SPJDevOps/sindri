@@ -18,6 +18,12 @@
 <header class="site-header">
   <div class="container">
     <a class="wordmark" href="/ui/"><img class="mark" src="/ui/static/VERSION/favicon.svg" alt="" width="24" height="24">Sindri</a>
+    <form class="search" method="get" action="/ui/-/search" role="search" aria-label="Search"
+          hx-get="/ui/-/search" hx-target="#search-results" hx-swap="innerHTML" hx-sync="this:replace"
+          hx-trigger="input changed delay:200ms from:#search-q, change, search">
+      <input type="search" id="search-q" name="q" value="" maxlength="200" placeholder="Search" aria-label="Search" autocomplete="off" aria-controls="search-results">
+      <div class="search-results" id="search-results"></div>
+    </form>
     <nav class="nav" aria-label="Main">
       <a href="/ui/">Repositories</a>
       <a href="/ui/decisions">Decisions</a>
@@ -59,6 +65,7 @@
 <dialog class="keys" id="keys" aria-labelledby="keys-title">
   <h2 id="keys-title" class="section-title">Keyboard shortcuts</h2>
   <dl class="facts">
+    <dt><kbd>/</kbd></dt><dd>Focus search</dd>
     <dt><kbd>g</kbd> then <kbd>r</kbd></dt><dd>Go to repositories</dd>
     <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
     <dt><kbd>Esc</kbd></dt><dd>Close this list</dd>

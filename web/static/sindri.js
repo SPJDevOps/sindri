@@ -1,5 +1,4 @@
-// Progressive enhancement for the read-only UI. Every page works without it.
-// No eval, no inline handlers, no innerHTML: text goes in through textContent.
+// Progressive enhancement for the read-only UI; every page works without it.
 (() => {
   const root = document.documentElement;
   root.classList.add("js-enhanced");
@@ -50,9 +49,8 @@
   localTimes();
   document.addEventListener("htmx:afterSwap", localTimes);
 
-  // htmx swaps. "Load more" moves focus to the first new row and says how
-  // many arrived; a filter swap says its result line. The one live region
-  // is cleared first so that an identical message is announced again.
+  // htmx swaps: "Load more" focuses the first new row; a filter swap says its
+  // result line. The live region is cleared so an identical message repeats.
   const say = (msg) => {
     if (!live) return;
     live.textContent = "";
@@ -84,26 +82,28 @@
     }
   });
 
-  // Keyboard: g then r goes to the repositories, ? lists the keys.
+  const box = document.getElementById("search-q"), out = document.getElementById("search-results");
+  const hits = () => out ? [...out.querySelectorAll("a")] : [];
+
+  // Keyboard: "/" search, arrows in results, g r repositories, ? keys.
   const dialog = document.getElementById("keys");
   let armed = 0;
   document.addEventListener("keydown", (ev) => {
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    const el = ev.target;
-    if (el.closest && el.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
-    if (ev.key === "?" && dialog && dialog.showModal) {
-      if (dialog.open) dialog.close(); else dialog.showModal();
-    } else if (ev.key === "g") {
-      armed = Date.now();
-    } else if (ev.key === "r" && Date.now() - armed < 1000) {
-      location.href = "/ui/";
-    } else if (ev.key !== "Shift") {
-      armed = 0;
-    }
-    // "/" is reserved for search, which comes later.
+    const el = ev.target, list = hits();
+    if (el === box && ev.key === "ArrowDown" && list.length) { ev.preventDefault(); list[0].focus(); return; }
+    if (el.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
+    if (ev.key === "/" && box) { ev.preventDefault(); box.focus(); return; }
+    const at = list.indexOf(el), step = ev.key === "ArrowDown" ? 1 : ev.key === "ArrowUp" ? -1 : 0;
+    if (at >= 0 && step) { ev.preventDefault(); (list[at + step] || box).focus(); return; }
+    if (at >= 0 && ev.key === "Escape") box.focus();
+    else if (ev.key === "?" && dialog?.showModal) dialog.open ? dialog.close() : dialog.showModal();
+    else if (ev.key === "g") armed = Date.now();
+    else if (ev.key === "r" && Date.now() - armed < 1000) location.href = "/ui/";
+    else if (ev.key !== "Shift") armed = 0;
   });
 
-  // A session that ended mid-page: send the browser to sign in, then back here.
+  // A session that ended mid-page: sign in, then come back here.
   document.addEventListener("htmx:responseError", (ev) => {
     if (ev.detail.xhr && ev.detail.xhr.status === 401) {
       location.href = "/auth/login?next=" + encodeURIComponent(location.pathname + location.search);

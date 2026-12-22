@@ -83,6 +83,7 @@ Each is shown, in every state below, on the reference page.
 | Tabs | `.tabs` | default; hover; `aria-current` on the current link |
 | Filter bar | `.filters` `.filter` | link; `.active` (a span) |
 | Filter form | `.filter-form` | a GET form of a search box, selects, and a button; htmx swaps only the results below it |
+| Search | `.search` `.search-results` `.search-menu` `.search-empty` | the header's GET form and live dropdown: 280px wide on desktop, a full-width row below 720px, at most 8 rows across groups, and an empty state naming the query; the full results page reuses the Row list and Empty state, grouped by kind |
 | Group | `.group` `summary` | a native `<details open>` with the count in a `.pill`; open; closed |
 | List bar | `.list-bar` | the status line and the view switch (`.filters`) on one row |
 | Repository table | `table` `.num` `tr.upstream` | right-aligned numeric columns; a proxy row keeps the `--upstream` accent |
@@ -105,9 +106,13 @@ block. A later ticket moves it onto `.cmd`.
 
 ## Header, footer, and mark
 
-The header is one 48px row (`--space-12`): the mark and wordmark on the left; Repositories,
-System (administrators only), the signed-in name as plain text, and Sign out on the
-right. It lists only pages that exist. Below 720px the links give way to a native
+The header is one 48px row (`--space-12`): the mark and wordmark on the left; the search
+box (280px on a desktop, a full-width row below 720px), Repositories, System
+(administrators only), the signed-in name as plain text, and Sign out on the right. Search
+is a plain GET form to `/ui/-/search`, so Enter submits without a script; htmx swaps only
+its dropdown, which shows at most 8 results after a 200ms typing debounce. The search
+results page groups matches by kind and every row names its repository and protocol.
+It lists only pages that exist. Below 720px the links give way to a native
 `<details class="menu">` holding the same links, which needs no script. Both are always
 in the markup, and the stylesheet shows one. The first focusable element is the
 skip-to-content link, which targets `<main id="main">`.
@@ -210,6 +215,11 @@ Behaviour that `sindri.js` adds, with no inline handlers:
   "<what> copied".
 - The result line is a plain `.hint`, not a `role="status"` of its own, so the swap is
   announced once.
+- `/` focuses the header search box from anywhere unless a field has focus. Inside a
+  dropdown, Down from the box enters the first result, Up and Down move between results
+  (arrowing past the ends returns to the box), Enter follows the focused link, and Esc
+  returns to the box. The input carries `aria-controls` naming the results container, and
+  the empty state is visible text that names what was searched.
 
 Styles: `prefers-reduced-motion: reduce` switches transitions, animations and smooth
 scrolling off. `forced-colors: active` draws the size bar, the status dots and the current

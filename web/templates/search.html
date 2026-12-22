@@ -1,0 +1,29 @@
+{{define "content"}}
+<h1 class="page-title">Search</h1>
+<p class="lead">Repositories, packages, tags, versions, and digests you may read.</p>
+{{if not .Query}}
+<p class="hint">Type in the search box; press <kbd>/</kbd> from anywhere to focus it. Paste a digest, an OCI reference, or a PyPI or npm requirement to go straight to it.</p>
+{{else if .Empty}}
+<div class="empty-state">
+  <p>No results for <strong class="mono">{{.Query}}</strong>.</p>
+  <p class="hint">Results are limited to the repositories you may read.</p>
+</div>
+{{else}}
+{{range .Groups}}
+<section class="section" aria-labelledby="search-{{.ID}}">
+  <h2 class="section-title" id="search-{{.ID}}">{{.Label}}</h2>
+  <ul class="rows">
+    {{range .Rows}}<li class="row"><span class="primary"><a href="{{.Href}}">{{.Label}}</a></span><span class="secondary">{{.Repository}} · {{.Protocol}}</span></li>{{end}}
+  </ul>
+</section>
+{{end}}
+{{end}}
+{{end}}
+
+{{define "search-dropdown"}}{{if .Query}}{{if .Dropdown}}
+<ul class="search-menu" aria-label="Search results">
+  {{range .Dropdown}}<li><a href="{{.Href}}"><span class="primary">{{.Label}}</span><span class="secondary">{{.Kind}} · {{.Repository}} · {{.Protocol}}</span></a></li>{{end}}
+</ul>
+{{else}}
+<p class="search-empty">No results for <strong class="mono">{{.Query}}</strong>. Results are limited to repositories you may read.</p>
+{{end}}{{end}}{{end}}
