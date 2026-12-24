@@ -16,6 +16,20 @@ restart is safe.
 The blob store needs nothing. Blobs are content-addressed bytes whose layout
 does not change between releases.
 
+## Global search uses the pg_trgm extension
+
+Migration 00033 (`internal/db/migrations/00033_search_indexes.sql`) creates the
+`pg_trgm` Postgres extension and four concurrent GIN indexes with
+`gin_trgm_ops` so the global-search handler can match package names, tags and
+versions by prefix and substring with ILIKE. `pg_trgm` is Sindri's first
+Postgres extension, so it needs to exist before the migration runs:
+
+- Grant `CREATE` on the database to the Sindri database user, or
+- Create the extension ahead of time: `CREATE EXTENSION IF NOT EXISTS pg_trgm;`
+
+The migration itself uses `CREATE EXTENSION IF NOT EXISTS pg_trgm;`, so
+pre-creating it is safe and the migration will skip it.
+
 ## Chunked pushes during the v1.11 to v1.12 upgrade
 
 v1.12 keeps chunked upload sessions in Postgres, so replicas can share them
