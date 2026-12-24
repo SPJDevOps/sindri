@@ -882,6 +882,140 @@ func (q *Queries) ListSubjectOwners(ctx context.Context, digest string) ([]strin
 	return items, nil
 }
 
+const listSubjectTimeline = `-- name: ListSubjectTimeline :many
+WITH entries AS (
+    SELECT
+        e.at,
+        e.action::text AS kind,
+        CASE e.action WHEN 'approve' THEN 4 ELSE 5 END AS sort_rank,
+        lpad(e.id::text, 20, '0') AS sort_id,
+        r.name::text AS repo_name,
+        s.name::text AS stage_name,
+        e.actor::text AS actor,
+        e.reason::text AS reason,
+        ''::text AS evidence_type,
+        ''::text AS media_type,
+        NULL::jsonb AS metadata
+    FROM lifecycle_events e
+    JOIN repositories r ON r.id = e.repo_id
+    JOIN lifecycle_stages s ON s.id = e.stage_id
+    WHERE e.subject_digest = $5::text
+      AND r.name = ANY($6::text[])
+    UNION ALL
+    SELECT
+        ev.created_at AS at,
+        CASE WHEN ev.type = 'scan' AND ev.metadata->>'producer' = 'sindri' THEN 'scan' ELSE 'evidence' END AS kind,
+        CASE WHEN ev.type = 'scan' AND ev.metadata->>'producer' = 'sindri' THEN 3 ELSE 2 END AS sort_rank,
+        lpad(ev.id::text, 20, '0') AS sort_id,
+        COALESCE(er.name, '')::text AS repo_name,
+        ''::text AS stage_name,
+        ev.created_by::text AS actor,
+        ''::text AS reason,
+        ev.type::text AS evidence_type,
+        ev.media_type::text AS media_type,
+        ev.metadata
+    FROM evidence ev
+    LEFT JOIN repositories er ON er.id = ev.repo_id
+    WHERE ev.subject_digest = $5::text
+      AND (ev.repo_id IS NULL OR er.name = ANY($6::text[]))
+    UNION ALL
+    SELECT
+        sub.created_at AS at,
+        'published'::text AS kind,
+        1 AS sort_rank,
+        '0'::text AS sort_id,
+        ''::text AS repo_name,
+        ''::text AS stage_name,
+        ''::text AS actor,
+        ''::text AS reason,
+        sub.kind::text AS evidence_type,
+        ''::text AS media_type,
+        NULL::jsonb AS metadata
+    FROM subjects sub
+    WHERE sub.digest = $5::text
+)
+SELECT at, kind, sort_rank, sort_id, repo_name, stage_name, actor, reason, evidence_type, media_type, metadata
+FROM entries
+WHERE (
+    $1::timestamptz IS NULL
+    OR (at, sort_rank, sort_id) < (
+        $1::timestamptz,
+        $2::int,
+        $3::text
+    )
+)
+ORDER BY at DESC, sort_rank DESC, sort_id DESC
+LIMIT $4
+`
+
+type ListSubjectTimelineParams struct {
+	BeforeAt   pgtype.Timestamptz `json:"before_at"`
+	BeforeRank pgtype.Int4        `json:"before_rank"`
+	BeforeID   pgtype.Text        `json:"before_id"`
+	PageLimit  int32              `json:"page_limit"`
+	Digest     string             `json:"digest"`
+	Repos      []string           `json:"repos"`
+}
+
+type ListSubjectTimelineRow struct {
+	At           time.Time `json:"at"`
+	Kind         string    `json:"kind"`
+	SortRank     int32     `json:"sort_rank"`
+	SortID       string    `json:"sort_id"`
+	RepoName     string    `json:"repo_name"`
+	StageName    string    `json:"stage_name"`
+	Actor        string    `json:"actor"`
+	Reason       string    `json:"reason"`
+	EvidenceType string    `json:"evidence_type"`
+	MediaType    string    `json:"media_type"`
+	Metadata     []byte    `json:"metadata"`
+}
+
+// The artifact page's read-only timeline: the ledger, attached evidence, Sindri
+// scans, and the first publish merged newest first with one cursor order
+// (at DESC, sort_rank DESC, sort_id DESC). Only repositories named in repos
+// contribute ledger events or repository-scoped evidence; subject-wide
+// evidence is visible with the subject. The ranks are fixed so the cursor is
+// stable across pages (published 1, evidence 2, scan 3, approve 4, revoke 5).
+func (q *Queries) ListSubjectTimeline(ctx context.Context, arg ListSubjectTimelineParams) ([]ListSubjectTimelineRow, error) {
+	rows, err := q.db.Query(ctx, listSubjectTimeline,
+		arg.BeforeAt,
+		arg.BeforeRank,
+		arg.BeforeID,
+		arg.PageLimit,
+		arg.Digest,
+		arg.Repos,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSubjectTimelineRow{}
+	for rows.Next() {
+		var i ListSubjectTimelineRow
+		if err := rows.Scan(
+			&i.At,
+			&i.Kind,
+			&i.SortRank,
+			&i.SortID,
+			&i.RepoName,
+			&i.StageName,
+			&i.Actor,
+			&i.Reason,
+			&i.EvidenceType,
+			&i.MediaType,
+			&i.Metadata,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const recordProvenance = `-- name: RecordProvenance :exec
 INSERT INTO provenance (digest, source_type, source_ref, build_ref)
 VALUES ($1, $2, $3, $4)

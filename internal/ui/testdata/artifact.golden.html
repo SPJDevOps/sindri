@@ -93,6 +93,13 @@
 <section class="section" id="lifecycle">
   <h2 class="section-title">Lifecycle</h2>
   
+  <ol class="stage-rail" aria-label="Stages in order">
+  <li><span class="mono">dev</span> <span class="pill approve">approved</span></li>
+  <li><span class="mono">prod</span> <span class="pill none">not yet</span></li>
+  
+  </ol>
+  
+  
   <div class="table-wrap" tabindex="0" role="region" aria-label="Lifecycle state of this artifact per environment and repository">
   <table><caption class="sr-only">Lifecycle state of this artifact per environment and repository</caption>
     <thead><tr><th scope="col">Environment</th><th scope="col" class="mono">team/app</th></tr></thead>
@@ -105,6 +112,34 @@
     </tbody>
   </table>
   </div>
+  
+  
+  <h3 class="sub-title">Next stage</h3>
+  
+    
+    <div class="callout fail"><strong>Blocked for prod: CVE-2026-0001 is CRITICAL and the ceiling is high</strong></div>
+    
+    
+    <div class="rows gate-results">
+    
+    <div class="row"><span class="primary"><span class="pill fail">fail</span> <span class="mono">signature(alice@example.com via https://issuer.example)</span> &mdash; no matching signature</span></div>
+    
+    <div class="row"><span class="primary"><span class="pill fail">fail</span> <span class="mono">scan.max_severity=high</span> &mdash; linux/amd64: findings above the ceiling: CVE-2026-0001 CRITICAL</span></div>
+    
+    <div class="row"><span class="primary"><span class="pill">pass</span> <span class="mono">sbom</span></span></div>
+    
+    </div>
+    
+  
+  
+  <h3 class="sub-title">Timeline</h3>
+  
+  <div class="rows" id="timeline">
+  
+    <div class="row"><span class="primary"><span class="pill approve">approved</span> <span class="mono">dev</span> in <a class="mono" href="/ui/r/team/app">team/app</a> by <span class="mono">user:alice</span> &mdash; first release</span><span class="secondary"><time datetime="2020-03-14T15:09:26Z" title="2020-03-14T15:09:26Z">14 Mar 2020</time></span></div>
+<div class="more"><button type="button" data-more="timeline" hx-get="/ui/r/team/app/-/timeline?before=1.4.1&amp;digest=sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904cafebabedeadbeefcafebabe" hx-target="closest .more" hx-swap="outerHTML">Load more</button></div>
+  </div>
+  
   
   <h3 class="sub-title">Manage</h3>
   <p class="hint">The page is read-only. These calls change state through the management API with your own token; <a href="https://docs.example.test/sindri/quickstart.html" rel="noreferrer noopener">how tokens work</a>.</p>

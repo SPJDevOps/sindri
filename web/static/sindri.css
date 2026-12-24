@@ -263,11 +263,11 @@ main { flex: 1; padding: var(--space-10) 0 var(--space-16); }
   color: var(--c, var(--text-muted));
   white-space: nowrap;
 }
-.pill:is(.approve, .revoke, .upstream, .new, .sev-none, .sev-critical, .sev-high, .sev-medium, .sev-low) {
+.pill:is(.approve, .revoke, .fail, .upstream, .new, .sev-none, .sev-critical, .sev-high, .sev-medium, .sev-low) {
   --b: color-mix(in srgb, var(--c) 45%, transparent);
 }
 .pill.approve, .pill.sev-none { --c: var(--approved); }
-.pill.revoke { --c: var(--revoked); }
+.pill.revoke, .pill.fail { --c: var(--revoked); }
 .pill.upstream { --c: var(--upstream); }
 .pill.new { --c: var(--new); }
 .pill.none { --c: var(--text-faint); border-style: dashed; }
@@ -395,7 +395,7 @@ th[aria-sort] .sort { color: var(--text); }
   color: var(--text-muted);
 }
 .callout.upstream { border-left-color: var(--upstream); }
-.callout.revoke { border-left-color: var(--revoked); }
+.callout.revoke, .callout.fail { border-left-color: var(--revoked); }
 .callout strong { color: var(--text); font-weight: 500; }
 
 /* Tabs: plain links in a nav, aria-current marks the one you are on. */
@@ -581,6 +581,10 @@ td .pills { margin-top: 0; }
  * attribute in tenths, so the page needs no inline style (ADR 21). */
 .page-title .sub { margin-left: var(--space-2); font-size: var(--text-base); font-weight: 400; letter-spacing: 0; color: var(--text-faint); }
 .sub-title { margin: var(--space-6) 0 var(--space-2); font-size: var(--text-base); font-weight: 600; }
+.stage-rail { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin: var(--space-3) 0; padding: 0; list-style: none; }
+.stage-rail li { display: inline-flex; align-items: center; gap: 6px; }
+.stage-rail li + li::before { content: "\2192"; color: var(--text-faint); }
+.gate-results { margin-top: var(--space-3); }
 .name { display: inline-block; }
 .name + .name { margin-left: var(--space-3); }
 main [id] { scroll-margin-top: var(--space-16); }

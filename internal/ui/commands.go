@@ -185,6 +185,9 @@ type manageInput struct {
 	RevokeFrom string // a stage the artifact is approved in
 	// Rescan includes the re-scan command, which exists only with scanning on.
 	Rescan bool
+	// NoPromote omits the promote command, for an artifact whose next stage
+	// is blocked or already approved.
+	NoPromote bool
 }
 
 // ManageCommands are the management API calls for a hosted artifact:
@@ -215,10 +218,11 @@ func ManageCommands(in manageInput) []cmdStep {
 		}{in.Repo, stage, "from the web interface"})
 		return string(b)
 	}
-	steps := []cmdStep{
-		{Caption: "Promote into a stage, which runs its gates", Text: call("promote", change(in.PromoteTo))},
-		{Caption: "Revoke an approval", Text: call("revoke", change(in.RevokeFrom))},
+	steps := make([]cmdStep, 0, 3)
+	if !in.NoPromote {
+		steps = append(steps, cmdStep{Caption: "Promote into a stage, which runs its gates", Text: call("promote", change(in.PromoteTo))})
 	}
+	steps = append(steps, cmdStep{Caption: "Revoke an approval", Text: call("revoke", change(in.RevokeFrom))})
 	if in.Rescan {
 		steps = append(steps, cmdStep{Caption: "Scan again with the current vulnerability database", Text: call("scan", "")})
 	}

@@ -201,6 +201,10 @@ func TestManageCommands_CarryTheDigestStageAndBearerHeader(t *testing.T) {
 			curl("http://localhost:8080", "promote", body("demo/app", "STAGE")),
 			curl("http://localhost:8080", "revoke", body("demo/app", "STAGE")),
 		}},
+		{"NoPromoteOmitsThePromoteCommand", manageInput{Base: "http://localhost:8080", Repo: "demo/app", Digest: testDigest, PromoteTo: "prod", RevokeFrom: "dev", Rescan: true, NoPromote: true}, []string{
+			curl("http://localhost:8080", "revoke", body("demo/app", "dev")),
+			curl("http://localhost:8080", "scan", ""),
+		}},
 		{"NoDigestYieldsNothing", manageInput{Base: "http://localhost:8080", Repo: "demo/app"}, nil},
 	}
 	for _, tc := range tests {

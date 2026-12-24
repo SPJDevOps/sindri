@@ -227,3 +227,74 @@ JOIN (VALUES ('CRITICAL'), ('HIGH'), ('MEDIUM'), ('LOW'), ('UNKNOWN')) AS sev(se
   ON coalesce((n.metadata->'severity_counts'->>sev.severity)::int, 0) > 0
 GROUP BY sev.severity
 ORDER BY sev.severity;
+
+-- name: ListSubjectTimeline :many
+-- The artifact page's read-only timeline: the ledger, attached evidence, Sindri
+-- scans, and the first publish merged newest first with one cursor order
+-- (at DESC, sort_rank DESC, sort_id DESC). Only repositories named in repos
+-- contribute ledger events or repository-scoped evidence; subject-wide
+-- evidence is visible with the subject. The ranks are fixed so the cursor is
+-- stable across pages (published 1, evidence 2, scan 3, approve 4, revoke 5).
+WITH entries AS (
+    SELECT
+        e.at,
+        e.action::text AS kind,
+        CASE e.action WHEN 'approve' THEN 4 ELSE 5 END AS sort_rank,
+        lpad(e.id::text, 20, '0') AS sort_id,
+        r.name::text AS repo_name,
+        s.name::text AS stage_name,
+        e.actor::text AS actor,
+        e.reason::text AS reason,
+        ''::text AS evidence_type,
+        ''::text AS media_type,
+        NULL::jsonb AS metadata
+    FROM lifecycle_events e
+    JOIN repositories r ON r.id = e.repo_id
+    JOIN lifecycle_stages s ON s.id = e.stage_id
+    WHERE e.subject_digest = sqlc.arg('digest')::text
+      AND r.name = ANY(sqlc.arg('repos')::text[])
+    UNION ALL
+    SELECT
+        ev.created_at AS at,
+        CASE WHEN ev.type = 'scan' AND ev.metadata->>'producer' = 'sindri' THEN 'scan' ELSE 'evidence' END AS kind,
+        CASE WHEN ev.type = 'scan' AND ev.metadata->>'producer' = 'sindri' THEN 3 ELSE 2 END AS sort_rank,
+        lpad(ev.id::text, 20, '0') AS sort_id,
+        COALESCE(er.name, '')::text AS repo_name,
+        ''::text AS stage_name,
+        ev.created_by::text AS actor,
+        ''::text AS reason,
+        ev.type::text AS evidence_type,
+        ev.media_type::text AS media_type,
+        ev.metadata
+    FROM evidence ev
+    LEFT JOIN repositories er ON er.id = ev.repo_id
+    WHERE ev.subject_digest = sqlc.arg('digest')::text
+      AND (ev.repo_id IS NULL OR er.name = ANY(sqlc.arg('repos')::text[]))
+    UNION ALL
+    SELECT
+        sub.created_at AS at,
+        'published'::text AS kind,
+        1 AS sort_rank,
+        '0'::text AS sort_id,
+        ''::text AS repo_name,
+        ''::text AS stage_name,
+        ''::text AS actor,
+        ''::text AS reason,
+        sub.kind::text AS evidence_type,
+        ''::text AS media_type,
+        NULL::jsonb AS metadata
+    FROM subjects sub
+    WHERE sub.digest = sqlc.arg('digest')::text
+)
+SELECT at, kind, sort_rank, sort_id, repo_name, stage_name, actor, reason, evidence_type, media_type, metadata
+FROM entries
+WHERE (
+    sqlc.narg('before_at')::timestamptz IS NULL
+    OR (at, sort_rank, sort_id) < (
+        sqlc.narg('before_at')::timestamptz,
+        sqlc.narg('before_rank')::int,
+        sqlc.narg('before_id')::text
+    )
+)
+ORDER BY at DESC, sort_rank DESC, sort_id DESC
+LIMIT sqlc.arg('page_limit');

@@ -81,9 +81,9 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"oci package of 2,000 tags, a later page", "admin", pkg(info.HostedOCI, info.HugeTagImage) + "&cursor=v1.1000", 6, nil, 0},
 		{"pypi package", "admin", pkg(info.PyPIRepo, info.PyPIPackage), 6, nil, 0},
 		{"npm package", "admin", pkg(info.NPMRepo, info.NPMPackage), 8, nil, 0},
-		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 27, nil, 0},
-		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20, nil, 0},
-		{"npm artifact", "admin", artifact(info.NPMRepo, info.NPMPackage, info.NPMDigest), 21, nil, 0},
+		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29, nil, 0},
+		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 22, nil, 0},
+		{"npm artifact", "admin", artifact(info.NPMRepo, info.NPMPackage, info.NPMDigest), 22, nil, 0},
 		// A caller who is not an administrator goes through the readability
 		// filters, which an administrator skips: alice reads every seeded
 		// repository but the restricted ones, and seeder may also write.
@@ -94,9 +94,9 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		{"virtual repository, filtered", "alice", "/ui/r/" + info.VirtualOCI, 4, nil, 0},
 		{"oci package, filtered", "alice", pkg(info.HostedOCI, info.OCIImage), 6, nil, 0},
 		{"oci package of 2,000 tags, as alice", "alice", pkg(info.HostedOCI, info.HugeTagImage), 6, nil, 0},
-		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 27, nil, 0},
-		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 27, nil, 0},
-		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 20, nil, 0},
+		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29, nil, 0},
+		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29, nil, 0},
+		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 22, nil, 0},
 		{"decisions", "admin", "/ui/decisions", 4, nil, 0},
 		{"decisions, as a reader", "alice", "/ui/decisions", 6, nil, 0},
 		{"system", "admin", "/ui/system", 3, nil, 0},
