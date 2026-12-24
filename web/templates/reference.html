@@ -88,6 +88,29 @@
 </section>
 
 <section class="section">
+  <h2 class="section-title">Search</h2>
+  <p class="hint">The header box is 280px on a desktop and a full-width row on a small screen. It is a plain GET form to the search page; htmx swaps only the dropdown, which holds at most 8 rows across all groups. States: dropdown with results, dropdown with no results, and the full page (grouped Row lists, or the full Empty state naming the query). Typing debounces for 200ms; the server answers the dropdown within 150ms on the seeded data. Press <kbd>/</kbd> to focus the box, Down to enter the results, Up and Down to move, Enter to follow the focused row, and Esc to return to the box.</p>
+  <form class="search" method="get" action="/ui/-/search" role="search" aria-label="Search example"
+        hx-get="/ui/-/search" hx-target="#reference-search-results" hx-swap="innerHTML" hx-sync="this:replace"
+        hx-trigger="input changed delay:200ms from:#reference-search-q, change, search">
+    <input type="search" id="reference-search-q" name="q" value="web" maxlength="200" placeholder="Search" aria-label="Search example" autocomplete="off" aria-controls="reference-search-results">
+    <div class="search-results" id="reference-search-results">
+      <ul class="search-menu" aria-label="Search results example">
+        <li><a href="#reference"><span class="primary">web</span><span class="secondary">repository · team/app · oci</span></a></li>
+        <li><a href="#reference"><span class="primary">web:1.0</span><span class="secondary">tag · team/app · oci</span></a></li>
+        <li><a href="#reference"><span class="primary">demo</span><span class="secondary">package · py · pypi</span></a></li>
+      </ul>
+    </div>
+  </form>
+  <form class="search" method="get" action="/ui/-/search" role="search" aria-label="Empty search example">
+    <input type="search" id="reference-search-empty-q" name="q" value="nope" maxlength="200" placeholder="Search" aria-label="Empty search example" autocomplete="off" aria-controls="reference-search-empty-results">
+    <div class="search-results" id="reference-search-empty-results">
+      <p class="search-empty">No results for <strong class="mono">nope</strong>. Results are limited to repositories you may read.</p>
+    </div>
+  </form>
+</section>
+
+<section class="section">
   <h2 class="section-title">Group</h2>
   <p class="hint">A collapsible namespace of a list: a native details element, open by default, with the count in a pill. States: open, closed.</p>
   <details class="group" open><summary><span class="mono">team</span> <span class="pill">2</span></summary>

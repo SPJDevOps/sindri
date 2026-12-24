@@ -204,7 +204,7 @@ func TestDecisions_MalformedFiltersFallBackSafely(t *testing.T) {
 	}
 }
 
-var moreHref = regexp.MustCompile(`hx-get="([^"]+)"`)
+var moreHref = regexp.MustCompile(`data-more="[^"]+" hx-get="([^"]+)"`)
 
 func TestDecisions_LoadMoreContinuesAfterTheLastRun(t *testing.T) {
 	e := newEnv(t)

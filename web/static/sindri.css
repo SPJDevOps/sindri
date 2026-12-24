@@ -176,6 +176,28 @@ main { flex: 1; padding: var(--space-10) 0 var(--space-16); }
   cursor: pointer;
 }
 .signout:hover { color: var(--text); }
+.search { position: relative; width: 280px; flex: none; }
+.search input[type="search"] {
+  width: 100%;
+  min-height: var(--row-h-dense);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  padding: 0 var(--space-3);
+}
+.search-results { position: absolute; z-index: 6; top: 100%; left: 0; right: 0; margin-top: 2px; }
+.search-results:empty { display: none; }
+.search-menu, .search-empty { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.search-menu { max-height: 70vh; overflow-y: auto; }
+.search-menu a { display: flex; flex-direction: column; padding: var(--space-2) var(--space-3); min-height: var(--row-h); border-top: 1px solid var(--border); color: var(--text); }
+.search-menu li:first-child a { border-top: 0; }
+.search-menu a:hover, .search-menu a:focus-visible { background: var(--surface-2); text-decoration: none; }
+.search-menu .primary { min-width: 0; overflow-wrap: anywhere; }
+.search-menu .secondary { color: var(--text-faint); font-size: var(--text-xs); }
+.search-empty { padding: var(--space-2) var(--space-3); color: var(--text-muted); font-size: var(--text-sm); }
 
 /* Narrow header: the wordmark and a native menu, which needs no script. */
 .menu { display: none; }
@@ -185,6 +207,8 @@ main { flex: 1; padding: var(--space-10) 0 var(--space-16); }
 .menu-panel { position: absolute; z-index: 5; top: 100%; right: var(--gutter); display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); min-width: 12rem; max-width: calc(100vw - 2 * var(--gutter)); padding: var(--space-4); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .menu-panel a, .menu-panel .signout { color: var(--text-muted); }
 @media (max-width: 719px) {
+  .site-header .container { flex-wrap: wrap; height: auto; padding-top: var(--space-2); padding-bottom: var(--space-2); }
+  .search { order: 3; width: 100%; flex: 1 0 100%; }
   .nav { display: none; }
   .menu { display: block; }
 }

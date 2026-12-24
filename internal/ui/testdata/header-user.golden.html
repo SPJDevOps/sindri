@@ -1,6 +1,12 @@
 <header class="site-header">
   <div class="container">
     <a class="wordmark" href="/ui/"><img class="mark" src="/ui/static/VERSION/favicon.svg" alt="" width="24" height="24">Sindri</a>
+    <form class="search" method="get" action="/ui/-/search" role="search" aria-label="Search"
+          hx-get="/ui/-/search" hx-target="#search-results" hx-swap="innerHTML" hx-sync="this:replace"
+          hx-trigger="input changed delay:200ms from:#search-q, change, search">
+      <input type="search" id="search-q" name="q" value="" maxlength="200" placeholder="Search" aria-label="Search" autocomplete="off" aria-controls="search-results">
+      <div class="search-results" id="search-results"></div>
+    </form>
     <nav class="nav" aria-label="Main">
       <a href="/ui/">Repositories</a>
       <a href="/ui/decisions">Decisions</a>

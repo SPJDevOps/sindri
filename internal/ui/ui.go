@@ -126,6 +126,7 @@ func newHandler(opts Options) (*handler, error) {
 	r.Get("/", h.repositories)
 	r.Get("/r/*", h.repository)
 	r.Get("/decisions", h.decisions)
+	r.Get("/-/search", h.search)
 	r.Get("/system", h.system)
 	r.Get("/system/notifications", h.notificationLog)
 	r.Get("/static/{version}/*", h.asset)
@@ -138,7 +139,7 @@ func newHandler(opts Options) (*handler, error) {
 	return h, nil
 }
 
-var pageFiles = []string{"repos", "repo", "package", "artifact", "system", "deliveries", "decisions", "notfound", "error"}
+var pageFiles = []string{"repos", "repo", "package", "artifact", "system", "deliveries", "decisions", "search", "notfound", "error"}
 
 func parsePages() (map[string]*template.Template, error) {
 	pages := make(map[string]*template.Template, len(pageFiles))
@@ -228,6 +229,8 @@ type chrome struct {
 	Crumbs  []crumb
 	// Admin shows the System link.
 	Admin bool
+	// SearchQuery is the text the header search box holds.
+	SearchQuery string
 	// NavRepos and NavSystem are the aria-current value of that header
 	// link: "page" on the page itself, "true" below it, empty elsewhere.
 	NavRepos     string

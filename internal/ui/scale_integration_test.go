@@ -41,6 +41,10 @@ type scalePage struct {
 	// maxQueries is the ceiling on queries for one request. It is a constant:
 	// a page may query more than once, but never once per row it lists.
 	maxQueries int64
+	// hdr is extra request headers, and budget overrides the page budget when
+	// positive (the live search dropdown has a tighter target).
+	hdr    []string
+	budget time.Duration
 }
 
 func scalePages(info testsupport.SeedInfo) []scalePage {
@@ -54,46 +58,56 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		}
 		return "/ui/r/" + repo + "/-/artifact?" + q.Encode()
 	}
+	search := func(q string) string {
+		return "/ui/-/search?" + url.Values{"q": {q}}.Encode()
+	}
 	return []scalePage{
-		{"repositories", "admin", "/ui/", 6},
-		{"repositories, filtered by text and type", "admin", "/ui/?q=oci-00&type=hosted", 6},
-		{"repositories, a later page", "admin", "/ui/?page=3", 6},
-		{"repositories, table view", "admin", "/ui/?view=table", 6},
-		{"repositories, tiles of the first page", "admin", "/ui/?view=tiles", 6},
-		{"hosted repository", "admin", "/ui/r/" + info.HostedOCI, 8},
-		{"hosted repository, filtered and sorted", "admin", "/ui/r/" + info.HostedOCI + "?q=pkg-00&sort=published", 8},
-		{"hosted repository, a later page", "admin", "/ui/r/" + info.HostedOCI + "?page=3", 8},
-		{"repository of 50 images of 200 tags", "admin", "/ui/r/" + info.ManyImagesRepo, 8},
-		{"repository of 50 images of 200 tags, as alice", "alice", "/ui/r/" + info.ManyImagesRepo, 8},
-		{"hosted pypi repository", "admin", "/ui/r/" + info.PyPIRepo, 8},
-		{"hosted npm repository", "admin", "/ui/r/" + info.NPMRepo, 9},
-		{"proxy repository", "admin", "/ui/r/" + info.ProxyOCI, 7},
-		{"virtual repository", "admin", "/ui/r/" + info.VirtualOCI, 4},
-		{"oci package", "admin", pkg(info.HostedOCI, info.OCIImage), 6},
-		{"oci package of 2,000 tags", "admin", pkg(info.HostedOCI, info.HugeTagImage), 6},
-		{"oci package of 2,000 tags, a later page", "admin", pkg(info.HostedOCI, info.HugeTagImage) + "&cursor=v1.1000", 6},
-		{"pypi package", "admin", pkg(info.PyPIRepo, info.PyPIPackage), 6},
-		{"npm package", "admin", pkg(info.NPMRepo, info.NPMPackage), 8},
-		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29},
-		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 22},
-		{"npm artifact", "admin", artifact(info.NPMRepo, info.NPMPackage, info.NPMDigest), 22},
+		{"repositories", "admin", "/ui/", 6, nil, 0},
+		{"repositories, filtered by text and type", "admin", "/ui/?q=oci-00&type=hosted", 6, nil, 0},
+		{"repositories, a later page", "admin", "/ui/?page=3", 6, nil, 0},
+		{"repositories, table view", "admin", "/ui/?view=table", 6, nil, 0},
+		{"repositories, tiles of the first page", "admin", "/ui/?view=tiles", 6, nil, 0},
+		{"hosted repository", "admin", "/ui/r/" + info.HostedOCI, 8, nil, 0},
+		{"hosted repository, filtered and sorted", "admin", "/ui/r/" + info.HostedOCI + "?q=pkg-00&sort=published", 8, nil, 0},
+		{"hosted repository, a later page", "admin", "/ui/r/" + info.HostedOCI + "?page=3", 8, nil, 0},
+		{"repository of 50 images of 200 tags", "admin", "/ui/r/" + info.ManyImagesRepo, 8, nil, 0},
+		{"repository of 50 images of 200 tags, as alice", "alice", "/ui/r/" + info.ManyImagesRepo, 8, nil, 0},
+		{"hosted pypi repository", "admin", "/ui/r/" + info.PyPIRepo, 8, nil, 0},
+		{"hosted npm repository", "admin", "/ui/r/" + info.NPMRepo, 9, nil, 0},
+		{"proxy repository", "admin", "/ui/r/" + info.ProxyOCI, 7, nil, 0},
+		{"virtual repository", "admin", "/ui/r/" + info.VirtualOCI, 4, nil, 0},
+		{"oci package", "admin", pkg(info.HostedOCI, info.OCIImage), 6, nil, 0},
+		{"oci package of 2,000 tags", "admin", pkg(info.HostedOCI, info.HugeTagImage), 6, nil, 0},
+		{"oci package of 2,000 tags, a later page", "admin", pkg(info.HostedOCI, info.HugeTagImage) + "&cursor=v1.1000", 6, nil, 0},
+		{"pypi package", "admin", pkg(info.PyPIRepo, info.PyPIPackage), 6, nil, 0},
+		{"npm package", "admin", pkg(info.NPMRepo, info.NPMPackage), 8, nil, 0},
+		{"oci artifact", "admin", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29, nil, 0},
+		{"pypi artifact", "admin", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 22, nil, 0},
+		{"npm artifact", "admin", artifact(info.NPMRepo, info.NPMPackage, info.NPMDigest), 22, nil, 0},
 		// A caller who is not an administrator goes through the readability
 		// filters, which an administrator skips: alice reads every seeded
 		// repository but the restricted ones, and seeder may also write.
-		{"repositories, filtered", "alice", "/ui/", 6},
-		{"repositories, filtered by text and type, as alice", "alice", "/ui/?q=oci-00&type=hosted", 6},
-		{"repositories, a later page, as alice", "alice", "/ui/?page=2&view=table", 6},
-		{"hosted repository, filtered", "alice", "/ui/r/" + info.HostedOCI, 8},
-		{"virtual repository, filtered", "alice", "/ui/r/" + info.VirtualOCI, 4},
-		{"oci package, filtered", "alice", pkg(info.HostedOCI, info.OCIImage), 6},
-		{"oci package of 2,000 tags, as alice", "alice", pkg(info.HostedOCI, info.HugeTagImage), 6},
-		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29},
-		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29},
-		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 22},
-		{"decisions", "admin", "/ui/decisions", 4},
-		{"decisions, as a reader", "alice", "/ui/decisions", 6},
-		{"system", "admin", "/ui/system", 3},
-		{"notifications", "admin", "/ui/system/notifications", 3},
+		{"repositories, filtered", "alice", "/ui/", 6, nil, 0},
+		{"repositories, filtered by text and type, as alice", "alice", "/ui/?q=oci-00&type=hosted", 6, nil, 0},
+		{"repositories, a later page, as alice", "alice", "/ui/?page=2&view=table", 6, nil, 0},
+		{"hosted repository, filtered", "alice", "/ui/r/" + info.HostedOCI, 8, nil, 0},
+		{"virtual repository, filtered", "alice", "/ui/r/" + info.VirtualOCI, 4, nil, 0},
+		{"oci package, filtered", "alice", pkg(info.HostedOCI, info.OCIImage), 6, nil, 0},
+		{"oci package of 2,000 tags, as alice", "alice", pkg(info.HostedOCI, info.HugeTagImage), 6, nil, 0},
+		{"oci artifact, filtered", "alice", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29, nil, 0},
+		{"oci artifact, writer", "seeder", artifact(info.HostedOCI, info.OCIImage, info.OCIDigest), 29, nil, 0},
+		{"pypi artifact, writer", "seeder", artifact(info.PyPIRepo, info.PyPIPackage, info.PyPIDigest), 22, nil, 0},
+		{"decisions", "admin", "/ui/decisions", 4, nil, 0},
+		{"decisions, as a reader", "alice", "/ui/decisions", 6, nil, 0},
+		{"system", "admin", "/ui/system", 3, nil, 0},
+		{"notifications", "admin", "/ui/system/notifications", 3, nil, 0},
+		// Search over the seeded package, tag, and version names. The live
+		// dropdown is held to the 150ms response target, after the 200ms
+		// typing debounce the header's hx-trigger applies.
+		{"search full results", "admin", search("pkg-00"), 3, nil, 0},
+		{"search full results, filtered", "alice", search("pkg-00"), 3, nil, 0},
+		{"search dropdown", "alice", search("pkg-00"), 3, []string{"HX-Request", "true"}, 150 * time.Millisecond},
+		{"search digest dropdown", "alice", search(info.OCIDigest), 3, []string{"HX-Request", "true"}, 150 * time.Millisecond},
 	}
 }
 
@@ -130,22 +144,26 @@ func TestScale_PagesRenderWithinTheBudget(t *testing.T) {
 	e, _, info := seededEnv(t)
 	for _, pg := range scalePages(info) {
 		t.Run(pg.name, func(t *testing.T) {
-			if r := e.get(pg.user, pg.path); r.status != http.StatusOK { // warm-up, and a check the page exists
+			if r := e.get(pg.user, pg.path, pg.hdr...); r.status != http.StatusOK { // warm-up, and a check the page exists
 				t.Fatalf("GET %s: %d", pg.path, r.status)
 			}
 			times := make([]time.Duration, 0, requests)
 			for range requests {
 				start := time.Now()
-				if r := e.get(pg.user, pg.path); r.status != http.StatusOK {
+				if r := e.get(pg.user, pg.path, pg.hdr...); r.status != http.StatusOK {
 					t.Fatalf("GET %s: %d", pg.path, r.status)
 				}
 				times = append(times, time.Since(start))
 			}
 			slices.Sort(times)
 			p95 := times[(requests*95+99)/100-1]
+			limit := budget
+			if pg.budget > 0 {
+				limit = pg.budget
+			}
 			t.Logf("p95 %s (median %s, max %s)", p95.Round(time.Microsecond), times[requests/2].Round(time.Microsecond), times[requests-1].Round(time.Microsecond))
-			if p95 > budget {
-				t.Errorf("p95 of %s is %s, over the %s budget", pg.path, p95, budget)
+			if p95 > limit {
+				t.Errorf("p95 of %s is %s, over the %s budget", pg.path, p95, limit)
 			}
 		})
 	}
@@ -159,7 +177,7 @@ func TestScale_QueryCountDoesNotGrowWithRows(t *testing.T) {
 				t.Fatalf("no query ceiling set for %s", pg.name)
 			}
 			before := counter.n.Load()
-			if r := e.get(pg.user, pg.path); r.status != http.StatusOK {
+			if r := e.get(pg.user, pg.path, pg.hdr...); r.status != http.StatusOK {
 				t.Fatalf("GET %s: %d", pg.path, r.status)
 			}
 			got := counter.n.Load() - before
