@@ -123,7 +123,8 @@ func newHandler(opts Options) (*handler, error) {
 
 	r := chi.NewRouter()
 	r.Use(middleware.GetHead, securityHeaders)
-	r.Get("/", h.repositories)
+	r.Get("/", h.home)
+	r.Get("/repos", h.repositories)
 	r.Get("/r/*", h.repository)
 	r.Get("/decisions", h.decisions)
 	r.Get("/-/search", h.search)
@@ -139,7 +140,7 @@ func newHandler(opts Options) (*handler, error) {
 	return h, nil
 }
 
-var pageFiles = []string{"repos", "repo", "package", "artifact", "system", "deliveries", "decisions", "search", "notfound", "error"}
+var pageFiles = []string{"home", "repos", "repo", "package", "artifact", "system", "deliveries", "decisions", "search", "notfound", "error"}
 
 func parsePages() (map[string]*template.Template, error) {
 	pages := make(map[string]*template.Template, len(pageFiles))
@@ -269,6 +270,8 @@ func (c chrome) nav(path string) chrome {
 		c.NavSystem = "page"
 	case strings.HasPrefix(path, Prefix+"/system/"):
 		c.NavSystem = "true"
+	case path == Prefix+"/repos":
+		c.NavRepos = "page"
 	}
 	return c
 }
