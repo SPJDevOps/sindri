@@ -36,6 +36,12 @@
 {{if .HasIdentity}}
 <section class="section" id="lifecycle">
   <h2 class="section-title">Lifecycle</h2>
+  {{if .StageRail}}
+  <ol class="stage-rail" aria-label="Stages in order">
+  {{range .StageRail}}<li><span class="mono">{{.Name}}</span> {{if eq .State "approve"}}<span class="pill approve">approved</span>{{else if eq .State "revoke"}}<span class="pill revoke">revoked</span>{{else}}<span class="pill none">not yet</span>{{end}}</li>
+  {{end}}
+  </ol>
+  {{end}}
   {{if .Stages}}
   <div class="table-wrap" tabindex="0" role="region" aria-label="Lifecycle state of this artifact per environment and repository">
   <table><caption class="sr-only">Lifecycle state of this artifact per environment and repository</caption>
@@ -49,7 +55,35 @@
   </div>
   {{else}}
   <p class="hint">No lifecycle stages are defined on this server.</p>
-  {{end}}{{if .Manage}}
+  {{end}}
+  {{if or .NextStage .NextStageNote}}
+  <h3 class="sub-title">Next stage</h3>
+  {{with .NextStage}}
+    {{if .Blocked}}
+    <div class="callout fail"><strong>{{.Refusal}}</strong></div>
+    {{else}}
+    <p class="hint">Every gate for <span class="mono">{{.Name}}</span> passes. Nothing blocks the next promotion.</p>
+    {{end}}
+    {{if .Gates}}
+    <div class="rows gate-results">
+    {{range .Gates}}
+    <div class="row"><span class="primary">{{if .Passed}}<span class="pill">pass</span>{{else}}<span class="pill fail">fail</span>{{end}} <span class="mono">{{.Rule}}</span>{{if .Detail}} &mdash; {{.Detail}}{{end}}</span></div>
+    {{end}}
+    </div>
+    {{end}}
+  {{else}}
+    <p class="hint">{{.NextStageNote}}</p>
+  {{end}}
+  {{end}}
+  <h3 class="sub-title">Timeline</h3>
+  {{if .Timeline}}
+  <div class="rows" id="timeline">
+  {{template "timeline-rows" .}}
+  </div>
+  {{else}}
+  <p class="hint">No timeline events recorded.</p>
+  {{end}}
+  {{if .Manage}}
   <h3 class="sub-title">Manage</h3>
   <p class="hint">The page is read-only. These calls change state through the management API with your own token{{if .TokenDocs}}; <a href="{{.TokenDocs}}" rel="noreferrer noopener">how tokens work</a>{{end}}.</p>
   {{template "commands" .Manage}}{{end}}{{if .Deliveries}}
@@ -176,5 +210,9 @@
 </section>
 {{end}}
 {{end}}
+
+{{define "timeline-rows"}}{{range .Timeline}}
+    <div class="row"><span class="primary">{{if .Class}}<span class="pill {{.Class}}">{{.Label}}</span>{{else}}<span class="pill">{{.Label}}</span>{{end}}{{if .Stage}} <span class="mono">{{.Stage}}</span>{{end}}{{if .Repository}} in <a class="mono" href="{{.RepoHref}}">{{.Repository}}</a>{{end}}{{if .Actor}} by <span class="mono">{{.Actor}}</span>{{end}}{{if .Reason}} &mdash; {{.Reason}}{{end}}</span><span class="secondary">{{ago .At}}</span></div>
+{{end}}{{if .TimelineMore}}<div class="more"><button type="button" data-more="timeline" hx-get="{{.TimelineMore}}" hx-target="closest .more" hx-swap="outerHTML">Load more</button></div>{{end}}{{end}}
 
 {{define "section-links"}}{{range .}}<a href="#{{.ID}}">{{.Label}}</a>{{end}}{{end}}

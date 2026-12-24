@@ -80,3 +80,4 @@
   - [40. Admission decisions are recorded, and the webhook that asks for them](adr/0040-admission-decisions-are-recorded.md)
   - [41. Releases are signed keyless, with the release workflow's GitHub identity](adr/0041-keyless-release-signing.md)
   - [42. Kubernetes CRDs are accepted, open source, and built when an adopter asks](adr/0042-kubernetes-crds-when-an-adopter-asks.md)
+  - [43. The artifact page assesses the next stage read-only](adr/0043-read-only-promotion-assessment.md)

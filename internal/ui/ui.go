@@ -373,6 +373,8 @@ func (h *handler) repository(w http.ResponseWriter, r *http.Request) {
 		h.packagePage(w, r, repo)
 	case page == "artifact":
 		h.artifactPage(w, r, repo)
+	case page == "timeline":
+		h.timelineRows(w, r, repo)
 	default:
 		h.notFound(w, r)
 	}
