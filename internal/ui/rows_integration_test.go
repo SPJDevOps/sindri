@@ -376,7 +376,7 @@ func TestUI_TagLoadMoreReturnsOnlyRows(t *testing.T) {
 		e.push("team-a", "app", fmt.Sprintf("t%03d", i), fmt.Sprintf("seed-%d", i))
 	}
 	first := e.get("alice", "/ui/r/team-a/-/package?name=app")
-	more := regexp.MustCompile(`hx-get="([^"]+)"`).FindStringSubmatch(first.body)
+	more := regexp.MustCompile(`data-more="[^"]+" hx-get="([^"]+)"`).FindStringSubmatch(first.body)
 	if more == nil {
 		t.Fatal("a package with more than one page of tags has no load-more control")
 	}
