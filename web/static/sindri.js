@@ -1,3 +1,4 @@
+// No eval, inline handlers or innerHTML
 // Progressive enhancement for the read-only UI; every page works without it.
 (() => {
   const root = document.documentElement;
