@@ -67,5 +67,11 @@ weakening the decision log's rule that every answer is recorded.
   can write.
 - The timeline query unions three sources. New derived event kinds need a new
   branch and a fixed sort rank so existing cursors stay stable.
+- **When the next stage has a signature gate, full signature verification (object-store
+  reads of up to `MaxCandidates` bundles plus the Sigstore crypto) runs on every
+  artifact page view** — nothing is cached, so each request pays the object-store
+  reads and the crypto. The scale test counts queries only, so it does not notice
+  this cost. The alternative — loading the "Next stage" block as a lazy htmx partial
+  — was rejected to keep the block in the first render; the trade-off is recorded here.
 - An unverifiable signature shows as a failing gate on the page; the page still
   loads, and the operator sees a reason instead of a 500.

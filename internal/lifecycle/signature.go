@@ -99,6 +99,7 @@ func (s *Service) verifySignatures(ctx context.Context, p ChangeParams, readOnly
 		case errors.As(err, &refused):
 			out[ruleKey(rule)] = signatureOutcome{violation: GateViolation{Rule: name, Reason: strings.Join(refused.Reasons, "; ")}}
 		case readOnly:
+			s.log().Warn("signature verification failed on read-only assessment path", "digest", p.Digest, "stage", stage.Name, "error", err)
 			out[ruleKey(rule)] = signatureOutcome{violation: GateViolation{Rule: name, Reason: "signature verification could not be completed on this server"}}
 		default:
 			return nil, fmt.Errorf("verifying signatures of %s for %s: %w", p.Digest, stage.Name, err)

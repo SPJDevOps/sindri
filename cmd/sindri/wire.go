@@ -230,6 +230,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, bo buil
 	})
 
 	lifecycleSvc := lifecycle.New(database)
+	lifecycleSvc.SetLogger(logger)
 	lifecycleSvc.SetNotifier(notifier)
 	// Every serve mode that can answer a decision records it; the worker-only
 	// mode serves no API, so its recorder simply stays idle. Closed in the

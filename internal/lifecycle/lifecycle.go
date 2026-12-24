@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -181,11 +182,26 @@ type Service struct {
 	verifier SignatureVerifier
 	// decisions is optional; nil records no decision (ADR 40).
 	decisions DecisionRecorder
+	// logger is optional; nil logs to slog.Default().
+	logger *slog.Logger
 }
 
 // SetDecisionRecorder makes every answered decision leave a record. Call it
 // before the service takes requests. A nil recorder records nothing.
 func (s *Service) SetDecisionRecorder(r DecisionRecorder) { s.decisions = r }
+
+// SetLogger names the logger the service warns on when a read-only signature
+// assessment fails for an operational reason. Call it before the service takes
+// requests; nil (the default) logs to slog.Default().
+func (s *Service) SetLogger(l *slog.Logger) { s.logger = l }
+
+// log returns the service logger, defaulting to slog.Default().
+func (s *Service) log() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
+}
 
 // SetSignatureVerifier lets a stage's `signature` rules verify (ADR 36). Call
 // it before the service takes requests. Without one, a verifying rule refuses
