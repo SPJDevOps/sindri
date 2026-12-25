@@ -1,0 +1,41 @@
+{{define "content"}}
+<h1 class="page-title">Home</h1>
+{{if .FirstRun}}
+<section class="section">
+  <h2 class="section-title">Get started</h2>
+  <p class="lead">Push your first artifact in three steps.</p>
+  <ol class="steps">
+    <li><strong>Sign in a client.</strong> Give your client a token and sign in.</li>
+    <li><strong>Publish.</strong> Push an artifact to a repository you may write to.</li>
+    <li><strong>Promote.</strong> Promote it through the lifecycle stages.</li>
+  </ol>
+</section>
+{{else}}
+<section class="section" id="attention">
+  <h2 class="section-title">Needs attention</h2>
+  <p class="lead calm">Nothing needs attention.</p>
+</section>
+<section class="section" id="activity">
+  <h2 class="section-title">Recent activity</h2>
+  <p class="hint">Latest publishes, promotions, and revocations. <a href="{{.ReposHref}}">See the full list</a></p>
+</section>
+<section class="section" id="my-repos">
+  <h2 class="section-title">My repositories</h2>
+  {{if .Repos}}
+  <div class="rows">
+  {{range .Repos}}
+    <div class="row"><a class="primary mono" href="{{.Href}}">{{.Name}}</a><span class="secondary">{{.Type}}</span></div>
+  {{end}}
+  </div>
+  <p class="hint"><a href="{{.ReposHref}}">Full repository list</a></p>
+  {{else}}
+  <p class="hint">No repository you may read.</p>
+  {{end}}
+</section>
+<section class="section" id="totals">
+  <div class="tiles">
+    <div class="tile"><span class="num">{{.Total}}</span><span class="label">Repositories</span></div>
+  </div>
+</section>
+{{end}}
+{{end}}

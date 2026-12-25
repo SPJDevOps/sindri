@@ -48,8 +48,8 @@
 <h1 class="page-title">Repositories</h1>
 <p class="lead">Every repository you may read. Hosted repositories hold your own artifacts; proxies cache an upstream; virtual repositories resolve across members, hosted first.</p>
 
-<form class="filter-form" method="get" action="/ui/" role="search" aria-label="Filter repositories"
-      hx-get="/ui/" hx-target="#repo-results" hx-swap="innerHTML" hx-push-url="true" hx-sync="this:replace"
+<form class="filter-form" method="get" action="/ui/repos" role="search" aria-label="Filter repositories"
+      hx-get="/ui/repos" hx-target="#repo-results" hx-swap="innerHTML" hx-push-url="true" hx-sync="this:replace"
       hx-trigger="input changed delay:200ms from:#repo-q, change, search, submit">
   <input type="search" id="repo-q" name="q" value="team" maxlength="100" placeholder="Filter by name" aria-label="Filter by name" autocomplete="off">
   <select name="type" aria-label="Type"><option value="">All types</option><option value="hosted" selected>hosted</option><option value="proxy">proxy</option><option value="virtual">virtual</option></select>

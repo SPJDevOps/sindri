@@ -217,9 +217,9 @@ func TestUI_RepositoryListShowsOnlyReadable(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.user, func(t *testing.T) {
-			r := e.get(tc.user, "/ui/")
+			r := e.get(tc.user, "/ui/repos")
 			if r.status != http.StatusOK {
-				t.Fatalf("GET /ui/: %d", r.status)
+				t.Fatalf("GET /ui/repos/: %d", r.status)
 			}
 			for _, name := range tc.see {
 				if !strings.Contains(r.body, `href="/ui/r/`+name+`"`) {
@@ -240,9 +240,9 @@ func TestUI_RepositoryListShowsOnlyReadable(t *testing.T) {
 // may read, as the virtual repository's page lists only those.
 func TestUI_RepositoryListNamesOnlyReadableVirtualMembers(t *testing.T) {
 	e := newEnv(t)
-	r := e.get("alice", "/ui/")
+	r := e.get("alice", "/ui/repos")
 	if r.status != http.StatusOK {
-		t.Fatalf("GET /ui/: %d", r.status)
+		t.Fatalf("GET /ui/repos/: %d", r.status)
 	}
 	// "all" has three members; alice may read two of them.
 	if !strings.Contains(r.body, "resolves 2 members") {
@@ -398,7 +398,7 @@ func TestUI_ArtifactPageShowsLifecycleEvidenceAndProvenance(t *testing.T) {
 
 func TestUI_ProxyRepositoryIsMarkedAsUpstreamContent(t *testing.T) {
 	e := newEnv(t)
-	r := e.get("alice", "/ui/")
+	r := e.get("alice", "/ui/repos")
 	if !regexp.MustCompile(`class="tile upstream" href="/ui/r/hub"`).MatchString(r.body) {
 		t.Fatal("the proxy tile is not marked as upstream content")
 	}
@@ -703,7 +703,7 @@ func TestUI_EveryResponseCarriesCSPAndNoStore(t *testing.T) {
 	e := newEnv(t)
 	d := e.push("team-a", "app", "1.0", "h")
 	for _, path := range []string{
-		"/ui/", "/ui/r/team-a", "/ui/r/team-a/-/package?name=app",
+		"/ui/repos", "/ui/r/team-a", "/ui/r/team-a/-/package?name=app",
 		"/ui/r/team-a/-/artifact?digest=" + d.String(), "/ui/r/nope", "/ui/elsewhere",
 	} {
 		r := e.get("alice", path)
@@ -760,6 +760,7 @@ func TestUI_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 		adminOnly bool // everyone but an administrator, and nobody signed in, gets 404
 	}{
 		"/":                     {path: "/ui/"},
+		"/repos":                {path: "/ui/repos"},
 		"/decisions":            {path: "/ui/decisions"},
 		"/-/search":             {path: "/ui/-/search?q=app"},
 		"/r/*":                  {path: "/ui/r/team-b/-/artifact?digest=" + d.String(), forbidden: true},
@@ -811,7 +812,7 @@ func TestUI_HeadIsServed(t *testing.T) {
 	e := newEnv(t)
 	srv := httptest.NewServer(e.srv)
 	t.Cleanup(srv.Close)
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodHead, srv.URL+"/ui/", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodHead, srv.URL+"/ui/repos", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -845,7 +846,7 @@ func TestUI_UpstreamURLCredentialsAreNeverRendered(t *testing.T) {
 		`UPDATE remotes SET upstream_url = 'https://alice:s3cret@registry.example.com' WHERE repo_id = (SELECT id FROM repositories WHERE name = 'legacy')`); err != nil {
 		t.Fatalf("seeding userinfo: %v", err)
 	}
-	for _, path := range []string{"/ui/", "/ui/r/legacy"} {
+	for _, path := range []string{"/ui/repos", "/ui/r/legacy"} {
 		r := e.get("alice", path)
 		if r.status != http.StatusOK {
 			t.Fatalf("%s: status %d", path, r.status)
@@ -893,18 +894,18 @@ func TestUI_RepositoryListCountsExcludeWhatTheCallerMayNotRead(t *testing.T) {
 		contains []string
 		absent   []string
 	}{
-		{"alice's group count", "alice", "/ui/?view=table",
+		{"alice's group count", "alice", "/ui/repos?view=table",
 			[]string{`<span class="mono">acme</span> <span class="pill">1</span>`, "9 repositories"},
 			[]string{"acme/secret", "vault", "13 repositories", ">3<"}},
-		{"alice's filtered count", "alice", "/ui/?q=acme",
+		{"alice's filtered count", "alice", "/ui/repos?q=acme",
 			[]string{"1 of 9 repositories match"}, []string{"acme/secret", "of 13"}},
-		{"alice finds nothing by a hidden name", "alice", "/ui/?q=secret",
+		{"alice finds nothing by a hidden name", "alice", "/ui/repos?q=secret",
 			[]string{"No repository matches this filter"}, []string{"acme/secret", "1 of"}},
-		{"alice finds nothing in a hidden namespace", "alice", "/ui/?q=vault",
+		{"alice finds nothing in a hidden namespace", "alice", "/ui/repos?q=vault",
 			[]string{"No repository matches this filter"}, []string{"vault/only"}},
-		{"alice's type filter", "alice", "/ui/?type=hosted&q=acme",
+		{"alice's type filter", "alice", "/ui/repos?type=hosted&q=acme",
 			[]string{"1 of 9 repositories match"}, []string{"acme/secret"}},
-		{"admin counts them all", "admin", "/ui/?q=acme&view=table",
+		{"admin counts them all", "admin", "/ui/repos?q=acme&view=table",
 			[]string{"3 of 13 repositories match", `<span class="mono">acme</span> <span class="pill">3</span>`, "acme/secret-two"}, nil},
 	}
 	for _, tc := range tests {
@@ -932,10 +933,10 @@ func TestUI_RepositoryListCountsExcludeWhatTheCallerMayNotRead(t *testing.T) {
 func TestUI_RepositoryListIgnoresHostileFilterInput(t *testing.T) {
 	e := newEnv(t)
 	for _, path := range []string{
-		"/ui/?page=99999999999999999999",
-		"/ui/?page=-3&type=%00&protocol=maven&view=grid",
-		"/ui/?q=" + strings.Repeat("%F0%9F%94%A5", 500),
-		"/ui/?q=%ff%fe&q=second&type=hosted&type=proxy",
+		"/ui/repos?page=99999999999999999999",
+		"/ui/repos?page=-3&type=%00&protocol=maven&view=grid",
+		"/ui/repos?q=" + strings.Repeat("%F0%9F%94%A5", 500),
+		"/ui/repos?q=%ff%fe&q=second&type=hosted&type=proxy",
 	} {
 		r := e.get("alice", path)
 		if r.status != http.StatusOK {
@@ -943,14 +944,14 @@ func TestUI_RepositoryListIgnoresHostileFilterInput(t *testing.T) {
 		}
 	}
 	// e.get unescapes entities, so the escaping is checked on the raw body.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ui/?q=%3Cscript%3Ealert(1)%3C/script%3E", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ui/repos?q=%3Cscript%3Ealert(1)%3C/script%3E", nil)
 	req.Header.Set("X-Test-User", "alice")
 	rec := httptest.NewRecorder()
 	e.srv.ServeHTTP(rec, req)
 	if strings.Contains(rec.Body.String(), "<script>alert") {
 		t.Error("the filter text is echoed unescaped")
 	}
-	r := e.get("alice", "/ui/?q="+strings.Repeat("a", 5000))
+	r := e.get("alice", "/ui/repos?q="+strings.Repeat("a", 5000))
 	if n := strings.Count(r.body, strings.Repeat("a", maxFilterLen+1)); n != 0 {
 		t.Errorf("the text filter was echoed past %d characters", maxFilterLen)
 	}
@@ -958,14 +959,14 @@ func TestUI_RepositoryListIgnoresHostileFilterInput(t *testing.T) {
 
 func TestUI_RepositoryListSwapsOnlyTheResultsForHTMX(t *testing.T) {
 	e := newEnv(t)
-	part := e.get("alice", "/ui/?q=team", "HX-Request", "true")
+	part := e.get("alice", "/ui/repos?q=team", "HX-Request", "true")
 	if strings.Contains(part.body, "<html") || strings.Contains(part.body, "filter-form") || !strings.Contains(part.body, "team-a") {
 		t.Errorf("an htmx request did not get just the results:\n%s", part.body)
 	}
 	if !strings.Contains(part.header.Get("Vary"), "HX-Request") {
 		t.Errorf("Vary = %q, want HX-Request", part.header.Get("Vary"))
 	}
-	restore := e.get("alice", "/ui/?q=team", "HX-Request", "true", "HX-History-Restore-Request", "true")
+	restore := e.get("alice", "/ui/repos?q=team", "HX-Request", "true", "HX-History-Restore-Request", "true")
 	if !strings.Contains(restore.body, "<html") || !strings.Contains(restore.body, "filter-form") {
 		t.Error("a history restore did not get the whole page")
 	}
@@ -985,7 +986,7 @@ func TestUI_RepositoryTableShowsPackagesAndLastPublish(t *testing.T) {
 		}
 		return m
 	}
-	body := e.get("admin", "/ui/?view=table").body
+	body := e.get("admin", "/ui/repos?view=table").body
 	if got := row(body, "team-a"); !strings.Contains(got, `<td class="num">2</td>`) {
 		t.Errorf("team-a row does not show two packages:\n%s", got)
 	}
