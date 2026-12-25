@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/spj/sindri/internal/lifecycle"
+	"github.com/spj/sindri/internal/model"
 )
 
 const environmentsHref = Prefix + "/-/environments"
@@ -149,12 +151,59 @@ func (h *handler) environments(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// Severity summary: the newest scan per approved subject, its
+		// severity_counts summed over the stage's current approvals. A stage
+		// whose subjects have no scan findings reads "clear" (SIN-102).
+		summary := "clear"
+		if approved > 0 {
+			digests := make([]model.Digest, 0, len(current))
+			for key := range current {
+				if current[key].Action != lifecycle.ActionApprove {
+					continue
+				}
+				if d, err := model.ParseDigest(key[0]); err == nil {
+					digests = append(digests, d)
+				}
+			}
+			summaries, err := h.opts.Lifecycle.Summaries(ctx, digests, repoIDs)
+			if err != nil {
+				h.fail(w, r, fmt.Errorf("summarising %s: %w", s.Name, err))
+				return
+			}
+			counts := map[string]int{}
+			for _, sum := range summaries {
+				for _, raw := range sum.Scans {
+					var scan struct {
+						SeverityCounts map[string]int `json:"severity_counts"`
+					}
+					if json.Unmarshal(raw, &scan) == nil {
+						for sev, n := range scan.SeverityCounts {
+							counts[strings.ToLower(sev)] += n
+						}
+					}
+					break // newest scan only
+				}
+			}
+			if len(counts) > 0 {
+				order := []string{"critical", "high", "medium", "low", "negligible", "unknown"}
+				var parts []string
+				for _, sev := range order {
+					if n := counts[sev]; n > 0 {
+						parts = append(parts, fmt.Sprintf("%d %s", n, sev))
+					}
+				}
+				if len(parts) > 0 {
+					summary = strings.Join(parts, ", ")
+				}
+			}
+		}
+
 		page.Stages = append(page.Stages, stageData{
 			Name:     s.Name,
 			Gates:    stageGatesPlain(s.Gates),
 			Approved: approved,
 			Changes:  changes,
-			Summary:  "",
+			Summary:  summary,
 		})
 	}
 
