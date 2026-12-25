@@ -32,23 +32,24 @@ func (h *handler) home(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var writable []repoView
-	var readableList []repoView
+	var rest []repoView
 	for _, repo := range all {
 		if !readable(r, repo) {
 			continue
 		}
-		readableList = append(readableList, viewRepo(repo))
 		if auth.Authorize(principal(r), repo, auth.RoleWrite) == nil {
 			writable = append(writable, viewRepo(repo))
+		} else {
+			rest = append(rest, viewRepo(repo))
 		}
 	}
 	data := homePage{
 		chrome:    h.chrome(r, "Home"),
-		FirstRun:  len(readableList) == 0,
-		Total:     len(readableList),
+		FirstRun:  len(writable)+len(rest) == 0,
+		Total:     len(writable) + len(rest),
 		ReposHref: Prefix + "/repos",
 	}
 	data.Repos = append(data.Repos, writable...)
-	data.Repos = append(data.Repos, readableList...)
+	data.Repos = append(data.Repos, rest...)
 	h.render(w, r, "home", "", http.StatusOK, data)
 }
