@@ -127,6 +127,7 @@ func newHandler(opts Options) (*handler, error) {
 	r.Get("/repos", h.repositories)
 	r.Get("/r/*", h.repository)
 	r.Get("/decisions", h.decisions)
+	r.Get("/-/environments", h.environments)
 	r.Get("/-/search", h.search)
 	r.Get("/system", h.system)
 	r.Get("/system/notifications", h.notificationLog)
@@ -140,7 +141,7 @@ func newHandler(opts Options) (*handler, error) {
 	return h, nil
 }
 
-var pageFiles = []string{"home", "repos", "repo", "package", "artifact", "system", "deliveries", "decisions", "search", "notfound", "error"}
+var pageFiles = []string{"home", "repos", "repo", "package", "artifact", "system", "deliveries", "decisions", "environments", "search", "notfound", "error"}
 
 func parsePages() (map[string]*template.Template, error) {
 	pages := make(map[string]*template.Template, len(pageFiles))

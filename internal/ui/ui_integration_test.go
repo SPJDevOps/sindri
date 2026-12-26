@@ -762,6 +762,7 @@ func TestUI_EveryRouteHasAnAuthorizationCase(t *testing.T) {
 		"/":                     {path: "/ui/"},
 		"/repos":                {path: "/ui/repos"},
 		"/decisions":            {path: "/ui/decisions"},
+		"/-/environments":       {path: "/ui/-/environments"},
 		"/-/search":             {path: "/ui/-/search?q=app"},
 		"/r/*":                  {path: "/ui/r/team-b/-/artifact?digest=" + d.String(), forbidden: true},
 		"/static/{version}/*":   {path: "/ui/static/" + web.Version + "/sindri.css"},
