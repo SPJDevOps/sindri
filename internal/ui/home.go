@@ -31,24 +31,26 @@ func (h *handler) home(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	var writable []repoView
-	var readableList []repoView
+	// A writable repository is readable too, so each goes in one list only.
+	var writable, rest []repoView
 	for _, repo := range all {
 		if !readable(r, repo) {
 			continue
 		}
-		readableList = append(readableList, viewRepo(repo))
 		if auth.Authorize(principal(r), repo, auth.RoleWrite) == nil {
 			writable = append(writable, viewRepo(repo))
+		} else {
+			rest = append(rest, viewRepo(repo))
 		}
 	}
+	total := len(writable) + len(rest)
 	data := homePage{
 		chrome:    h.chrome(r, "Home"),
-		FirstRun:  len(readableList) == 0,
-		Total:     len(readableList),
-		ReposHref: Prefix + "/repos",
+		FirstRun:  total == 0,
+		Total:     total,
+		ReposHref: reposHref,
 	}
 	data.Repos = append(data.Repos, writable...)
-	data.Repos = append(data.Repos, readableList...)
+	data.Repos = append(data.Repos, rest...)
 	h.render(w, r, "home", "", http.StatusOK, data)
 }

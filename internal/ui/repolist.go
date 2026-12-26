@@ -19,6 +19,9 @@ import (
 // not read is dropped before the first count is taken (invariant: a total, a
 // group count, or "N of M" never includes a repository the caller cannot read).
 
+// reposHref is the repository list. /ui/ itself is the home page (SIN-102).
+const reposHref = Prefix + "/repos"
+
 const (
 	// maxFilterLen bounds the text filter, in characters.
 	maxFilterLen = 100
@@ -104,9 +107,9 @@ func (f repoFilter) href() string {
 		q.Set("page", strconv.Itoa(f.Page))
 	}
 	if len(q) == 0 {
-		return Prefix + "/"
+		return reposHref
 	}
-	return Prefix + "/?" + q.Encode()
+	return reposHref + "?" + q.Encode()
 }
 
 // useTable picks the view: the one the URL names, else the table above

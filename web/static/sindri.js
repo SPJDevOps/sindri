@@ -100,7 +100,7 @@
     if (at >= 0 && ev.key === "Escape") box.focus();
     else if (ev.key === "?" && dialog?.showModal) dialog.open ? dialog.close() : dialog.showModal();
     else if (ev.key === "g") armed = Date.now();
-    else if (ev.key === "r" && Date.now() - armed < 1000) location.href = "/ui/";
+    else if (ev.key === "r" && Date.now() - armed < 1000) location.href = "/ui/repos";
     else if (ev.key !== "Shift") armed = 0;
   });
 

@@ -166,7 +166,7 @@ func TestTemplates_Golden(t *testing.T) {
 	}{
 		"repos": {"repos", reposPage{chrome: base, Total: 3, Matching: 3, From: 1, To: 3,
 			Table: false, Types: options(repoTypes, ""), Protos: options(repoProtocols, ""),
-			TableHref: "/ui/?view=table", TilesHref: "/ui/?view=tiles", ClearHref: "/ui/",
+			TableHref: "/ui/repos?view=table", TilesHref: "/ui/repos?view=tiles", ClearHref: "/ui/repos",
 			Groups: []repoGroup{
 				{Rows: []repoRow{
 					{repoView: withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", Upstream: true, Href: "/ui/r/hub"}), Detail: "caches registry-1.docker.io",
@@ -177,8 +177,8 @@ func TestTemplates_Golden(t *testing.T) {
 			}}},
 		"repos-table": {"repos", reposPage{chrome: base, Total: 500, Matching: 500, From: 1, To: 200,
 			Table: true, Types: options(repoTypes, ""), Protos: options(repoProtocols, ""),
-			TableHref: "/ui/?view=table", TilesHref: "/ui/?view=tiles", ClearHref: "/ui/",
-			Pager: &pagerView{Page: 1, Pages: 3, Next: "/ui/?page=2"},
+			TableHref: "/ui/repos?view=table", TilesHref: "/ui/repos?view=tiles", ClearHref: "/ui/repos",
+			Pager: &pagerView{Page: 1, Pages: 3, Next: "/ui/repos?page=2"},
 			Groups: []repoGroup{
 				{Rows: []repoRow{
 					{repoView: withVocab(repoView{Name: "hub", Type: "proxy", Protocol: "oci", ManagedBy: "config", Upstream: true, Href: "/ui/r/hub"}), Detail: "caches registry-1.docker.io",
@@ -194,14 +194,14 @@ func TestTemplates_Golden(t *testing.T) {
 		"repos-filtered": {"repos", reposPage{chrome: base, Total: 500, Matching: 2, From: 1, To: 2,
 			Filter: repoFilter{Q: "team", Type: "hosted", View: "table"}, Table: true,
 			Types: options(repoTypes, "hosted"), Protos: options(repoProtocols, ""),
-			TableHref: "/ui/?q=team&type=hosted&view=table", TilesHref: "/ui/?q=team&type=hosted&view=tiles", ClearHref: "/ui/?view=table",
+			TableHref: "/ui/repos?q=team&type=hosted&view=table", TilesHref: "/ui/repos?q=team&type=hosted&view=tiles", ClearHref: "/ui/repos?view=table",
 			Groups: []repoGroup{{Label: "team", Total: 2, Rows: []repoRow{
 				{repoView: withVocab(repoView{Name: "team/app", Type: "hosted", Protocol: "oci", ManagedBy: "config", Href: "/ui/r/team/app"}), Stats: &rowStats{Packages: 12, LastPublished: long}},
 				{repoView: withVocab(repoView{Name: "team/lib", Type: "hosted", Protocol: "pypi", ManagedBy: "api", Href: "/ui/r/team/lib"}), Stats: &rowStats{}},
 			}}}}},
 		"repos-nomatch": {"repos", reposPage{chrome: base, Total: 500, Matching: 0,
 			Filter: repoFilter{Q: "zzz"}, Types: options(repoTypes, ""), Protos: options(repoProtocols, ""),
-			ClearHref: "/ui/"}},
+			ClearHref: "/ui/repos"}},
 		"repos-empty": {"repos", reposPage{chrome: base}},
 		"repo": {"repo", repoPage{chrome: base, Repo: team,
 			Facts: repoFacts{IsHosted: true, Stages: []string{"dev", "prod"}},

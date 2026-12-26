@@ -85,10 +85,10 @@ func TestRepoFilter_HrefLeavesOutDefaultsAndEscapes(t *testing.T) {
 		filter repoFilter
 		want   string
 	}{
-		{"the plain list", repoFilter{}, "/ui/"},
-		{"page one is the default", repoFilter{Page: 1}, "/ui/"},
+		{"the plain list", repoFilter{}, "/ui/repos"},
+		{"page one is the default", repoFilter{Page: 1}, "/ui/repos"},
 		{"everything set", repoFilter{Q: "a b&c", Type: "proxy", Protocol: "oci", View: "tiles", Page: 2},
-			"/ui/?page=2&protocol=oci&q=a+b%26c&type=proxy&view=tiles"},
+			"/ui/repos?page=2&protocol=oci&q=a+b%26c&type=proxy&view=tiles"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
