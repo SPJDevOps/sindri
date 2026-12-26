@@ -32,7 +32,9 @@ func (r *Registry) SearchText(ctx context.Context, repoNames []string, q string,
 		return nil, nil
 	}
 	pattern, prefix := searchPatterns(q)
-	rows, err := r.q.SearchText(ctx, db.SearchTextParams{
+	// Planned per call: the generic plan Postgres would cache after five calls
+	// misjudges both the readable set and the pattern (db.CustomPlans).
+	rows, err := r.q.CustomPlans().SearchText(ctx, db.SearchTextParams{
 		RepoNames: repoNames,
 		Pattern:   pattern,
 		Prefix:    prefix,
