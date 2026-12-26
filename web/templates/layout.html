@@ -58,7 +58,7 @@
 </header>{{end}}
 
 {{define "navlinks"}}
-      <a href="/ui/"{{with .NavRepos}} aria-current="{{.}}"{{end}}>Repositories</a>
+      <a href="/ui/repos"{{with .NavRepos}} aria-current="{{.}}"{{end}}>Repositories</a>
       <a href="/ui/decisions"{{with .NavDecisions}} aria-current="{{.}}"{{end}}>Decisions</a>
       {{if .Admin}}<a href="/ui/system"{{with .NavSystem}} aria-current="{{.}}"{{end}}>System</a>{{end}}
       {{if .Who}}<span class="who" title="Signed in as {{.Who}}">{{.Who}}</span>{{end}}

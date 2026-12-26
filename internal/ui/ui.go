@@ -261,8 +261,6 @@ func (h *handler) chrome(r *http.Request, title string, crumbs ...crumb) chrome 
 // nav marks which header link the request's path belongs to.
 func (c chrome) nav(path string) chrome {
 	switch {
-	case path == Prefix || path == Prefix+"/":
-		c.NavRepos = "page"
 	case strings.HasPrefix(path, Prefix+"/r/"):
 		c.NavRepos = "true"
 	case path == decisionsHref:
