@@ -46,7 +46,7 @@ func (h *handler) home(w http.ResponseWriter, r *http.Request) {
 		chrome:    h.chrome(r, "Home"),
 		FirstRun:  len(readableList) == 0,
 		Total:     len(readableList),
-		ReposHref: Prefix + "/repos",
+		ReposHref: reposHref,
 	}
 	data.Repos = append(data.Repos, writable...)
 	data.Repos = append(data.Repos, readableList...)

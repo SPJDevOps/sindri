@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -62,11 +63,12 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		return "/ui/-/search?" + url.Values{"q": {q}}.Encode()
 	}
 	return []scalePage{
-		{"repositories", "admin", "/ui/", 6, nil, 0},
-		{"repositories, filtered by text and type", "admin", "/ui/?q=oci-00&type=hosted", 6, nil, 0},
-		{"repositories, a later page", "admin", "/ui/?page=3", 6, nil, 0},
-		{"repositories, table view", "admin", "/ui/?view=table", 6, nil, 0},
-		{"repositories, tiles of the first page", "admin", "/ui/?view=tiles", 6, nil, 0},
+		{"home", "admin", "/ui/", 6, nil, 0},
+		{"repositories", "admin", "/ui/repos", 6, nil, 0},
+		{"repositories, filtered by text and type", "admin", "/ui/repos?q=oci-00&type=hosted", 6, nil, 0},
+		{"repositories, a later page", "admin", "/ui/repos?page=3", 6, nil, 0},
+		{"repositories, table view", "admin", "/ui/repos?view=table", 6, nil, 0},
+		{"repositories, tiles of the first page", "admin", "/ui/repos?view=tiles", 6, nil, 0},
 		{"hosted repository", "admin", "/ui/r/" + info.HostedOCI, 8, nil, 0},
 		{"hosted repository, filtered and sorted", "admin", "/ui/r/" + info.HostedOCI + "?q=pkg-00&sort=published", 8, nil, 0},
 		{"hosted repository, a later page", "admin", "/ui/r/" + info.HostedOCI + "?page=3", 8, nil, 0},
@@ -87,9 +89,10 @@ func scalePages(info testsupport.SeedInfo) []scalePage {
 		// A caller who is not an administrator goes through the readability
 		// filters, which an administrator skips: alice reads every seeded
 		// repository but the restricted ones, and seeder may also write.
-		{"repositories, filtered", "alice", "/ui/", 6, nil, 0},
-		{"repositories, filtered by text and type, as alice", "alice", "/ui/?q=oci-00&type=hosted", 6, nil, 0},
-		{"repositories, a later page, as alice", "alice", "/ui/?page=2&view=table", 6, nil, 0},
+		{"home, filtered", "alice", "/ui/", 6, nil, 0},
+		{"repositories, filtered", "alice", "/ui/repos", 6, nil, 0},
+		{"repositories, filtered by text and type, as alice", "alice", "/ui/repos?q=oci-00&type=hosted", 6, nil, 0},
+		{"repositories, a later page, as alice", "alice", "/ui/repos?page=2&view=table", 6, nil, 0},
 		{"hosted repository, filtered", "alice", "/ui/r/" + info.HostedOCI, 8, nil, 0},
 		{"virtual repository, filtered", "alice", "/ui/r/" + info.VirtualOCI, 4, nil, 0},
 		{"oci package, filtered", "alice", pkg(info.HostedOCI, info.OCIImage), 6, nil, 0},
@@ -195,11 +198,13 @@ func TestScale_QueryCountDoesNotGrowWithRows(t *testing.T) {
 func TestScale_NonAdminRowsExerciseTheFilters(t *testing.T) {
 	e, _, info := seededEnv(t)
 	restricted := "seed/oci-0005" // hosted, and every fifth hosted repository is restricted
-	if r := e.get("admin", "/ui/"); !strings.Contains(r.body, restricted) {
-		t.Fatalf("admin's list does not name %s; the seed's restricted repositories moved", restricted)
-	}
-	if r := e.get("alice", "/ui/"); strings.Contains(r.body, restricted) {
-		t.Errorf("alice's list names the restricted repository %s", restricted)
+	for _, path := range []string{"/ui/", "/ui/repos"} {
+		if r := e.get("admin", path); !strings.Contains(r.body, restricted) {
+			t.Fatalf("admin's %s does not name %s; the seed's restricted repositories moved", path, restricted)
+		}
+		if r := e.get("alice", path); strings.Contains(r.body, restricted) {
+			t.Errorf("alice's %s names the restricted repository %s", path, restricted)
+		}
 	}
 	page := "/ui/r/" + info.HostedOCI + "/-/artifact?" + url.Values{"digest": {info.OCIDigest}, "image": {info.OCIImage}}.Encode()
 	if r := e.get("seeder", page); !strings.Contains(r.body, "/promote") && !strings.Contains(r.body, "/revoke") {
@@ -207,6 +212,42 @@ func TestScale_NonAdminRowsExerciseTheFilters(t *testing.T) {
 	}
 	if r := e.get("alice", page); strings.Contains(r.body, "/promote") || strings.Contains(r.body, "/revoke") {
 		t.Error("alice, who may not write, is offered a promote or revoke command")
+	}
+}
+
+// The repository list moved from /ui/ to /ui/repos when /ui/ became the home
+// page (SIN-102). Every link the list builds for itself, and the header link
+// that names it, must land on the list again rather than on the home page:
+// the scale rows above time /ui/repos, so a link back to /ui/ would leave the
+// list's pages, filters, and views reachable only by typing the URL.
+func TestScale_RepositoryListLinksStayOnTheList(t *testing.T) {
+	e, _, _ := seededEnv(t)
+	const list = `class="filter-form"` // only the list renders its filter form
+	first := e.get("admin", "/ui/repos")
+	if !strings.Contains(first.body, list) {
+		t.Fatal("/ui/repos does not render the repository list")
+	}
+	if strings.Contains(first.body, `href="/ui/?`) {
+		t.Error("the repository list links to /ui/?…, which is the home page")
+	}
+	for _, tc := range []struct {
+		name, from, pattern string
+	}{
+		{"the header's Repositories link", "/ui/repos", `href="(/ui/[^"]*)"[^>]*>Repositories<`},
+		{"the next page", "/ui/repos", `href="([^"]+)" rel="next"`},
+		{"the other view", "/ui/repos", `href="([^"]*view=(?:table|tiles)[^"]*)"`},
+		{"the clear-filter link", "/ui/repos?q=no-such-repository", `<a href="([^"]+)">Clear the filter`},
+		{"a repository page's breadcrumb", "/ui/r/seed/oci-0001", `href="(/ui/[^"]*)">repositories<`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := regexp.MustCompile(tc.pattern).FindStringSubmatch(e.get("admin", tc.from).body)
+			if m == nil {
+				t.Fatalf("%s has no link matching %s", tc.from, tc.pattern)
+			}
+			if r := e.get("admin", m[1]); r.status != http.StatusOK || !strings.Contains(r.body, list) {
+				t.Errorf("%s leads to %s, which is not the repository list (status %d)", tc.name, m[1], r.status)
+			}
+		})
 	}
 }
 

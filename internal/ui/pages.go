@@ -276,7 +276,7 @@ func (h *handler) repositoryPage(w http.ResponseWriter, r *http.Request, repo mo
 	view := viewRepo(repo)
 	filter := parsePkgFilter(r.URL.Query())
 	data := repoPage{
-		chrome: h.chrome(r, repo.Name, crumb{"repositories", Prefix + "/"}, crumb{repo.Name, ""}),
+		chrome: h.chrome(r, repo.Name, crumb{"repositories", reposHref}, crumb{repo.Name, ""}),
 		Repo:   view,
 		Filter: filter,
 		Sorts:  slices.Clone(packageSorts),
@@ -484,7 +484,7 @@ func (h *handler) packagePage(w http.ResponseWriter, r *http.Request, repo model
 	label := packageLabel(repo, name)
 	data := packagePage{
 		chrome: h.chrome(r, label,
-			crumb{"repositories", Prefix + "/"}, crumb{repo.Name, repoHref(repo.Name)}, crumb{label, ""}),
+			crumb{"repositories", reposHref}, crumb{repo.Name, repoHref(repo.Name)}, crumb{label, ""}),
 		Repo:    viewRepo(repo),
 		Package: label,
 		Cursor:  r.URL.Query().Get("cursor"),
@@ -886,7 +886,7 @@ func (h *handler) artifactPage(w http.ResponseWriter, r *http.Request, repo mode
 		repoID:    repoUUID(repo),
 		ociHosted: repo.Type == model.RepoTypeHosted && repo.Protocol == model.ProtocolOCI,
 		chrome: h.chrome(r, shortDigest(digest.String()),
-			crumb{"repositories", Prefix + "/"}, crumb{repo.Name, repoHref(repo.Name)}, crumb{shortDigest(digest.String()), ""}),
+			crumb{"repositories", reposHref}, crumb{repo.Name, repoHref(repo.Name)}, crumb{shortDigest(digest.String()), ""}),
 		Repo:     repo.Name,
 		RepoHref: repoHref(repo.Name),
 		Digest:   digest.String(),
