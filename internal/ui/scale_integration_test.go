@@ -251,6 +251,24 @@ func TestScale_RepositoryListLinksStayOnTheList(t *testing.T) {
 	}
 }
 
+// Home lists the caller's writable repositories first, then the rest, and
+// each only once: a writable repository is readable too, so listing both
+// sets in full names it twice. seeder may write every seeded repository but
+// not hub, which every authenticated caller may read.
+func TestScale_HomeListsEachRepositoryOnceWritableFirst(t *testing.T) {
+	e, _, _ := seededEnv(t)
+	body := e.get("seeder", "/ui/").body
+	writable, readOnly := `href="/ui/r/seed/oci-0001"`, `href="/ui/r/hub"`
+	for _, link := range []string{writable, readOnly} {
+		if n := strings.Count(body, link); n != 1 {
+			t.Errorf("seeder's home links %s %d times, want once", link, n)
+		}
+	}
+	if w, r := strings.Index(body, writable), strings.Index(body, readOnly); w < 0 || r < 0 || w > r {
+		t.Errorf("seeder's home lists the read-only hub (at %d) before the writable seed/oci-0001 (at %d)", r, w)
+	}
+}
+
 // Seeded scans are written as the worker writes them, so the gate accepts them
 // and the pages read the seeded digests as scanned. A per-platform scan with no
 // platforms list, or any scan with no vulnerabilities list, would be refused.
