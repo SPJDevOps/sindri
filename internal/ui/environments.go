@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -12,24 +11,6 @@ import (
 	"github.com/spj/sindri/internal/model"
 )
 
-const environmentsHref = Prefix + "/-/environments"
-
-func environmentsQuery(repo, pkg, diff string) string {
-	q := url.Values{}
-	if repo != "" {
-		q.Set("repo", repo)
-	}
-	if pkg != "" {
-		q.Set("package", pkg)
-	}
-	if diff != "" {
-		q.Set("diff", diff)
-	}
-	if len(q) == 0 {
-		return environmentsHref
-	}
-	return environmentsHref + "?" + q.Encode()
-}
 
 type environmentsPage struct {
 	chrome
