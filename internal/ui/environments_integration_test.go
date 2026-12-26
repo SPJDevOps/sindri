@@ -35,7 +35,7 @@ func TestUI_EnvironmentsPageShowsStagesGatesAndChanges(t *testing.T) {
 		`<h2 id="stage-dev" class="section-title">dev</h2>`,
 		`<h2 id="stage-stage" class="section-title">stage</h2>`,
 		`<h2 id="stage-prod" class="section-title">prod</h2>`,
-		"needs: sbom",        // the stage gate, in plain words from configuration
+		"needs: sbom", // the stage gate, in plain words from configuration
 		`1 artifacts currently approved`,
 		`<span class="dot ok" aria-hidden="true"></span>approve`,
 		"user:admin", // who approved
