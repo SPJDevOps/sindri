@@ -11,7 +11,6 @@ import (
 	"github.com/spj/sindri/internal/model"
 )
 
-
 type environmentsPage struct {
 	chrome
 	Stages []stageData
