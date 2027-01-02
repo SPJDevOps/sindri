@@ -1,0 +1,36 @@
+{{define "content"}}
+<h1 class="page-title">Environments</h1>
+<p class="lead">What is approved where. Stages read left to right in promotion order on wide screens and stack in the same order on narrow ones.</p>
+
+<div class="filters" role="group" aria-label="Filter by repository">{{if .Repo}}<span class="filter active" aria-current="true">{{.Repo}}</span>{{else}}<span class="filter">all repositories</span>{{end}}</div>
+<div class="filters" role="group" aria-label="Filter by package">{{if .Pkg}}<span class="filter active" aria-current="true">{{.Pkg}}</span>{{else}}<span class="filter">all packages</span>{{end}}</div>
+{{if .Diff}}<span class="filter active">differences shown</span>{{else}}<span class="filter">differences hidden</span>{{end}}
+
+<section class="section stages">
+{{range .Stages}}
+<article class="stage" aria-labelledby="stage-{{.Name}}">
+  <h2 id="stage-{{.Name}}" class="section-title">{{.Name}}</h2>
+  {{if .Gates}}<p class="gates">{{.Gates}}</p>{{end}}
+  <p>{{.Approved}} artifacts currently approved</p>
+  {{if .Summary}}<p class="severity">{{.Summary}}</p>{{end}}
+  <h3 class="subsection-title">Recent changes</h3>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Recent changes for {{.Name}}">
+  <table><caption class="sr-only">Recent changes for {{.Name}}</caption>
+    <thead><tr><th scope="col">When</th><th scope="col">Digest</th><th scope="col">Repository</th><th scope="col">Action</th><th scope="col">Actor</th></tr></thead>
+    <tbody>
+    {{range .Changes}}
+    <tr{{if eq .Action "revoke"}} class="revoked"{{end}}>
+      <td>{{ago .At}}</td>
+      <td class="mono">{{short .Digest}}</td>
+      <td class="mono">{{.Repo}}</td>
+      <td>{{if eq .Action "revoke"}}<span class="dot bad" aria-hidden="true"></span>{{else}}<span class="dot ok" aria-hidden="true"></span>{{end}}{{.Action}}</td>
+      <td class="mono">{{.Actor}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+</article>
+{{end}}
+</section>
+{{end}}
