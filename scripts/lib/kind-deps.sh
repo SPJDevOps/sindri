@@ -4,7 +4,7 @@
 # S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY and SINDRI_TOKEN, the
 # variables docs/deploy/helm.md's install block reads.
 
-POSTGRES_IMAGE="postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+POSTGRES_IMAGE="postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 # The same pin as internal/testsupport; see ADR 11.
 MINIO_IMAGE="bitnamilegacy/minio:2025.7.23-debian-12-r5"
 
